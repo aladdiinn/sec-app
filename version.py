@@ -6,14 +6,14 @@ verify autonomous agent self-updates.
 """
 import re
 
-PLATFORM_VERSION = "2.1.9"
-AGENT_VERSION = "2.1.9"
-COLLECTOR_VERSION = "2.1.9"
+PLATFORM_VERSION = "2.2.0"
+AGENT_VERSION = "2.2.0"
+COLLECTOR_VERSION = "2.2.0"
 MIN_SUPPORTED_AGENT_VERSION = "1.6.0"
 
 # Ed25519 Public Key embedded in all agents to verify update manifests
 # Private key lives only in release tooling/CI (NEVER on production dashboard or repo)
-AGENT_ED25519_PUBLIC_KEY_HEX = "e35f2ca46d8d1d6d0af3152e5a324dd56196dbdd69ca30af06461f24cbd9c970"
+AGENT_ED25519_PUBLIC_KEY_HEX = "60183709e8f276193b4ed817e3a8223a2b2bd589f0ebd1899839aa303ee342f0"
 
 def parse_semver(v):
     """Extract integer components from a version string (e.g. '2.1.0' -> [2, 1, 0])."""

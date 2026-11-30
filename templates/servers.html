@@ -709,7 +709,7 @@ function formatLocal(dateStr) {
                 return;
             }
 
-            const targetV = '{{ latest_agent_version or "2.1.9" }}';
+            const targetV = '{{ latest_agent_version or "2.2.0" }}';
             grid.innerHTML = data.map((s) => {
                 const id = s.id;
                 const manageUrl = `/servers/${id}?from=assets`;

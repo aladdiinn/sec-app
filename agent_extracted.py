@@ -2,7 +2,7 @@ import os, sys, time, json, socket, subprocess, glob, re, hashlib, gzip, threadi
 import urllib.request, urllib.error
 from datetime import datetime
 
-AGENT_VERSION = "2.1.9"
+AGENT_VERSION = "2.2.0"
 APP_BRAND = "BSMART SOC"
 SOC_URL = "https://soc.bsmartone.com:3443".rstrip("/")
 TARGET_IP = "$NODE_IP"

@@ -379,7 +379,7 @@ function renderCompactAssetCard(s, opts = {}) {
 
     let rawAgentV = String(s.agent_version || '1.6.2');
     if (rawAgentV.includes('{') || rawAgentV.includes('version')) rawAgentV = '2.1.7';
-    const targetV = opts.targetVersion || '2.1.9';
+    const targetV = opts.targetVersion || '2.2.0';
     let upStat = s.update_status || (_spIsVerAtLeast(rawAgentV, targetV) ? 'up_to_date' : 'update_available');
     if (_spIsVerAtLeast(rawAgentV, targetV)) {
         upStat = 'up_to_date';

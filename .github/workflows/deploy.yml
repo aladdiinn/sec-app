@@ -77,12 +77,17 @@ jobs:
           echo "[PASS] 0 undefined names found across codebase and built agent ($CUR_AGENT)."
 
       - name: Verify Agent Build, Selftest Gate & Cryptographic Signature
+        env:
+          AGENT_RELEASE_PRIVATE_KEY_HEX: ${{ secrets.AGENT_RELEASE_PRIVATE_KEY_HEX }}
         run: |
           echo "Running build_agent_artifact.py release gate..."
           python build_agent_artifact.py
           CUR_AGENT="static/agents/agent-$(python -c 'import version; print(version.AGENT_VERSION)').py"
           echo "Running agent artifact self-test directly ($CUR_AGENT)..."
           python "$CUR_AGENT" --selftest
+          if [ -n "${AGENT_RELEASE_PRIVATE_KEY_HEX:-}" ]; then
+            python -c "import version, json, agent_verifier; v=version.AGENT_VERSION; ok=agent_verifier.verify_manifest(open(f'static/agents/agent-{v}.py','rb').read(), json.load(open(f'static/agents/agent-{v}.py.manifest.json'))); assert ok, f'Signed manifest verification failed for {v}'"
+          fi
           echo "[PASS] Agent built, passed selftest, and signed."
 
       - name: Run Manage Asset & Services Cryptographic Lifecycle Tests
@@ -167,6 +172,22 @@ jobs:
             exit 1
           fi
 
+      - name: Set up Python 3.11 for Agent Signing
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Build & Cryptographically Sign Agent Artifact for Image
+        env:
+          AGENT_RELEASE_PRIVATE_KEY_HEX: ${{ secrets.AGENT_RELEASE_PRIVATE_KEY_HEX }}
+        run: |
+          pip install --no-cache-dir cryptography pyflakes
+          python build_agent_artifact.py
+          if [ -n "${AGENT_RELEASE_PRIVATE_KEY_HEX:-}" ]; then
+            python -c "import version, json, agent_verifier; v=version.AGENT_VERSION; ok=agent_verifier.verify_manifest(open(f'static/agents/agent-{v}.py','rb').read(), json.load(open(f'static/agents/agent-{v}.py.manifest.json'))); assert ok, f'Signed manifest verification failed for {v}'"
+          fi
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
@@ -209,7 +230,7 @@ jobs:
           images: ${{ steps.reg.outputs.images }}
           tags: |
             type=raw,value=latest
-            type=raw,value=2.1.9
+            type=raw,value=2.2.0
             type=ref,event=branch
             type=sha,format=short,prefix=sha-
 

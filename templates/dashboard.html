@@ -1378,7 +1378,7 @@ function renderServicesGrid() {
             from: 'dashboard',
             ctx: 'dashboard',
             computedStatus: item.computedStatus,
-            targetVersion: '{{ latest_agent_version or "2.1.9" }}',
+            targetVersion: '{{ latest_agent_version or "2.2.0" }}',
             manageUrl: `/servers/${s.id}?from=dashboard`,
             readBadgeHtml: (item.isRead || s.is_read === true || s.is_read === 'true') ? '<span class="badge-read-tag">✓ Read</span>' : ''
         });
