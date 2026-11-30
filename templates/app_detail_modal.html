@@ -111,7 +111,7 @@
         <!-- Toolbar Row 2: Reporting Toolbar -->
         <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.02); border:1px solid var(--border); border-radius:6px; padding:6px 10px; margin-bottom:10px">
             <label style="font-size:11px; color:var(--text2); display:flex; align-items:center; gap:6px; cursor:pointer">
-                <input type="checkbox" id="events-apply-filters"> Apply current search/severity filters to report
+                <input type="checkbox" id="events-apply-filters" checked> Apply current search/severity filters to report
             </label>
             <div style="display:flex; gap:6px; align-items:center">
                 <button class="btn btn-glass" onclick="generateTabReport('events', true)" style="padding:4px 10px; font-size:11px">👁️ Preview</button>
@@ -126,7 +126,8 @@
             <div style="display:flex; gap:6px; align-items:center">
                 <button class="btn btn-glass" onclick="openCloseModal('events')" style="padding:4px 10px; font-size:11px; color:var(--amber); border-color:rgba(245,158,11,0.4)">✓ Mark as Closed</button>
                 <button class="btn btn-glass" onclick="batchReopenRows('events')" style="padding:4px 10px; font-size:11px; color:var(--green); border-color:rgba(16,185,129,0.4)">↺ Reopen</button>
-                <button class="btn btn-primary" onclick="generateSelectedReport('events')" style="padding:4px 12px; font-size:11px">📄 Report for Selected</button>
+                <button class="btn btn-glass" onclick="generateSelectedReport('events', true)" style="padding:4px 10px; font-size:11px">👁️ Preview Selected</button>
+                <button class="btn btn-primary" onclick="generateSelectedReport('events', false)" style="padding:4px 12px; font-size:11px">📄 Report for Selected</button>
                 <button class="btn btn-ghost" onclick="clearTabSelection('events')" style="padding:4px 8px; font-size:11px; color:var(--text3)">Clear</button>
             </div>
         </div>
@@ -175,7 +176,7 @@
         <!-- Reporting Toolbar -->
         <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.02); border:1px solid var(--border); border-radius:6px; padding:6px 10px; margin-bottom:10px">
             <label style="font-size:11px; color:var(--text2); display:flex; align-items:center; gap:6px; cursor:pointer">
-                <input type="checkbox" id="incidents-apply-filters"> Apply current filters to report
+                <input type="checkbox" id="incidents-apply-filters" checked> Apply current filters to report
             </label>
             <div style="display:flex; gap:6px; align-items:center">
                 <button class="btn btn-glass" onclick="generateTabReport('incidents', true)" style="padding:4px 10px; font-size:11px">👁️ Preview</button>
@@ -201,7 +202,8 @@
                 <button class="btn btn-glass" onclick="batchVerdictSelected('false_positive')" style="padding:4px 10px; font-size:11px; color:var(--red); border-color:rgba(239,68,68,0.4)">✗ False Pos (Bulk)</button>
                 <button class="btn btn-glass" onclick="openCloseModal('incidents')" style="padding:4px 10px; font-size:11px; color:var(--amber); border-color:rgba(245,158,11,0.4)">✓ Mark as Closed</button>
                 <button class="btn btn-glass" onclick="batchReopenRows('incidents')" style="padding:4px 10px; font-size:11px; color:var(--green); border-color:rgba(16,185,129,0.4)">↺ Reopen</button>
-                <button class="btn btn-primary" onclick="generateSelectedReport('incidents')" style="padding:4px 12px; font-size:11px">📄 Report for Selected</button>
+                <button class="btn btn-glass" onclick="generateSelectedReport('incidents', true)" style="padding:4px 10px; font-size:11px">👁️ Preview Selected</button>
+                <button class="btn btn-primary" onclick="generateSelectedReport('incidents', false)" style="padding:4px 12px; font-size:11px">📄 Report for Selected</button>
                 <button class="btn btn-ghost" onclick="clearTabSelection('incidents')" style="padding:4px 8px; font-size:11px; color:var(--text3)">Clear</button>
             </div>
         </div>
@@ -260,7 +262,7 @@
         <!-- Reporting Toolbar -->
         <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.02); border:1px solid var(--border); border-radius:6px; padding:6px 10px; margin-bottom:10px">
             <label style="font-size:11px; color:var(--text2); display:flex; align-items:center; gap:6px; cursor:pointer">
-                <input type="checkbox" id="users-apply-filters"> Apply current filters to report
+                <input type="checkbox" id="users-apply-filters" checked> Apply current filters to report
             </label>
             <div style="display:flex; gap:6px; align-items:center">
                 <button class="btn btn-glass" onclick="generateTabReport('users', true)" style="padding:4px 10px; font-size:11px">👁️ Preview</button>
@@ -275,7 +277,8 @@
             <div style="display:flex; gap:6px; align-items:center">
                 <button class="btn btn-glass" onclick="openCloseModal('users')" style="padding:4px 10px; font-size:11px; color:var(--amber); border-color:rgba(245,158,11,0.4)">✓ Mark as Closed</button>
                 <button class="btn btn-glass" onclick="batchReopenRows('users')" style="padding:4px 10px; font-size:11px; color:var(--green); border-color:rgba(16,185,129,0.4)">↺ Reopen</button>
-                <button class="btn btn-primary" onclick="generateSelectedReport('users')" style="padding:4px 12px; font-size:11px">📄 Report for Selected</button>
+                <button class="btn btn-glass" onclick="generateSelectedReport('users', true)" style="padding:4px 10px; font-size:11px">👁️ Preview Selected</button>
+                <button class="btn btn-primary" onclick="generateSelectedReport('users', false)" style="padding:4px 12px; font-size:11px">📄 Report for Selected</button>
                 <button class="btn btn-ghost" onclick="clearTabSelection('users')" style="padding:4px 8px; font-size:11px; color:var(--text3)">Clear</button>
             </div>
         </div>
@@ -539,6 +542,14 @@ let eventRefreshTimer = null;
 // Modal Open & Close
 async function openAppDetailsModal(id) {
     activeModalAppId = id;
+    if (typeof selectedTabRows !== 'undefined') {
+        ['events', 'incidents', 'users'].forEach(t => {
+            if (selectedTabRows[t]) selectedTabRows[t].clear();
+            if (typeof updateSelectionBar === 'function') updateSelectionBar(t);
+            const headerCb = document.getElementById(`${t}-select-all`);
+            if (headerCb) { headerCb.checked = false; headerCb.indeterminate = false; }
+        });
+    }
     const overlay = document.getElementById('app-details-overlay');
     const modal = document.getElementById('app-details-modal');
     if (!overlay || !modal) return;
@@ -1458,16 +1469,15 @@ function renderAppDetailPDF(title, subtitle, meta, htmlContent, isPreview=false)
     }
 }
 
-async function generateTabReport(tab, isPreview=false) {
-    if (!activeModalAppId) return;
-
+function _buildTabReportPayload(tab, format = 'json') {
     const tf = document.getElementById(`${tab}-filter-timeframe`)?.value || '7d';
     const status = document.getElementById(`${tab}-filter-status`)?.value || 'all';
-    const applyFilters = document.getElementById(`${tab}-apply-filters`)?.checked || false;
-    const sev = document.getElementById('events-filter-severity')?.value || 'all';
-    const q = (document.getElementById('events-filter-query')?.value || '').trim();
+    const applyFilters = document.getElementById(`${tab}-apply-filters`)?.checked ?? true;
+    const sev = tab === 'events' ? (document.getElementById('events-filter-severity')?.value || 'security') : 'security';
+    const q = tab === 'events' ? (document.getElementById('events-filter-query')?.value || '').trim() : '';
     const fromDate = document.getElementById(`${tab}-date-from`)?.value;
     const toDate = document.getElementById(`${tab}-date-to`)?.value;
+    const selectedIds = Array.from(selectedTabRows[tab] || []);
 
     const payload = {
         type: tab,
@@ -1478,8 +1488,19 @@ async function generateTabReport(tab, isPreview=false) {
         apply_filters: applyFilters,
         severity: sev,
         query: q,
-        format: 'json'
+        format: format
     };
+    if (selectedIds.length > 0) {
+        payload.selected_ids = selectedIds;
+        payload.selected_type = tab;
+    }
+    return { payload, tf, selectedIds };
+}
+
+async function generateTabReport(tab, isPreview=false) {
+    if (!activeModalAppId) return;
+
+    const { payload, tf, selectedIds } = _buildTabReportPayload(tab, 'json');
 
     try {
         const res = await fetch(`/api/apps/${activeModalAppId}/report`, {
@@ -1492,6 +1513,7 @@ async function generateTabReport(tab, isPreview=false) {
         const data = await res.json();
         const app = data.app || {};
         const capNote = (data.summary && data.summary.cap_note) || data.cap_note || '';
+        const totalMatchingEvents = (data.summary && data.summary.total_events_in_db) ?? data.total_events_in_db;
 
         let content = '';
         if (capNote) {
@@ -1506,7 +1528,7 @@ async function generateTabReport(tab, isPreview=false) {
             const events = (data.sections && data.sections.events) || data.events || [];
             content += `
                 <div style="margin-bottom:24px">
-                    <h2 style="font-size:18px; color:#0f172a; margin-bottom:12px; font-weight:700">Database Telemetry Events (${(data.summary && data.summary.total_events_in_db) || data.total_events_in_db || events.length} Total Matching)</h2>
+                    <h2 style="font-size:18px; color:#0f172a; margin-bottom:12px; font-weight:700">Database Telemetry Events (${totalMatchingEvents ?? events.length} Total Matching)</h2>
                     <table style="width:100%; border-collapse:collapse; font-size:11px; text-align:left">
                         <thead>
                             <tr style="border-bottom:2px solid #e2e8f0; color:#64748b">
@@ -1520,20 +1542,25 @@ async function generateTabReport(tab, isPreview=false) {
                             </tr>
                         </thead>
                         <tbody>
-                            ${events.slice(0, 300).map(ev => `
+                            ${events.slice(0, 300).map(ev => {
+                                const sevLow = (ev.severity || 'info').toLowerCase();
+                                const sevBg = sevLow === 'critical' ? '#fee2e2' : (sevLow === 'high' ? '#fef3c7' : (sevLow === 'medium' ? '#e0f2fe' : '#f1f5f9'));
+                                const sevFg = sevLow === 'critical' ? '#dc2626' : (sevLow === 'high' ? '#d97706' : (sevLow === 'medium' ? '#0284c7' : '#475569'));
+                                return `
                                 <tr style="border-bottom:1px solid #f1f5f9">
-                                    <td style="padding:6px 8px; color:#64748b; white-space:nowrap">${ev.event_time ? new Date(ev.event_time).toLocaleTimeString() : '-'}</td>
-                                    <td style="padding:6px 8px; font-weight:bold">${escapeHtml(ev.event_type || 'HTTP')}</td>
-                                    <td style="padding:6px 8px"><span style="padding:1px 6px; border-radius:3px; font-size:9.5px; font-weight:bold; text-transform:uppercase; background:#f1f5f9; color:#475569">${ev.severity}</span></td>
-                                    <td style="padding:6px 8px; font-family:monospace">${escapeHtml(ev.client_ip || '-')} ${ev.user_name ? `(${escapeHtml(ev.user_name)})` : ''}</td>
-                                    <td style="padding:6px 8px; font-family:monospace; max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${escapeHtml(ev.method || '')} ${escapeHtml(ev.url_path || '-')}</td>
-                                    <td style="padding:6px 8px; font-family:monospace">${ev.status_code || '-'}</td>
-                                    <td style="padding:6px 8px"><span style="color:${ev.status === 'closed' ? '#059669' : '#dc2626'}; font-weight:bold; font-size:10px">${(ev.status || 'open').toUpperCase()}</span></td>
+                                    <td style="padding:6px 8px; color:#64748b; white-space:nowrap; vertical-align:top">${ev.event_time ? new Date(ev.event_time).toLocaleTimeString() : '-'}</td>
+                                    <td style="padding:6px 8px; font-weight:bold; white-space:nowrap; vertical-align:top">${escapeHtml(ev.event_type || 'HTTP')}</td>
+                                    <td style="padding:6px 8px; white-space:nowrap; vertical-align:top"><span style="padding:1px 6px; border-radius:3px; font-size:9.5px; font-weight:bold; text-transform:uppercase; background:${sevBg}; color:${sevFg}">${escapeHtml(ev.severity)}</span></td>
+                                    <td style="padding:6px 8px; font-family:monospace; white-space:nowrap; vertical-align:top">${escapeHtml(ev.client_ip || '-')} ${ev.user_name ? `(${escapeHtml(ev.user_name)})` : ''}</td>
+                                    <td style="padding:6px 8px; font-family:monospace; white-space:normal; word-break:break-all; overflow-wrap:anywhere; line-height:1.4; min-width:220px; vertical-align:top">${escapeHtml(ev.method || '')} ${escapeHtml(ev.url_path || '-')}</td>
+                                    <td style="padding:6px 8px; font-family:monospace; white-space:nowrap; vertical-align:top">${ev.status_code || '-'}</td>
+                                    <td style="padding:6px 8px; white-space:nowrap; vertical-align:top"><span style="color:${ev.status === 'closed' ? '#059669' : '#dc2626'}; font-weight:bold; font-size:10px">${(ev.status || 'open').toUpperCase()}</span></td>
                                 </tr>
-                            `).join('')}
+                                `;
+                            }).join('')}
                         </tbody>
                     </table>
-                    ${events.length > 300 ? `<div style="font-size:11px; color:#64748b; text-align:center; padding:10px 0">Showing first 300 events in document view. Export CSV for all ${data.total_events_in_db} records.</div>` : ''}
+                    ${events.length > 300 ? `<div style="font-size:11px; color:#64748b; text-align:center; padding:10px 0">Showing first 300 events in document view. Export CSV for all ${totalMatchingEvents ?? events.length} records.</div>` : ''}
                 </div>
             `;
         } else if (tab === 'incidents') {
@@ -1550,7 +1577,7 @@ async function generateTabReport(tab, isPreview=false) {
                             <div style="font-size:11.5px; color:#475569; margin-top:4px">Attacker: <b>${escapeHtml(i.client_ip || i.attacker_key || 'Unknown')}</b> • Severity: <b>${i.severity}</b> • Events: <b>${i.events_count}</b></div>
                             ${i.timeline && i.timeline.length ? `
                                 <div style="margin-top:6px; font-size:11px; color:#334155">
-                                    ${i.timeline.map((st, idx) => `<div>#${idx+1} ${st.event_time ? new Date(st.event_time).toLocaleTimeString() : ''} - <b>${escapeHtml(st.rule_name || '')}</b>: <code>${escapeHtml(st.step_summary || '')}</code></div>`).join('')}
+                                    ${i.timeline.map((st, idx) => `<div>#${idx+1} ${st.event_time ? new Date(st.event_time).toLocaleTimeString() : ''} - <b>${escapeHtml(st.rule_name || '')}</b>: <code style="word-break:break-all; overflow-wrap:anywhere">${escapeHtml(st.step_summary || '')}</code></div>`).join('')}
                                 </div>
                             ` : ''}
                         </div>
@@ -1591,7 +1618,8 @@ async function generateTabReport(tab, isPreview=false) {
         }
 
         const reportTitle = `${app.name || 'Application'} - ${tab.toUpperCase()} Security Report`;
-        const reportSubtitle = `Target: ${app.primary_url || '-'} | Environment: ${(app.environment || 'production').toUpperCase()}`;
+        const selNote = selectedIds.length > 0 ? ` | Selected Rows: ${selectedIds.length}` : '';
+        const reportSubtitle = `Target: ${app.primary_url || '-'} | Environment: ${(app.environment || 'production').toUpperCase()}${selNote}`;
         const reportMeta = `Timeframe: ${data.range_label || tf}
 Generated: ${new Date().toISOString()}`;
 
@@ -1602,7 +1630,7 @@ Generated: ${new Date().toISOString()}`;
     }
 }
 
-async function generateSelectedReport(tab) {
+async function generateSelectedReport(tab, isPreview=false) {
     if (!activeModalAppId) return;
     const ids = Array.from(selectedTabRows[tab]);
     if (ids.length === 0) {
@@ -1634,17 +1662,21 @@ async function generateSelectedReport(tab) {
                 <h2 style="font-size:18px; color:#0f172a; margin-bottom:8px; font-weight:700">Detailed Explanations for ${explanations.length} Selected Items</h2>
                 <p style="font-size:12px; color:#64748b; margin-bottom:20px">Deterministic root-cause, threat vector, and remediation guidance for each selected security event.</p>
                 
-                ${explanations.map((exp, idx) => `
+                ${explanations.map((exp, idx) => {
+                    const sevLow = (exp.severity || 'info').toLowerCase();
+                    const sevBg = sevLow === 'critical' ? '#fee2e2' : (sevLow === 'high' ? '#fef3c7' : '#e0f2fe');
+                    const sevFg = sevLow === 'critical' ? '#dc2626' : (sevLow === 'high' ? '#d97706' : '#0284c7');
+                    return `
                     <div style="border:2px solid #e2e8f0; border-radius:10px; padding:18px; margin-bottom:18px; background:#ffffff; page-break-inside:avoid">
                         <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:10px">
                             <div style="font-size:14px; font-weight:bold; color:#0f172a">#${idx+1}. ${escapeHtml(exp.title || 'Security Analysis')}</div>
                             <div>
-                                <span style="display:inline-block; padding:2px 8px; border-radius:4px; font-size:10px; font-weight:bold; text-transform:uppercase; background:${exp.severity==='critical'?'#fee2e2':(exp.severity==='high'?'#fef3c7':'#e0f2fe')}; color:${exp.severity==='critical'?'#dc2626':(exp.severity==='high'?'#d97706':'#0284c7')}">${exp.severity || 'info'}</span>
+                                <span style="display:inline-block; padding:2px 8px; border-radius:4px; font-size:10px; font-weight:bold; text-transform:uppercase; background:${sevBg}; color:${sevFg}">${escapeHtml(exp.severity || 'info')}</span>
                                 <span style="display:inline-block; margin-left:6px; padding:2px 8px; border-radius:4px; font-size:10px; font-weight:bold; text-transform:uppercase; background:${exp.status==='closed'?'#dcfce7':'#fee2e2'}; color:${exp.status==='closed'?'#15803d':'#b91c1c'}">${(exp.status || 'open').toUpperCase()}</span>
                             </div>
                         </div>
 
-                        <div style="font-size:12px; line-height:1.6; color:#334155; margin-bottom:10px">
+                        <div style="font-size:12px; line-height:1.6; color:#334155; margin-bottom:10px; word-break:break-word; overflow-wrap:anywhere">
                             <strong style="color:#0f172a">What Happened:</strong> ${escapeHtml(exp.what_happened)}
                         </div>
 
@@ -1661,7 +1693,7 @@ async function generateSelectedReport(tab) {
                             <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; font-family:monospace; color:#0f172a">
                                 <div>Client IP: <b>${escapeHtml(exp.source_details?.client_ip || '-')}</b> ${exp.source_details?.location ? `<span style="font-size:10.5px; margin-left:4px; color:#475569; background:#e2e8f0; padding:1px 5px; border-radius:4px; font-weight:normal">${escapeHtml(exp.source_details.location)}</span>` : ''}</div>
                                 <div>User Account: <b>${escapeHtml(exp.source_details?.user || 'Anonymous')}</b></div>
-                                <div>Path: <b>${escapeHtml(exp.source_details?.path || '-')}</b></div>
+                                <div style="grid-column:1 / -1; word-break:break-all; overflow-wrap:anywhere">Path: <b>${escapeHtml(exp.source_details?.path || '-')}</b></div>
                                 <div>HTTP Status: <b>${exp.source_details?.status_code || '-'}</b></div>
                                 <div>Node / Component: <b>${escapeHtml(exp.source_details?.node || '-')}</b></div>
                                 <div>Timestamp: <b>${exp.source_details?.event_time || '-'}</b></div>
@@ -1672,7 +1704,8 @@ async function generateSelectedReport(tab) {
                             <strong>Recommended Remediation Action:</strong> ${escapeHtml(exp.recommended_action)}
                         </div>
                     </div>
-                `).join('')}
+                    `;
+                }).join('')}
             </div>
         `;
 
@@ -1681,7 +1714,7 @@ async function generateSelectedReport(tab) {
         const reportMeta = `Report Type: Forensic Item Explanations
 Generated: ${new Date().toISOString()}`;
 
-        renderAppDetailPDF(reportTitle, reportSubtitle, reportMeta, content, false);
+        renderAppDetailPDF(reportTitle, reportSubtitle, reportMeta, content, isPreview);
 
     } catch (e) {
         alert('Selected report failed: ' + e.message);
@@ -1691,29 +1724,13 @@ Generated: ${new Date().toISOString()}`;
 async function exportTabCSV(tab) {
     if (!activeModalAppId) return;
 
-    const tf = document.getElementById(`${tab}-filter-timeframe`)?.value || '7d';
-    const status = document.getElementById(`${tab}-filter-status`)?.value || 'all';
-    const applyFilters = document.getElementById(`${tab}-apply-filters`)?.checked || false;
-    const sev = document.getElementById('events-filter-severity')?.value || 'all';
-    const q = (document.getElementById('events-filter-query')?.value || '').trim();
-    const fromDate = document.getElementById(`${tab}-date-from`)?.value;
-    const toDate = document.getElementById(`${tab}-date-to`)?.value;
+    const { payload, tf } = _buildTabReportPayload(tab, 'csv');
 
     try {
         const resp = await fetch(`/api/apps/${activeModalAppId}/report`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                type: tab,
-                timeframe: tf,
-                from_date: fromDate,
-                to_date: toDate,
-                status_filter: status,
-                apply_filters: applyFilters,
-                severity: sev,
-                query: q,
-                format: 'csv'
-            })
+            body: JSON.stringify(payload)
         });
 
         if (!resp.ok) throw new Error('CSV generation failed');

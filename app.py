@@ -15415,19 +15415,31 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
             total_incidents_in_db = 0
             total_users_in_db = 0
 
-            # ── EVENTS ──
-            # Severity levels filtering (Default excludes INFO unless explicitly ticked)
+            # Normalize severities from either explicit list (`severities`) or modal dropdown (`severity`)
             req_severities = payload.get("severities")
-            if not req_severities:
-                req_severities = ["critical", "high", "medium", "low"]
-            req_severities_clean = [str(x).lower().strip() for x in req_severities]
+            if req_severities:
+                req_severities_clean = [str(x).lower().strip() for x in req_severities if str(x).strip()]
+            else:
+                sev_single = str(severity_filter or "security").lower().strip()
+                sev_single_map = {
+                    "critical": ["critical"],
+                    "high": ["high", "critical"],
+                    "medium": ["medium", "high", "critical"],
+                    "low": ["low"],
+                    "info": ["info"],
+                    "security": ["critical", "high", "medium", "low"],
+                    "all": ["critical", "high", "medium", "low", "info"],
+                }
+                req_severities_clean = sev_single_map.get(sev_single, ["critical", "high", "medium", "low"])
 
+            has_explicit_ids = bool(selected_ids)
             info_events_excluded = 0
             if rep_type == "events" or (rep_type == "selected" and selected_type in ("event", "events")) or (rep_type not in ("selected", "events", "incidents", "users") and "events" in sections):
                 where_clauses = ["application_id = %s"]
                 params = [app_id]
+                filter_events_by_selection = (rep_type == "selected") or (has_explicit_ids and rep_type == "events")
 
-                if rep_type == "selected":
+                if filter_events_by_selection:
                     if _selected_ids_int:
                         where_clauses.append("id = ANY(%s::bigint[])")
                         params.append(_selected_ids_int)
@@ -15453,7 +15465,7 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
                             where_clauses.append("status = 'closed'")
 
                 # Count excluded INFO events if Info was unticked
-                if "info" not in req_severities_clean and rep_type != "selected":
+                if "info" not in req_severities_clean and not filter_events_by_selection:
                     try:
                         cur.execute("SELECT COUNT(*) FROM app_events WHERE application_id = %s AND event_time >= %s AND event_time <= %s AND LOWER(severity) = 'info';", (app_id, start_dt, end_dt))
                         r_info = cur.fetchone()
@@ -15465,7 +15477,7 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
                 total_events_in_db = get_scalar(cur.fetchone(), 0)
 
                 cap_limit = 5000 if output_format != "csv" else 50000
-                if "info" in req_severities_clean and output_format != "csv":
+                if "info" in req_severities_clean and output_format != "csv" and not filter_events_by_selection:
                     cap_limit = 500
 
                 cur.execute(f"""
@@ -15486,8 +15498,9 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
             if rep_type == "incidents" or (rep_type == "selected" and selected_type in ("incident", "incidents")) or (rep_type not in ("selected", "events", "incidents", "users") and "incidents" in sections):
                 where_clauses = ["i.application_id = %s"]
                 params = [app_id]
+                filter_incidents_by_selection = (rep_type == "selected") or (has_explicit_ids and rep_type == "incidents")
 
-                if rep_type == "selected":
+                if filter_incidents_by_selection:
                     if _selected_ids_int:
                         where_clauses.append("i.id = ANY(%s::bigint[])")
                         params.append(_selected_ids_int)
@@ -15533,8 +15546,9 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
             if rep_type == "users" or (rep_type == "selected" and selected_type in ("user", "users")) or (rep_type not in ("selected", "events", "incidents", "users") and "users" in sections):
                 where_clauses = ["e.application_id = %s", "e.client_ip IS NOT NULL"]
                 params = [app_id]
+                filter_users_by_selection = (rep_type == "selected") or (has_explicit_ids and rep_type == "users")
 
-                if rep_type == "selected":
+                if filter_users_by_selection:
                     if selected_ids:
                         where_clauses.append("COALESCE(e.user_name, e.client_ip) = ANY(%s::text[])")
                         params.append([str(x) for x in selected_ids])
@@ -15551,7 +15565,7 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
 
                 user_params = list(params)
                 user_filter_sql = ""
-                if req_severities_clean:
+                if req_severities_clean and not filter_users_by_selection:
                     user_filter_sql = "WHERE LOWER(u.peak_severity) = ANY(%s)"
                     user_params.append(req_severities_clean)
 
@@ -15601,11 +15615,11 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
             if output_format == "csv":
                 csv_buffer = io.StringIO()
                 writer = csv.writer(csv_buffer)
-                if rep_type == "events" or (sections == ["events"]):
+                if rep_type == "events" or (rep_type == "selected" and selected_type in ("event", "events")) or ("events" in sections and "incidents" not in sections and "users" not in sections):
                     writer.writerow(["Timestamp", "Event Type", "Severity", "Source Node", "Client IP", "User", "Method", "URL Path", "Status Code", "Status"])
                     for ev in events_data:
                         writer.writerow([ev.get("event_time"), ev.get("event_type"), ev.get("severity"), ev.get("node"), ev.get("client_ip"), ev.get("user_name"), ev.get("method"), ev.get("url_path"), ev.get("status_code"), ev.get("status") or "open"])
-                elif rep_type == "incidents" or (sections == ["incidents"]):
+                elif rep_type == "incidents" or (rep_type == "selected" and selected_type in ("incident", "incidents")) or ("incidents" in sections and "events" not in sections and "users" not in sections):
                     writer.writerow(["Incident ID", "Title", "Attacker Key", "Severity", "Status", "Events Count", "First Seen", "Last Seen", "MITRE Tactics"])
                     for inc in incidents_data:
                         writer.writerow([inc.get("id"), inc.get("title"), inc.get("attacker_key"), inc.get("severity"), inc.get("status"), inc.get("events_count"), inc.get("first_event_at"), inc.get("last_event_at"), inc.get("mitre_tactics")])

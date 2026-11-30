@@ -1758,14 +1758,14 @@
                                 <tbody>
                                     ${events.slice(0, 200).map(ev => `
                                         <tr style="border-bottom:1px solid #f1f5f9">
-                                            <td style="padding:6px 8px; color:#64748b; white-space:nowrap">${ev.event_time ? new Date(ev.event_time).toLocaleTimeString() : '-'}</td>
-                                            <td style="padding:6px 8px; font-weight:bold">${escapeHtml(ev.event_type || 'HTTP')}</td>
-                                            <td style="padding:6px 8px">
+                                            <td style="padding:6px 8px; color:#64748b; white-space:nowrap; vertical-align:top">${ev.event_time ? new Date(ev.event_time).toLocaleTimeString() : '-'}</td>
+                                            <td style="padding:6px 8px; font-weight:bold; white-space:nowrap; vertical-align:top">${escapeHtml(ev.event_type || 'HTTP')}</td>
+                                            <td style="padding:6px 8px; white-space:nowrap; vertical-align:top">
                                                 <span style="padding:1px 6px; border-radius:3px; font-size:9.5px; font-weight:bold; text-transform:uppercase; background:${ev.severity==='critical'?'#fee2e2':(ev.severity==='high'?'#fef3c7':(ev.severity==='medium'?'#e0f2fe':'#f1f5f9'))}; color:${ev.severity==='critical'?'#dc2626':(ev.severity==='high'?'#d97706':(ev.severity==='medium'?'#0284c7':'#64748b'))}">${ev.severity}</span>
                                             </td>
-                                            <td style="padding:6px 8px; font-family:monospace">${escapeHtml(ev.client_ip || '-')} ${ev.user_name && ev.user_name !== '-' && ev.user_name !== 'Anonymous' ? `<span style="color:#d97706">(${escapeHtml(ev.user_name)})</span>` : ''}</td>
-                                            <td style="padding:6px 8px; font-family:monospace; max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${escapeHtml(ev.method || '')} ${escapeHtml(ev.url_path || '-')}</td>
-                                            <td style="padding:6px 8px; font-family:monospace">${ev.status_code || '-'}</td>
+                                            <td style="padding:6px 8px; font-family:monospace; white-space:nowrap; vertical-align:top">${escapeHtml(ev.client_ip || '-')} ${ev.user_name && ev.user_name !== '-' && ev.user_name !== 'Anonymous' ? `<span style="color:#d97706">(${escapeHtml(ev.user_name)})</span>` : ''}</td>
+                                            <td style="padding:6px 8px; font-family:monospace; white-space:normal; word-break:break-all; overflow-wrap:anywhere; line-height:1.4; min-width:220px; vertical-align:top">${escapeHtml(ev.method || '')} ${escapeHtml(ev.url_path || '-')}</td>
+                                            <td style="padding:6px 8px; font-family:monospace; white-space:nowrap; vertical-align:top">${ev.status_code || '-'}</td>
                                         </tr>
                                     `).join('')}
                                 </tbody>
@@ -1848,6 +1848,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
                     from_date: fromDate,
                     to_date: toDate,
                     sections: sections,
+                    severities: getSelectedSeverities('app'),
                     format: 'csv'
                 })
             });
