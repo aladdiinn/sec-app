@@ -705,6 +705,7 @@ def ensure_app_siem_schema_columns():
                         AND url_path ~* '\.(png|jpe?g|gif|svg|ico|css|js|woff2?|ttf|eot|map|webp)($|\?)'
                     ) OR (
                         url_path ILIKE '%pageContext.request.contextPath%'
+                        AND event_type IN ('SSTI_PROBE', 'SSTI_EXPLOIT', 'HTTP_ACCESS', 'HTTP_REQUEST')
                     );
 
                     DELETE FROM app_incident_events 
@@ -720,6 +721,10 @@ def ensure_app_siem_schema_columns():
                 conn.commit()
             except Exception:
                 conn.rollback()
+            try:
+                db.seed_default_app_allowlists(conn)
+            except Exception as e_al_seed:
+                logger.debug(f"seed_default_app_allowlists note: {e_al_seed}")
     except Exception as e:
         logger.warning(f"ensure_app_siem_schema_columns note: {e}")
     finally:
@@ -13079,24 +13084,10 @@ def is_path_suppressed(app_id: int, path: str) -> bool:
             return True
     return False
 
-# Whitelist of legitimate operational endpoints in utility/survey/smart-meter applications
-BENIGN_QUERY_ENDPOINTS = (
-    "getduplicateknumberswithmtrno",
-    "verifyknometernumber",
-    "updateverifystatus",
-    "getsectiondetailsconsumersurvey",
-    "getstocksummary",
-    "getassignedtome",
-    "getassignedexception",
-    "/showstatus/",
-    "/bsmartapi/",
-    "autocomplete",
-    "suggest",
-    "lookup",
-    "searchconsumer",
-    "searchmeter",
-    "duplicatekno"
-)
+# Shared canonical web attack signatures imported from database module (single source of truth)
+SQLI_PATTERNS = db.SQLI_PATTERNS
+XSS_PATTERNS = db.XSS_PATTERNS
+has_request_attack_indicators = db.has_request_attack_indicators
 
 # Automated bot/scanner User-Agents
 AUTOMATED_SCRAPER_UA = re.compile(
@@ -13110,26 +13101,65 @@ SENSITIVE_TRAVERSAL_TARGETS = (
     "web.xml", "/proc/self/", "settings.py", "database.yml"
 )
 
-# Strict SQL Injection patterns (strictly requiring genuine SQL syntax patterns, eliminating bare '--' false positives)
-SQLI_PATTERNS = [
-    re.compile(r"(?:'|%27)\s*(?:or|and)\s+['\"\(]?\w+['\"\(]?\s*(=|<|>|like)\s*['\"\(]?\w+", re.I),
-    re.compile(r"(?:'|%27)\s*(?:or|and)\s+.*?\bselect\b", re.I),
-    re.compile(r"\bunion\s+(?:all\s+)?select\b", re.I),
-    re.compile(r"\bselect\b\s+[^;]+\s+\bfrom\b", re.I),
-    re.compile(r"\b(?:sleep\s*\(\s*\d+\s*\)|pg_sleep\s*\(\s*\d+\s*\)|benchmark\s*\(\s*\d+\s*,|waitfor\s+delay\s+['\"][0-9:]+['\"])", re.I),
-    re.compile(r"\b(?:information_schema\.(?:tables|columns|schemata)|into\s+(?:outfile|dumpfile)|extractvalue\s*\(|updatexml\s*\(|load_file\s*\()", re.I),
-    re.compile(r"(?:'|%27)\s*(?:--\s+|\/\*.*?\*\/|#\s+)", re.I),
-    re.compile(r";\s*(?:exec(?:\s+xp_\w+)?|drop\s+table|insert\s+into|delete\s+from)\b", re.I)
-]
+_security_settings_cache = {}
+_security_settings_cache_ver = -1
+_security_settings_lock = threading.Lock()
 
-# Strict Cross-Site Scripting patterns (requiring HTML/script tag boundaries or JS execution contexts)
-XSS_PATTERNS = [
-    re.compile(r"(?:<|%3c)\s*script\b", re.I),
-    re.compile(r"javascript:\s*(?:alert|prompt|confirm|eval|document\.|window\.)", re.I),
-    re.compile(r"(?:<|%3c|[\"\']\s*)[^>]*?\b(?:onerror|onload|onunload|onmouseover|onclick|onfocus)\s*=", re.I),
-    re.compile(r"(?:<|%3c)\s*(?:iframe|embed|object|base)\b", re.I),
-    re.compile(r"(?:document\.(?:cookie|location|write)|window\.location)\b", re.I)
-]
+
+def _get_csv_setting_values(setting_key: str, lower: bool = False) -> list:
+    """Read comma/newline-separated setting values cleanly, invalidating immediately on save_setting."""
+    global _security_settings_cache, _security_settings_cache_ver
+    cur_ver = getattr(db, "_SETTINGS_CACHE_VERSION", 0)
+    with _security_settings_lock:
+        if _security_settings_cache_ver == cur_ver and setting_key in _security_settings_cache:
+            return _security_settings_cache[setting_key]
+    raw_val = db.get_setting(setting_key, "") or ""
+    vals = [v.strip() for v in re.split(r'[,\n;]+', str(raw_val)) if v.strip()]
+    if lower:
+        vals = [v.lower() for v in vals]
+    with _security_settings_lock:
+        if _security_settings_cache_ver != cur_ver:
+            _security_settings_cache = {}
+            _security_settings_cache_ver = cur_ver
+        _security_settings_cache[setting_key] = vals
+    return vals
+
+
+def is_configured_monitoring_ip(ip_str: str) -> bool:
+    """Return True ONLY when ip_str matches an explicit IP/CIDR configured in `monitoring_healthcheck_ips` (default empty)."""
+    entries = _get_csv_setting_values("monitoring_healthcheck_ips")
+    if not entries or not ip_str:
+        return False
+    import ipaddress
+    raw_ip = ip_str.strip()
+    try:
+        addr = ipaddress.ip_address(raw_ip)
+    except Exception:
+        return raw_ip in entries
+    for ent in entries:
+        try:
+            if "/" in ent:
+                if addr in ipaddress.ip_network(ent, strict=False):
+                    return True
+            elif addr == ipaddress.ip_address(ent):
+                return True
+        except Exception:
+            if raw_ip == ent:
+                return True
+    return False
+
+
+def is_approved_db_grant_all_context(db_user: Optional[str], app_id: Optional[int] = None) -> bool:
+    """Return True ONLY if executing role is in `approved_db_admin_roles` (and active maintenance window if required)."""
+    if not db_user:
+        return False
+    approved_roles = _get_csv_setting_values("approved_db_admin_roles", lower=True)
+    if db_user.strip().lower() not in approved_roles:
+        return False
+    req_maint = _get_csv_setting_values("pg_grant_all_require_maintenance_window", lower=True)
+    if req_maint and req_maint[0] in ("true", "1", "yes", "enabled"):
+        return db.is_app_or_node_in_maintenance(app_id)
+    return True
 
 RECORD_PARAM_RE = re.compile(
     r'(?:\?|&)(?:[a-zA-Z0-9_-]*(?:id|no|num|key|code|record|account|meter|user|consumer|entity|kno|cno))[=]([0-9a-zA-Z_-]+)',
@@ -13150,13 +13180,14 @@ _recent_cross_log_web_events = deque(maxlen=500)
 _recent_cross_log_db_errors = deque(maxlen=500)
 _cross_log_lock = threading.Lock()
 
-def check_mass_scraping_detection(ip: str, user: str, path: str, method: str = "GET", raw_line: str = "") -> tuple:
+def check_mass_scraping_detection(ip: str, user: str, path: str, method: str = "GET", raw_line: str = "", app_id: Optional[int] = None, body: str = "") -> tuple:
     """
     Universal high-precision detection of automated IDOR / record harvesting bots for ANY application:
     - Works across ANY application (utility, finance, ERP, health, CRM) without relying on hardcoded paths.
     - Accurately differentiates human browser navigation (typically 1-20 records/min) from automated bots (50-100+ records/min at machine rate).
     - Detects automated tooling User-Agents (python-requests, curl, scrapy, etc.) at lower threshold (>= 15 distinct IDs).
     - Requires high-volume sustained enumeration (>= 50 distinct IDs in 60s) for standard browser agents.
+    - Enforces DB-backed expiring endpoint allowlists on clean_path ONLY when zero attack indicators exist.
     - Returns (is_scraping: bool, is_confirmed_exfil: bool).
     """
     if (method or "").upper() != "GET":
@@ -13169,9 +13200,8 @@ def check_mass_scraping_detection(ip: str, user: str, path: str, method: str = "
     if not is_automated_tool and (ip.startswith("10.") or ip.startswith("192.168.")):
         return False, False
 
-    # 2. Safety filter for known operational pollers / health endpoints
-    p_lower = path.lower()
-    if any(k in p_lower for k in BENIGN_QUERY_ENDPOINTS):
+    # 2. Enforce active DB endpoint allowlist on clean endpoint path ONLY (never query string) with zero attack indicators
+    if not has_request_attack_indicators(path, body) and db.is_request_allowlisted(app_id, path, ip, user, body=body):
         return False, False
 
     m = RECORD_PARAM_RE.search(path)
@@ -13415,11 +13445,9 @@ def evaluate_web_security_event(method: str, path: str, status: int, user: str, 
             return "PATH_TRAVERSAL", sev, f"Directory Traversal Probe (HTTP {status})", "T1083 - File and Directory Discovery", make_evidence("W06", "Directory Traversal Probe", conf, why, sig, "Relative CSS/JS path resolution by client browser.", "Safely rejected with error status.")
 
     # 5. Web Shell / Command Injection
-    is_shell_file = bool(re.search(r'(?:^|/)(?:(?:cmd|shell|root|chopper)\.jsp|(?:b374k(?:\.php)?|c99\.php|r57\.php|alfa\.php))(?:$|[?#&/])', full_target_lower))
-    is_cmd_inj = bool(re.search(r'(?:\||;|`|&&|\$\()\s*(?:/bin/(?:sh|bash)\b|whoami\b|id(?:\s+-\w+|(?=$|[;&|`)\s]))|uname\s+-a\b|powershell(?:\.exe)?\b|curl\s+https?://|wget\s+https?://)', full_target_lower))
-    if ";jsessionid=" in full_target_lower and not is_shell_file and not is_cmd_inj:
-        pass
-    elif is_shell_file or is_cmd_inj:
+    is_shell_file = bool(db.WEBSHELL_FILE_RE.search(full_target_lower))
+    is_cmd_inj = bool(db.CMD_INJECTION_RE.search(full_target_lower))
+    if is_shell_file or is_cmd_inj:
         if status in (200, 201, 204):
             sev = "high"
             conf = "HIGH"
@@ -13433,20 +13461,20 @@ def evaluate_web_security_event(method: str, path: str, status: int, user: str, 
             sig = ["Web shell probe", f"HTTP {status}"]
             return "RCE_WEBSHELL_PROBE", sev, "Web Shell Probe Blocked", "T1505.003 - Web Shell", make_evidence("W08", "Web Shell Probe", conf, why, sig, "Automated internet scanner checking for preexisting webshells.", "Safely blocked with 404.")
 
-    # 6. Expression Language / SSTI Injection Probes
-    if re.search(r'(\$\{|\%24\%7b|\#\{|\%23\%7b)(pagecontext|class|loader|application|session|param|request)', full_target_lower):
-        if "pagecontext.request.contextpath" not in full_target_lower:
-            if status in (200, 201):
-                sev = "medium"
-                conf = "MEDIUM"
-                why = "Expression language probe delivered with HTTP 200."
-                sig = ["Expression language syntax", f"HTTP {status}"]
-            else:
-                sev = "low"
-                conf = "LOW"
-                why = f"Expression language probe rejected with HTTP {status}."
-                sig = ["Expression language syntax", f"HTTP {status}"]
-            return "SSTI_PROBE", sev, "Expression Language / Template Injection Probe", "T1190 - Exploit Public-Facing Application", make_evidence("W09", "Expression Language Probe", conf, why, sig, "JSP expression evaluation inside harmless view tag.", "Review JSP expression handling.")
+    # 6. Expression Language / SSTI Injection Probes (strip ONLY exact benign unparsed JSP tag before evaluating)
+    ssti_target = db.BENIGN_PAGECONTEXT_TAG_RE.sub("", full_target_lower)
+    if db.SSTI_PROBE_RE.search(ssti_target):
+        if status in (200, 201):
+            sev = "medium"
+            conf = "MEDIUM"
+            why = "Expression language probe delivered with HTTP 200."
+            sig = ["Expression language syntax", f"HTTP {status}"]
+        else:
+            sev = "low"
+            conf = "LOW"
+            why = f"Expression language probe rejected with HTTP {status}."
+            sig = ["Expression language syntax", f"HTTP {status}"]
+        return "SSTI_PROBE", sev, "Expression Language / Template Injection Probe", "T1190 - Exploit Public-Facing Application", make_evidence("W09", "Expression Language Probe", conf, why, sig, "JSP expression evaluation inside harmless view tag.", "Review JSP expression handling.")
 
     # 7. Sensitive Configuration & Environment File Exposure (Requirement 9: HTTP 200 on .env/.git is a critical leak)
     is_sensitive_config = bool(re.search(r'(?:^|/)(?:\.env|\.git/(?:config|HEAD)|\.svn/entries|actuator/(?:env|heapdump)|web\.xml|wp-config\.php|database\.yml|settings\.py)(?:$|\?)', clean_p))
@@ -13495,16 +13523,15 @@ def evaluate_web_security_event(method: str, path: str, status: int, user: str, 
         else:
             return "HTTP_VERB_TAMPERING", "info", f"Disallowed HTTP {method_upper} Blocked", "T1190 - Exploit Public-Facing Application", make_evidence("W11", "HTTP Method Blocked", "LOW", f"Non-standard method {method_upper} blocked with HTTP {status}.", [f"Method {method_upper}", f"HTTP {status}"], "Web server correctly rejected non-standard verb.", "No action needed.")
 
-    # 9. Automated Script / Bot Tool Access
+    # 9. Automated Script / Bot Tool Access (only explicit configured monitoring IPs are exempted)
     if AUTOMATED_SCRAPER_UA.search(full_line) or AUTOMATED_SCRAPER_UA.search(clean_p):
         if not any(k in clean_p for k in ("robots.txt", "favicon.ico", ".css", ".js")):
-            if is_internal:
+            if is_configured_monitoring_ip(ip):
                 return "HTTP_ACCESS", "info", None, None, {}
-            else:
-                return "API_SCRAPING", "low", "Automated Script / Bot Tool Access", "T1114 - Email/Data Collection", make_evidence("W12", "Automated Tool Access", "LOW", f"Request with automated script User-Agent from {ip}.", ["Scraper User-Agent signature", f"External IP: {ip}"], "Legitimate external API integration partner or developer script.", "Verify client IP ownership.")
+            return "API_SCRAPING", "low", "Automated Script / Bot Tool Access", "T1114 - Email/Data Collection", make_evidence("W12", "Automated Tool Access", "LOW", f"Request with automated script User-Agent from {ip} ({network_zone}).", ["Scraper User-Agent signature", f"Network zone: {network_zone}", f"Source IP: {ip}"], "Legitimate external API integration partner or configured monitoring script.", "Verify client IP ownership or add monitoring IP to `monitoring_healthcheck_ips` if authorized.")
 
     # 10. High-Volume Mass Parameter Scraping / IDOR Enumeration
-    is_scraping, is_confirmed_exfil = check_mass_scraping_detection(ip, user, path, method=method_upper, raw_line=raw_line)
+    is_scraping, is_confirmed_exfil = check_mass_scraping_detection(ip, user, path, method=method_upper, raw_line=raw_line, app_id=app_id)
     if is_scraping:
         sev = "high" if not is_internal else "medium"
         conf = "HIGH" if is_confirmed_exfil else "MEDIUM"
@@ -13627,10 +13654,22 @@ def evaluate_postgres_security_event(raw_line: str, project_id: Optional[int] = 
         # Privilege Escalation / Superuser Grants
         if re.search(r'statement:\s*(?:ALTER|CREATE)\s+(?:USER|ROLE).*\bSUPERUSER\b', msg, re.IGNORECASE) or \
            re.search(r'statement:\s*GRANT\s+(?:pg_execute_server_program|pg_read_server_files|pg_write_server_files)\b', msg, re.IGNORECASE) or \
-           re.search(r'statement:\s*GRANT\s+ALL\s+PRIVILEGES\s+ON\s+DATABASE\b', msg, re.IGNORECASE):
+           re.search(r'statement:\s*GRANT\s+ALL(?:\s+PRIVILEGES)?\s+ON\s+DATABASE\b', msg, re.IGNORECASE):
             return 'DB_PRIVILEGE_ESCALATION', 'critical', 'Database Superuser Privilege Escalation', 'T1078 - Valid Accounts', user, client_ip, db_name, level, {}
         elif re.search(r'statement:\s*GRANT\s+ALL\b', msg, re.IGNORECASE):
-            return 'DB_MAINTENANCE', 'info', 'Routine Database Schema Permission Sync', 'Benign Maintenance', user, client_ip, db_name, level, {}
+            if is_approved_db_grant_all_context(user, app_id=app_id):
+                return 'DB_MAINTENANCE', 'info', 'Routine Database Schema Permission Sync', 'Benign Maintenance', user, client_ip, db_name, level, {}
+            return (
+                'DB_PRIVILEGE_ESCALATION',
+                'high',
+                f'Unauthorized Database Object Privilege Grant (GRANT ALL by {user or "unknown"})',
+                'T1078 - Valid Accounts',
+                user,
+                client_ip,
+                db_name,
+                level,
+                {'why_it_fired': f'Table/schema GRANT ALL executed by unapproved role {user or "unknown"} outside approved admin allowlist'},
+            )
 
         # Routine application DML
         return 'DB_LOG', 'info', None, None, user, client_ip, db_name, level, {}
@@ -13918,19 +13957,16 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 ev_type, sev, rule_title, mitre_tag = eval_res
                 evidence_dict = {}
 
-            # Check per-application allowlists before creating security alerts
-            if db.is_request_allowlisted(actual_app_id, raw_path, c_ip, user):
+            # Check per-application allowlists on clean_path before creating non-info behavioral alerts (never overrides attacks)
+            if sev != "info" and db.is_request_allowlisted(actual_app_id, raw_path, c_ip, user):
                 ev_type = "ALLOWLIST_HIT"
                 sev = "info"
                 evidence_dict["why_it_fired"] = "Matched active per-application allowlist"
 
-
             clean_path = raw_path.split("?")[0].lower()
-            if STATIC_EXT_RE.search(clean_path) and sev == "info":
+            if STATIC_EXT_RE.search(clean_path) and sev == "info" and status_code in (200, 304):
                 continue
             if is_path_suppressed(actual_app_id, raw_path):
-                continue
-            if "pagecontext.request.contextpath" in raw_path.lower():
                 continue
 
             if sev == "info" and ev_type in ("HTTP_ACCESS", "HTTP_REQUEST"):
@@ -13969,13 +14005,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
 
         # 3. Application stdout / catalina.out
         cat_lower = raw_line.lower()
-        if any(k in cat_lower for k in [
-            "info [main]", "info [catalina", "server startup in", 
-            "deploying web application", "deployment of web application",
-            "at org.apache.catalina", "at org.apache.coyote", "at org.apache.tomcat",
-            "jar was scanned for tlds", "sessionlistener", "cookie processor"
-        ]):
-            continue
+        cat_upper = raw_line.upper()
 
         ev_type = "APP_LOG"
         sev = "info"
@@ -13986,67 +14016,86 @@ def api_app_events(request: Request, payload: dict = Body(...)):
         url_path = None
         status_code = None
 
-        if any(k in cat_lower for k in ("auth_failure", "authentication failed", "invalid password", "bad credentials", "login failed")):
-            ev_type = "AUTH_FAILURE"
-            sev = "medium"
-            rule_title = "Failed User Authentication"
-            mitre_tag = "T1110 - Brute Force"
-            url_path = "/login.jsp"
-            status_code = 401
-            m_u = re.search(r'''user:?\s*['"]?([^\s'",]+)['"]?''', raw_line, re.IGNORECASE)
-            if m_u:
-                cat_user = m_u.group(1).strip()
-                rule_title = f"Failed User Authentication ({cat_user})"
+        # High-fidelity fatal JVM/Tomcat OOM detection evaluated BEFORE startup/framework exclusions and user/IP gates
+        if "OUTOFMEMORYERROR" in cat_upper or "STACKOVERFLOWERROR" in cat_upper:
+            ev_type = "TOMCAT_CRITICAL_ERROR"
+            sev = "critical"
+            rule_title = "Application Fatal Error Alert (OutOfMemoryError)"
+            mitre_tag = "T1499 - Endpoint Denial of Service"
+            status_code = 500
             m_ip = re.search(r'(?:from\s+ip:?|ip:?)\s*([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})', raw_line, re.IGNORECASE)
             if m_ip:
                 cat_ip = m_ip.group(1).strip()
-        elif any(k in cat_lower for k in ("login successful", "successful login", "logged in", "user logged in", "session created for")):
-            ev_type = "USER_LOGIN"
-            sev = "info"
-            rule_title = "User Authentication Successful"
-            m_u = re.search(r"""(?:user|for user|username):?\s*['"]?([a-zA-Z0-9_\-\.\@]+)['"]?""", raw_line, re.IGNORECASE)
-            if m_u:
-                cat_user = m_u.group(1).strip()
-                rule_title = f"User Login ({cat_user})"
-            m_ip = re.search(r'(?:from\s+ip:?|ip:?)\s*([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})', raw_line, re.IGNORECASE)
-            if m_ip:
-                cat_ip = m_ip.group(1).strip()
-            url_path = "/login"
-            status_code = 200
-        elif "privilege_violation" in cat_lower or "restricted admin access" in cat_lower:
-            m_priv = re.search(r'''user\s*['"]([^\'\"]+)['"].*?to\s*([^\s]+).*?from ip:?\s*([^\s]+)''', raw_line, re.IGNORECASE)
-            if m_priv:
-                cat_user = m_priv.group(1)
-                url_path = m_priv.group(2)
-                cat_ip = m_priv.group(3)
-            ev_type = "ADMIN_ACCESS_ABUSE"
-            sev = "high"
-            rule_title = f"Restricted Admin Privilege Violation ({cat_user or 'unknown'})"
-            mitre_tag = "T1078 - Valid Accounts"
-            status_code = 403
-        elif any(k in cat_lower for k in ("psqlexception", "sqlexception", "syntax error at or near", "jdbcexception")):
-            ev_type = "DB_EXCEPTION"
-            sev = "high"
-            rule_title = "Correlated Database SQL Execution Exception"
-            mitre_tag = "T1190 - Exploit Public-Facing Application"
-            with _cross_log_lock:
-                _recent_cross_log_db_errors.append((time.time(), raw_line, actual_app_id))
-        elif any(k in cat_lower for k in ("severe", "fatal")):
-            ev_type = "APP_EXCEPTION"
-            sev = "info"
-            rule_title = "Application Runtime Exception"
-        elif "exception" in cat_lower:
-            if any(fw in cat_lower for fw in ("org.apache.", "java.lang.", "java.util.", "classnotfound")):
+        else:
+            if any(k in cat_lower for k in [
+                "info [main]", "info [catalina", "server startup in", 
+                "deploying web application", "deployment of web application",
+                "at org.apache.catalina", "at org.apache.coyote", "at org.apache.tomcat",
+                "jar was scanned for tlds", "sessionlistener", "cookie processor"
+            ]):
                 continue
-            ev_type = "APP_EXCEPTION"
-            sev = "info"
-            rule_title = "Application Runtime Exception"
-        elif "warn" in cat_lower:
-            ev_type = "APP_WARN"
-            sev = "info"
 
-        if ev_type in ("APP_LOG", "APP_WARN", "APP_EXCEPTION") and sev == "info" and not cat_user and not cat_ip:
-            continue
+            if any(k in cat_lower for k in ("auth_failure", "authentication failed", "invalid password", "bad credentials", "login failed")):
+                ev_type = "AUTH_FAILURE"
+                sev = "medium"
+                rule_title = "Failed User Authentication"
+                mitre_tag = "T1110 - Brute Force"
+                url_path = "/login.jsp"
+                status_code = 401
+                m_u = re.search(r'''user:?\s*['"]?([^\s'",]+)['"]?''', raw_line, re.IGNORECASE)
+                if m_u:
+                    cat_user = m_u.group(1).strip()
+                    rule_title = f"Failed User Authentication ({cat_user})"
+                m_ip = re.search(r'(?:from\s+ip:?|ip:?)\s*([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})', raw_line, re.IGNORECASE)
+                if m_ip:
+                    cat_ip = m_ip.group(1).strip()
+            elif any(k in cat_lower for k in ("login successful", "successful login", "logged in", "user logged in", "session created for")):
+                ev_type = "USER_LOGIN"
+                sev = "info"
+                rule_title = "User Authentication Successful"
+                m_u = re.search(r"""(?:user|for user|username):?\s*['"]?([a-zA-Z0-9_\-\.\@]+)['"]?""", raw_line, re.IGNORECASE)
+                if m_u:
+                    cat_user = m_u.group(1).strip()
+                    rule_title = f"User Login ({cat_user})"
+                m_ip = re.search(r'(?:from\s+ip:?|ip:?)\s*([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})', raw_line, re.IGNORECASE)
+                if m_ip:
+                    cat_ip = m_ip.group(1).strip()
+                url_path = "/login"
+                status_code = 200
+            elif "privilege_violation" in cat_lower or "restricted admin access" in cat_lower:
+                m_priv = re.search(r'''user\s*['"]([^\'\"]+)['"].*?to\s*([^\s]+).*?from ip:?\s*([^\s]+)''', raw_line, re.IGNORECASE)
+                if m_priv:
+                    cat_user = m_priv.group(1)
+                    url_path = m_priv.group(2)
+                    cat_ip = m_priv.group(3)
+                ev_type = "ADMIN_ACCESS_ABUSE"
+                sev = "high"
+                rule_title = f"Restricted Admin Privilege Violation ({cat_user or 'unknown'})"
+                mitre_tag = "T1078 - Valid Accounts"
+                status_code = 403
+            elif any(k in cat_lower for k in ("psqlexception", "sqlexception", "syntax error at or near", "jdbcexception")):
+                ev_type = "DB_EXCEPTION"
+                sev = "high"
+                rule_title = "Correlated Database SQL Execution Exception"
+                mitre_tag = "T1190 - Exploit Public-Facing Application"
+                with _cross_log_lock:
+                    _recent_cross_log_db_errors.append((time.time(), raw_line, actual_app_id))
+            elif any(k in cat_lower for k in ("severe", "fatal")):
+                ev_type = "APP_EXCEPTION"
+                sev = "info"
+                rule_title = "Application Runtime Exception"
+            elif "exception" in cat_lower:
+                if any(fw in cat_lower for fw in ("org.apache.", "java.lang.", "java.util.", "classnotfound")):
+                    continue
+                ev_type = "APP_EXCEPTION"
+                sev = "info"
+                rule_title = "Application Runtime Exception"
+            elif "warn" in cat_lower:
+                ev_type = "APP_WARN"
+                sev = "info"
+
+            if ev_type in ("APP_LOG", "APP_WARN", "APP_EXCEPTION") and sev == "info" and not cat_user and not cat_ip:
+                continue
 
         payload_json = psycopg2.extras.Json(ev) if sev in ("medium", "high", "critical") else None
         bulk_events.append((
@@ -14055,13 +14104,13 @@ def api_app_events(request: Request, payload: dict = Body(...)):
             None, None, None
         ))
 
-        if sev in ("medium", "high", "critical") and (cat_ip or cat_user):
+        if sev in ("medium", "high", "critical") and (cat_ip or cat_user or ev_type == "TOMCAT_CRITICAL_ERROR"):
             security_incidents_to_process.append({
                 "type": "catalina",
                 "sev": sev,
                 "rule_title": rule_title,
                 "mitre_tag": mitre_tag,
-                "attacker_key": f"ip:{cat_ip}" if cat_ip else f"user:{cat_user}",
+                "attacker_key": f"ip:{cat_ip}" if cat_ip else (f"user:{cat_user}" if cat_user else f"node_oom:{node_name or comp_id}"),
                 "user": cat_user,
                 "ip": cat_ip,
                 "summary": raw_line[:200],
@@ -14156,7 +14205,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                             RETURNING id;
                         """, (
                             actual_app_id, inc_title, attacker_key,
-                            'ip' if sample.get("ip") else 'user',
+                            'ip' if sample.get("ip") else ('user' if sample.get("user") else 'node'),
                             sample.get("ip"), sample.get("user"), inc_sev, len(inc_list), psycopg2.extras.Json(list(tactics_set)), should_send_email
                         ))
                         new_inc_row = cur.fetchone()

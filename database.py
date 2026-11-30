@@ -23,6 +23,8 @@ import secrets
 import sqlite3
 import json
 import subprocess
+import ipaddress
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, timedelta
 from typing import Optional
@@ -47,6 +49,7 @@ _SERVER_PID_HISTORY = {}
 _PID_HISTORY_LOCK = threading.Lock()
 _MAX_PIDS_PER_SERVER = 500
 _PID_HISTORY_TTL = 86400.0
+_SETTINGS_CACHE_VERSION = 0
 
 
 def _clean_extracted_path(path_val: str) -> str:
@@ -2288,6 +2291,11 @@ def init_db():
             app_siem_db.init_app_siem_schema(conn)
         except Exception as e_app:
             logger.error(f"Error initializing Application SIEM schema: {e_app}")
+
+        try:
+            seed_default_app_allowlists(conn)
+        except Exception as e_seed_al:
+            logger.debug(f"seed_default_app_allowlists on init_db: {e_seed_al}")
 
         try:
             backfill_historical_audit_attributions()
@@ -7166,6 +7174,7 @@ def get_setting(key, default=None):
     return settings.get(key, default)
 
 def save_setting(key, value):
+    global _SETTINGS_CACHE_VERSION
     conn = get_db_connection()
     if not conn: return False
     try:
@@ -7174,6 +7183,7 @@ def save_setting(key, value):
                 INSERT INTO settings (key, value) VALUES (%s, %s)
                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
             """, (key, str(value)))
+            _SETTINGS_CACHE_VERSION += 1
             if key == 'email_notifications_enabled':
                 global _CACHED_EMAIL_SETTING, _CACHED_EMAIL_TIME
                 import time
@@ -7188,6 +7198,7 @@ def save_setting(key, value):
                     cur.execute("UPDATE settings SET value = %s WHERE key = %s", (str(value), key))
                 else:
                     cur.execute("INSERT INTO settings (key, value) VALUES (%s, %s)", (key, str(value)))
+                _SETTINGS_CACHE_VERSION += 1
                 return True
         except:
             return False
@@ -10230,29 +10241,236 @@ def toggle_rule_shadow_mode(rule_id: int):
     finally:
         conn.close()
 
-def get_app_allowlists(application_id: int):
-    conn = get_db_connection()
-    if not conn: return []
+SQLI_PATTERNS = [
+    re.compile(r"(?:'|%27)\s*(?:or|and)\s+['\"\(]?\w+['\"\(]?\s*(=|<|>|like)\s*['\"\(]?\w+", re.I),
+    re.compile(r"(?:'|%27)\s*(?:or|and)\s+.*?\bselect\b", re.I),
+    re.compile(r"\bunion\s+(?:all\s+)?select\b", re.I),
+    re.compile(r"\bselect\b\s+[^;]+\s+\bfrom\b", re.I),
+    re.compile(r"\b(?:sleep\s*\(\s*\d+\s*\)|pg_sleep\s*\(\s*\d+\s*\)|benchmark\s*\(\s*\d+\s*,|waitfor\s+delay\s+['\"][0-9:]+['\"])", re.I),
+    re.compile(r"\b(?:information_schema\.(?:tables|columns|schemata)|into\s+(?:outfile|dumpfile)|extractvalue\s*\(|updatexml\s*\(|load_file\s*\()", re.I),
+    re.compile(r"(?:'|%27)\s*(?:--\s+|\/\*.*?\*\/|#\s+)", re.I),
+    re.compile(r";\s*(?:exec(?:\s+xp_\w+)?|drop\s+table|insert\s+into|delete\s+from)\b", re.I),
+]
+
+XSS_PATTERNS = [
+    re.compile(r"(?:<|%3c)\s*script\b", re.I),
+    re.compile(r"javascript:\s*(?:alert|prompt|confirm|eval|document\.|window\.)", re.I),
+    re.compile(r"(?:<|%3c|[\"\']\s*)[^>]*?\b(?:onerror|onload|onunload|onmouseover|onclick|onfocus)\s*=", re.I),
+    re.compile(r"(?:<|%3c)\s*(?:iframe|embed|object|base)\b", re.I),
+    re.compile(r"(?:document\.(?:cookie|location|write)|window\.location)\b", re.I),
+]
+
+WEBSHELL_FILE_RE = re.compile(
+    r'(?:^|/)(?:(?:cmd|shell|root|chopper)\.jsp|(?:b374k(?:\.php)?|c99\.php|r57\.php|alfa\.php))(?:$|[?#&/])',
+    re.I,
+)
+
+CMD_INJECTION_RE = re.compile(
+    r'(?:\||;|`|&&|\$\()\s*(?:'
+    r'(?:/bin/|/usr/bin/)?(?:sh|bash)\b(?!\s*=)'
+    r'|whoami\b'
+    r'|id(?:\s+-\w+|(?=$|[;&|`)\s]))'
+    r'|uname\s+-a\b'
+    r'|powershell(?:\.exe)?\b'
+    r'|(?:curl|wget)\s+[^\s;&|`)]+'
+    r')'
+    r'|\b(?:curl|wget)\s+(?:[^\s;&|`)]+\s+){0,4}[^\s;&|`)]+\s*\|\s*(?:/bin/|/usr/bin/)?(?:ba|da|z)?sh\b(?!\s*=)',
+    re.I,
+)
+
+TRAVERSAL_SYNTAX_RE = re.compile(r'(?:\.\.[/\\]|\.\.%2[fe])', re.I)
+JNDI_EXPLOIT_RE = re.compile(r'(?:\$\{|\%24\%7b)(?:\$|\%24)?\{?[^}]*(?:jndi|ldap|rmi|dns)[\s:]', re.I)
+BENIGN_PAGECONTEXT_TAG_RE = re.compile(
+    r'(?:\$\{|\%24\%7b|\#\{|\%23\%7b)pagecontext\.request\.contextpath(?:\}|\%7d)',
+    re.I,
+)
+SSTI_PROBE_RE = re.compile(
+    r'(\$\{|\%24\%7b|\#\{|\%23\%7b)(pagecontext|class|loader|application|session|param|request)',
+    re.I,
+)
+
+
+def has_request_attack_indicators(path: str, body: str = "") -> bool:
+    """Return True if URL/query or body carries any SQLi, XSS, cmd injection, traversal, JNDI, or SSTI indicators."""
+    raw_req = str(path or "")
+    parsed = urllib.parse.urlsplit(raw_req)
+    clean_p = parsed.path.lower()
+    query_unquoted = urllib.parse.unquote(parsed.query).lower()
+    body_unquoted = urllib.parse.unquote(str(body or "")).lower()
+    full_target = clean_p + ("?" + query_unquoted if query_unquoted else "")
+    if body_unquoted:
+        full_target = f"{full_target} {body_unquoted}"
+
+    if any(p.search(full_target) for p in SQLI_PATTERNS):
+        return True
+    if any(p.search(full_target) for p in XSS_PATTERNS):
+        return True
+    if WEBSHELL_FILE_RE.search(full_target) or CMD_INJECTION_RE.search(full_target):
+        return True
+    if TRAVERSAL_SYNTAX_RE.search(full_target) or JNDI_EXPLOIT_RE.search(full_target):
+        return True
+    ssti_scrubbed = BENIGN_PAGECONTEXT_TAG_RE.sub("", full_target)
+    if SSTI_PROBE_RE.search(ssti_scrubbed):
+        return True
+    return False
+
+
+# Migrated utility/operational endpoint allowlists (matched against endpoint clean_path ONLY, 90-day review expiry)
+DEFAULT_ENDPOINT_ALLOWLISTS = [
+    ("path_regex", r"(?:^|/)getduplicateknumberswithmtrno(?:/|$)", "soc-admin", "Legacy utility duplicate K-number lookup endpoint (scraping allowlist)"),
+    ("path_regex", r"(?:^|/)verifyknometernumber(?:/|$)", "soc-admin", "Legacy utility K-number/meter verification endpoint (scraping allowlist)"),
+    ("path_regex", r"(?:^|/)updateverifystatus(?:/|$)", "soc-admin", "Utility verification status update endpoint (scraping allowlist)"),
+    ("path_regex", r"(?:^|/)[^/]*consumersurvey[^/]*(?:/|$)", "soc-admin", "Field consumer survey detail/status query endpoint (scraping allowlist)"),
+    ("path_regex", r"(?:^|/)getstocksummary(?:/|$)", "soc-admin", "Dashboard stock summary polling endpoint (scraping allowlist)"),
+    ("path_regex", r"(?:^|/)getassignedtome(?:/|$)", "soc-admin", "Operator assigned-queue polling endpoint (scraping allowlist)"),
+    ("path_regex", r"(?:^|/)getassignedexception(?:/|$)", "soc-admin", "Operator exception-queue polling endpoint (scraping allowlist)"),
+    ("path_regex", r"(?:^|/)showstatus(?:/|$)", "soc-admin", "Operational ticket/meter status endpoint (scraping allowlist)"),
+    ("path_regex", r"(?:^|/)bsmartapi(?:/|$)", "soc-admin", "BSmart application API polling namespace (scraping allowlist)"),
+    ("path_regex", r"(?:^|/)backupforpureswapping(?:/|$)", "soc-admin", "Legitimate meter swapping record lookup endpoint (scraping allowlist)"),
+    ("path_regex", r"(?:^|/)backupfordatacorrection[^/]*(?:/|$)", "soc-admin", "Legitimate meter data correction workflow endpoint (scraping allowlist)"),
+    ("path_regex", r"(?:^|/)admin/css(?:/|$)", "soc-admin", "Admin portal CSS static asset directory"),
+    ("path_regex", r"(?:^|/)admin/js(?:/|$)", "soc-admin", "Admin portal JS static asset directory"),
+    ("path_regex", r"(?:^|/)admin/images(?:/|$)", "soc-admin", "Admin portal image static asset directory"),
+    ("path_regex", r"(?:^|/)(?:autocomplete|suggest|lookup|searchconsumer|searchmeter|duplicatekno)[^/]*(?:/|$)", "soc-admin", "Interactive consumer/meter autocomplete & lookup endpoints"),
+]
+
+_allowlist_cache = {}
+_allowlist_cache_ts = 0.0
+_allowlist_cache_lock = threading.Lock()
+
+
+def invalidate_allowlist_cache():
+    global _allowlist_cache, _allowlist_cache_ts
+    with _allowlist_cache_lock:
+        _allowlist_cache = {}
+        _allowlist_cache_ts = 0.0
+
+
+def _is_allowlist_expired(expires_at) -> bool:
+    """Return True when an allowlist rule's expires_at timestamp has passed."""
+    if expires_at is None or expires_at == "":
+        return False
+    try:
+        if isinstance(expires_at, datetime):
+            dt = expires_at
+        else:
+            raw_s = str(expires_at).strip().replace("Z", "+00:00")
+            dt = datetime.fromisoformat(raw_s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt <= datetime.now(timezone.utc)
+    except Exception:
+        return False
+
+
+def seed_default_app_allowlists(existing_conn=None, force: bool = False):
+    """Migrate operational/utility endpoints into app_detection_allowlists with 90-day expiry."""
+    conn = existing_conn or get_db_connection()
+    if not conn:
+        return 0
+    inserted = 0
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM app_detection_allowlists WHERE application_id = %s ORDER BY id DESC;", (application_id,))
-            return cur.fetchall() or []
+            if not force:
+                try:
+                    cur.execute("SELECT value FROM settings WHERE key = 'default_endpoint_allowlists_migrated_v1';")
+                    row = cur.fetchone()
+                    if row and (row.get("value") if isinstance(row, dict) else row[0]) == "1":
+                        return 0
+                except Exception:
+                    pass
+
+            expires_dt = datetime.now(timezone.utc) + timedelta(days=90)
+            now_dt = datetime.now(timezone.utc)
+            for ptype, pval, owner, reason in DEFAULT_ENDPOINT_ALLOWLISTS:
+                cur.execute("""
+                    SELECT id FROM app_detection_allowlists
+                    WHERE application_id IS NULL AND pattern_type = %s AND pattern_value = %s
+                    LIMIT 1;
+                """, (ptype, pval))
+                if not cur.fetchone():
+                    cur.execute("""
+                        INSERT INTO app_detection_allowlists (application_id, pattern_type, pattern_value, owner, reason, expires_at, created_at)
+                        VALUES (NULL, %s, %s, %s, %s, %s, %s);
+                    """, (ptype, pval, owner, reason, expires_dt, now_dt))
+                    inserted += 1
+
+            try:
+                cur.execute("""
+                    INSERT INTO settings (key, value) VALUES ('default_endpoint_allowlists_migrated_v1', '1')
+                    ON CONFLICT (key) DO UPDATE SET value = '1';
+                """)
+            except Exception:
+                try:
+                    cur.execute("UPDATE settings SET value = '1' WHERE key = 'default_endpoint_allowlists_migrated_v1';")
+                    if cur.rowcount == 0:
+                        cur.execute("INSERT INTO settings (key, value) VALUES ('default_endpoint_allowlists_migrated_v1', '1');")
+                except Exception:
+                    pass
+            if hasattr(conn, "commit"):
+                conn.commit()
+        invalidate_allowlist_cache()
+        return inserted
     except Exception as e:
+        logger.debug(f"seed_default_app_allowlists note: {e}")
+        return inserted
+    finally:
+        if existing_conn is None and conn:
+            conn.close()
+
+
+def get_app_allowlists(application_id: Optional[int] = None):
+    global _allowlist_cache_ts
+    now_t = time.time()
+    cache_key = int(application_id) if application_id is not None else 0
+    with _allowlist_cache_lock:
+        if now_t - _allowlist_cache_ts < 15.0 and cache_key in _allowlist_cache:
+            return _allowlist_cache[cache_key]
+
+    conn = get_db_connection()
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cur:
+            if application_id is not None:
+                cur.execute("""
+                    SELECT * FROM app_detection_allowlists
+                    WHERE application_id = %s OR application_id IS NULL
+                    ORDER BY id DESC;
+                """, (application_id,))
+            else:
+                cur.execute("""
+                    SELECT * FROM app_detection_allowlists
+                    WHERE application_id IS NULL
+                    ORDER BY id DESC;
+                """)
+            rows = [dict(r) for r in (cur.fetchall() or [])]
+        with _allowlist_cache_lock:
+            _allowlist_cache[cache_key] = rows
+            _allowlist_cache_ts = now_t
+        return rows
+    except Exception:
         return []
     finally:
         conn.close()
 
-def add_app_allowlist(application_id: int, pattern_type: str, pattern_value: str, owner: str, reason: str, expires_days: int = 90):
+
+def add_app_allowlist(application_id: Optional[int], pattern_type: str, pattern_value: str, owner: str, reason: str, expires_days: int = 90):
     conn = get_db_connection()
-    if not conn: return False
+    if not conn:
+        return False
     try:
+        expires_dt = datetime.now(timezone.utc) + timedelta(days=int(expires_days))
+        now_dt = datetime.now(timezone.utc)
         with conn.cursor() as cur:
             cur.execute("""
                 INSERT INTO app_detection_allowlists (application_id, pattern_type, pattern_value, owner, reason, expires_at, created_at)
-                VALUES (%s, %s, %s, %s, %s, NOW() + (%s || ' days')::INTERVAL, NOW()) RETURNING id;
-            """, (application_id, pattern_type, pattern_value, owner, reason, str(expires_days)))
-            rid = cur.fetchone()["id"]
+                VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id;
+            """, (application_id, pattern_type, pattern_value, owner, reason, expires_dt, now_dt))
+            row = cur.fetchone()
+            rid = (row["id"] if isinstance(row, dict) else row[0]) if row else None
             conn.commit()
+            invalidate_allowlist_cache()
             return rid
     except Exception as e:
         logger.error(f"Error adding allowlist: {e}")
@@ -10260,24 +10478,43 @@ def add_app_allowlist(application_id: int, pattern_type: str, pattern_value: str
     finally:
         conn.close()
 
-def is_request_allowlisted(application_id: int, path: str, client_ip: str, user: str = None) -> bool:
-    """Check if request matches an active per-application allowlist rule and track hits."""
-    if not application_id: return False
+
+def is_request_allowlisted(application_id: Optional[int], path: str, client_ip: str, user: str = None, body: str = "") -> bool:
+    """Check if request matches an active (non-expired) allowlist rule using clean endpoint path ONLY and zero attack indicators."""
+    # Never apply allowlist if SQLi/XSS/command injection/traversal/SSTI indicators exist anywhere in query or body
+    if has_request_attack_indicators(path, body):
+        return False
+
     allowlists = get_app_allowlists(application_id)
-    if not allowlists: return False
+    if not allowlists:
+        return False
+
+    clean_path = urllib.parse.unquote(urllib.parse.urlsplit(str(path or "")).path or "/")
 
     for al in allowlists:
+        if _is_allowlist_expired(al.get("expires_at")):
+            continue
         ptype = al.get("pattern_type")
         pval = al.get("pattern_value", "")
         matched = False
         if ptype == "path_regex":
             try:
-                if re.search(pval, path, re.IGNORECASE): matched = True
-            except: pass
+                if re.search(pval, clean_path, re.IGNORECASE):
+                    matched = True
+            except Exception:
+                pass
         elif ptype == "ip_subnet":
-            if pval and pval in client_ip: matched = True
+            try:
+                ip_obj = ipaddress.ip_address((client_ip or "").strip())
+                net_obj = ipaddress.ip_network(pval.strip(), strict=False)
+                if ip_obj in net_obj:
+                    matched = True
+            except Exception:
+                if pval and client_ip and client_ip.strip() == pval.strip():
+                    matched = True
         elif ptype == "user_name":
-            if user and pval.lower() == user.lower(): matched = True
+            if user and pval and pval.lower() == user.lower():
+                matched = True
 
         if matched:
             try:
@@ -10298,7 +10535,7 @@ def is_request_allowlisted(application_id: int, path: str, client_ip: str, user:
 
 
 def is_db_operation_allowlisted(application_id: int, db_user: str = None, client_ip: str = None, db_name: str = None) -> bool:
-    """Check if database event matches an active per-application allowlist rule and track hits."""
+    """Check if database event matches an active (non-expired) per-application allowlist rule and track hits."""
     if not application_id:
         return False
     allowlists = get_app_allowlists(application_id)
@@ -10306,6 +10543,8 @@ def is_db_operation_allowlisted(application_id: int, db_user: str = None, client
         return False
 
     for al in allowlists:
+        if _is_allowlist_expired(al.get("expires_at")):
+            continue
         ptype = al.get("pattern_type")
         pval = al.get("pattern_value", "")
         matched = False
@@ -10335,6 +10574,55 @@ def is_db_operation_allowlisted(application_id: int, db_user: str = None, client
                 pass
             return True
     return False
+
+
+def is_app_or_node_in_maintenance(application_id: Optional[int] = None) -> bool:
+    """Return True when the target application or any linked server is in maintenance / active timed change window."""
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            if application_id is not None:
+                try:
+                    cur.execute("SELECT status, settings FROM applications WHERE id = %s;", (application_id,))
+                    row = cur.fetchone()
+                    if row:
+                        rd = dict(row)
+                        if str(rd.get("status") or "").upper() == "MAINT":
+                            return True
+                        raw_s = rd.get("settings")
+                        s_dict = json.loads(raw_s) if isinstance(raw_s, str) and raw_s.strip().startswith("{") else (raw_s if isinstance(raw_s, dict) else {})
+                        if s_dict.get("maintenance_mode") is True:
+                            return True
+                except Exception:
+                    pass
+                try:
+                    cur.execute("""
+                        SELECT s.id, s.is_maintenance
+                        FROM application_components ac
+                        JOIN servers s ON s.id = ac.linked_server_id
+                        WHERE ac.application_id = %s AND ac.linked_server_id IS NOT NULL;
+                    """, (application_id,))
+                    for sr in (cur.fetchall() or []):
+                        sd = dict(sr)
+                        if sd.get("is_maintenance") or get_active_timed_change_window(int(sd["id"])):
+                            return True
+                except Exception:
+                    pass
+            else:
+                try:
+                    cur.execute("SELECT id FROM servers WHERE is_maintenance = TRUE LIMIT 1;")
+                    if cur.fetchone():
+                        return True
+                except Exception:
+                    if hasattr(conn, "rollback"):
+                        conn.rollback()
+        return False
+    except Exception:
+        return False
+    finally:
+        conn.close()
 
 
 def get_project_subnets(project_id: int):

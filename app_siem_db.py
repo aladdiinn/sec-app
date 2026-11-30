@@ -429,6 +429,8 @@ def init_app_siem_schema(conn):
                     owner VARCHAR(100),
                     reason TEXT NOT NULL,
                     expires_at TIMESTAMPTZ,
+                    hit_count INTEGER DEFAULT 0,
+                    last_hit_at TIMESTAMPTZ,
                     created_at TIMESTAMPTZ DEFAULT NOW()
                 );
                 CREATE TABLE IF NOT EXISTS rule_feedback (
@@ -445,6 +447,17 @@ def init_app_siem_schema(conn):
             conn.commit()
         except Exception:
             conn.rollback()
+
+        for col, col_type in [
+            ("hit_count", "INTEGER DEFAULT 0"),
+            ("last_hit_at", "TIMESTAMPTZ"),
+            ("expires_at", "TIMESTAMPTZ"),
+        ]:
+            try:
+                cur.execute(f"ALTER TABLE app_detection_allowlists ADD COLUMN IF NOT EXISTS {col} {col_type};")
+                conn.commit()
+            except Exception:
+                conn.rollback()
     logger.info("Application SIEM database schema initialized successfully.")
     
 
