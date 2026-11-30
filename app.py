@@ -3050,12 +3050,16 @@ def _build_securepulse_audit_rules_snippet() -> str:
 
     RULES_FILE="/etc/audit/rules.d/securepulse.rules"
 
+    append_unique_rule() {
+        local rule_line="$1"
+        grep -qxF -- "$rule_line" "$RULES_FILE" 2>/dev/null || echo "$rule_line" >> "$RULES_FILE"
+    }
+
     # Dynamic canonical binary resolution across distros (Ubuntu/Debian vs RHEL/CentOS)
     # Uses `type -P` so bash builtins (e.g. kill) resolve external binaries when present,
-    # resolves real ELF path via readlink -f, and deduplicates lines to avoid Rule exists errors.
-    add_exec_rule() {
+    # and resolves the real ELF path via readlink -f.
+    resolve_canonical_bin() {
         local bin_cmd="$1"
-        local bin_key="$2"
         local resolved_bin=""
         resolved_bin=$(type -P "$bin_cmd" 2>/dev/null || true)
         if [ -z "$resolved_bin" ]; then
@@ -3067,10 +3071,17 @@ def _build_securepulse_audit_rules_snippet() -> str:
             done
         fi
         if [ -n "$resolved_bin" ] && [ -x "$resolved_bin" ]; then
-            local canonical_bin
-            canonical_bin=$(readlink -f "$resolved_bin" 2>/dev/null || echo "$resolved_bin")
-            local rule_line="-w $canonical_bin -p x -k $bin_key"
-            grep -qxF -- "$rule_line" "$RULES_FILE" 2>/dev/null || echo "$rule_line" >> "$RULES_FILE"
+            readlink -f "$resolved_bin" 2>/dev/null || echo "$resolved_bin"
+        fi
+    }
+
+    add_exec_rule() {
+        local bin_cmd="$1"
+        local bin_key="$2"
+        local canonical_bin=""
+        canonical_bin=$(resolve_canonical_bin "$bin_cmd")
+        if [ -n "$canonical_bin" ]; then
+            append_unique_rule "-w $canonical_bin -p x -k $bin_key"
         fi
     }
 
@@ -3078,13 +3089,23 @@ def _build_securepulse_audit_rules_snippet() -> str:
     add_interactive_exec_rule() {
         local bin_cmd="$1"
         local bin_key="$2"
-        local resolved_bin=""
-        resolved_bin=$(type -P "$bin_cmd" 2>/dev/null || true)
-        if [ -n "$resolved_bin" ] && [ -x "$resolved_bin" ]; then
-            local canonical_bin
-            canonical_bin=$(readlink -f "$resolved_bin" 2>/dev/null || echo "$resolved_bin")
-            local rule_line="-a always,exit -F path=$canonical_bin -F perm=x -F auid>=1000 -F auid!=-1 -k $bin_key"
-            grep -qxF -- "$rule_line" "$RULES_FILE" 2>/dev/null || echo "$rule_line" >> "$RULES_FILE"
+        local canonical_bin=""
+        canonical_bin=$(resolve_canonical_bin "$bin_cmd")
+        if [ -n "$canonical_bin" ]; then
+            append_unique_rule "-a always,exit -F path=$canonical_bin -F perm=x -F auid>=1000 -F auid!=-1 -k $bin_key"
+        fi
+    }
+
+    # Only emit file/directory watches when the path exists on this host so optional paths
+    # (/root/.ssh, /etc/netplan, /application, /data, etc.) never abort auditctl rule loading.
+    add_path_watch() {
+        local target_path="$1"
+        local perms="$2"
+        local watch_key="$3"
+        if [ -e "$target_path" ]; then
+            append_unique_rule "-w $target_path -p $perms -k $watch_key"
+        else
+            echo "[INFO] Skipping missing audit watch path: $target_path"
         fi
     }
 
@@ -3093,65 +3114,22 @@ def _build_securepulse_audit_rules_snippet() -> str:
 -D
 -b 8192
 -f 1
-
-# 1. Identity and Privilege Escalation
--w /etc/passwd -p wa -k identity
--w /etc/shadow -p wa -k identity
--w /etc/group -p wa -k identity
--w /etc/gshadow -p wa -k identity
--w /usr/sbin/usermod -p x -k identity
--w /etc/sudoers -p wa -k scope
--w /etc/sudoers.d/ -p wa -k scope
-
-# 2. Remote Access and SSH
--w /etc/ssh/sshd_config -p wa -k remote_access
--w /etc/ssh/sshd_config.d -p wa -k remote_access
--w /root/.ssh/authorized_keys -p wa -k ssh_persistence
-
-# 3. Scheduled Tasks (Cron)
--w /etc/crontab -p wa -k scheduled_tasks
--w /etc/cron.hourly/ -p wa -k scheduled_tasks
--w /etc/cron.daily/ -p wa -k scheduled_tasks
--w /var/spool/cron/ -p wa -k scheduled_tasks
+-i
 
 # 4. Kernel Modules (Rootkits)
--w /usr/sbin/insmod -p x -k modules
--w /usr/sbin/rmmod -p x -k modules
--w /usr/sbin/modprobe -p x -k modules
 -a always,exit -F arch=b64 -S init_module -S finit_module -S delete_module -F auid>=1000 -F auid!=-1 -k modules
 
 # 5. Time and Network Configuration
 -a always,exit -F arch=b64 -S adjtimex -S settimeofday -S clock_settime -F auid>=1000 -F auid!=-1 -k time-change
--w /etc/localtime -p wa -k time-change
 -a always,exit -F arch=b64 -S sethostname -S setdomainname -F auid>=1000 -F auid!=-1 -k system-locale
--w /etc/hosts -p wa -k system-locale
--w /etc/hostname -p wa -k system-locale
--w /etc/netplan/ -p wa -k system-locale
-
-# 6. AppArmor MAC Policy
--w /etc/apparmor/ -p wa -k MAC-policy
--w /etc/apparmor.d/ -p wa -k MAC-policy
 
 # 7. File Permissions and Deletion
 -a always,exit -F arch=b64 -S fchmod,fchmodat -F auid>=1000 -F auid!=-1 -k perm_mod
 -a always,exit -F arch=b64 -S fchown,fchownat -F auid>=1000 -F auid!=-1 -k perm_mod
--w /usr/bin/chattr -p x -k perm_mod
 -a always,exit -F arch=b64 -S unlinkat -S renameat -S renameat2 -F auid>=1000 -F auid!=-1 -k delete
-
-# 8. Logins and Sessions
--w /var/log/faillog -p wa -k logins
--w /var/log/lastlog -p wa -k logins
--w /var/run/utmp -p wa -k session
--w /var/log/wtmp -p wa -k session
--w /var/log/btmp -p wa -k session
 
 # 9. System Mounts
 -a always,exit -F arch=b64 -S mount -F auid>=1000 -F auid!=-1 -k mounts
-
-# 10. Custom Directory Monitoring
--w /application -p wa -k app_mod
--w /data -p wa -k data_mod
--w /home -p wa -k home_mod
 
 # 11. Command Execution Tracking (user attribution for tools attackers/operators abuse)
 # Known shell builtin gaps:
@@ -3160,9 +3138,72 @@ def _build_securepulse_audit_rules_snippet() -> str:
 #     and pkill/killall + external /bin/kill provide full execve coverage.
 #   - `history -c` / `unset HISTFILE` are shell builtins unwatchable via execve;
 #     file watch on /root/.bash_history catches truncation/deletion attempts instead.
--w /root/.bash_history -p wa -k history_tamper
 -a always,exit -F arch=b64 -S kill -F a1=9 -F auid>=1000 -F auid!=-1 -k process_kill
 AUDIT_EOF
+
+    # 1. Identity and Privilege Escalation (guarded path & canonical binary watches)
+    add_path_watch /etc/passwd wa identity
+    add_path_watch /etc/shadow wa identity
+    add_path_watch /etc/group wa identity
+    add_path_watch /etc/gshadow wa identity
+    add_exec_rule usermod identity
+    add_path_watch /etc/sudoers wa scope
+    add_path_watch /etc/sudoers.d/ wa scope
+
+    # 2. Remote Access and SSH
+    add_path_watch /etc/ssh/sshd_config wa remote_access
+    add_path_watch /etc/ssh/sshd_config.d wa remote_access
+    if [ -e /root/.ssh/authorized_keys ]; then
+        append_unique_rule "-w /root/.ssh/authorized_keys -p wa -k ssh_persistence"
+    elif [ -d /root/.ssh ]; then
+        append_unique_rule "-w /root/.ssh -p wa -k ssh_persistence"
+    else
+        echo "[INFO] Skipping missing audit watch path: /root/.ssh/authorized_keys"
+    fi
+
+    # 3. Scheduled Tasks (Cron)
+    add_path_watch /etc/crontab wa scheduled_tasks
+    add_path_watch /etc/cron.hourly/ wa scheduled_tasks
+    add_path_watch /etc/cron.daily/ wa scheduled_tasks
+    add_path_watch /var/spool/cron/ wa scheduled_tasks
+
+    # 4. Kernel Modules (Binary watches)
+    add_exec_rule insmod modules
+    add_exec_rule rmmod modules
+    add_exec_rule modprobe modules
+
+    # 5. Time and Network Configuration (Files)
+    add_path_watch /etc/localtime wa time-change
+    add_path_watch /etc/hosts wa system-locale
+    add_path_watch /etc/hostname wa system-locale
+    add_path_watch /etc/netplan/ wa system-locale
+
+    # 6. MAC Policy (AppArmor / SELinux)
+    add_path_watch /etc/apparmor/ wa MAC-policy
+    add_path_watch /etc/apparmor.d/ wa MAC-policy
+    add_path_watch /etc/selinux/ wa MAC-policy
+
+    # 7. Immutable / Permission Tools
+    add_exec_rule chattr perm_mod
+
+    # 8. Logins and Sessions
+    add_path_watch /var/log/faillog wa logins
+    add_path_watch /var/log/lastlog wa logins
+    add_path_watch /var/run/utmp wa session
+    add_path_watch /var/log/wtmp wa session
+    add_path_watch /var/log/btmp wa session
+
+    # 10. Custom Directory Monitoring
+    add_path_watch /application wa app_mod
+    add_path_watch /data wa data_mod
+    add_path_watch /home wa home_mod
+
+    # 11. History Tamper (only when root history exists)
+    if [ -e /root/.bash_history ]; then
+        append_unique_rule "-w /root/.bash_history -p wa -k history_tamper"
+    else
+        echo "[INFO] Skipping missing audit watch path: /root/.bash_history"
+    fi
 
     # Cross-distro binary watches resolved at install/rollout time
     add_exec_rule wget recon_tools
@@ -3186,13 +3227,46 @@ AUDIT_EOF
     add_exec_rule passwd identity
     add_interactive_exec_rule systemctl service_control
 
-    if command -v augenrules >/dev/null 2>&1; then
-        augenrules --load >/dev/null 2>&1 || true
-    else
-        auditctl -R "$RULES_FILE" >/dev/null 2>&1 || true
-    fi
     if command -v systemctl >/dev/null 2>&1; then
         systemctl is-active --quiet auditd >/dev/null 2>&1 || systemctl start auditd >/dev/null 2>&1 || true
+    fi
+
+    if command -v auditctl >/dev/null 2>&1 || command -v augenrules >/dev/null 2>&1; then
+        LOAD_OUTPUT=""
+        LOAD_RC=0
+        if command -v augenrules >/dev/null 2>&1; then
+            LOAD_OUTPUT=$(augenrules --load 2>&1) || LOAD_RC=$?
+        else
+            LOAD_OUTPUT=$(auditctl -R "$RULES_FILE" 2>&1) || LOAD_RC=$?
+        fi
+        if [ -n "$LOAD_OUTPUT" ]; then
+            printf '%s\\n' "$LOAD_OUTPUT" | grep -vE '^(/usr)?/sbin/augenrules: No change$' | sed 's/^/[audit] /' || true
+        fi
+
+        if command -v auditctl >/dev/null 2>&1; then
+            LOADED_RULES=$(auditctl -l 2>/dev/null || true)
+            HAS_KILL_RULE=$(printf '%s\\n' "$LOADED_RULES" | grep -cE '(key=|-k )process_kill' || true)
+            if [ "$LOAD_RC" -ne 0 ] || [ "${HAS_KILL_RULE:-0}" -eq 0 ]; then
+                echo "[WARN] Primary audit rule load incomplete (rc=$LOAD_RC, process_kill=${HAS_KILL_RULE:-0}) — reloading via auditctl -c..."
+                DIRECT_TARGET="$RULES_FILE"
+                if [ -s /etc/audit/audit.rules ]; then
+                    DIRECT_TARGET="/etc/audit/audit.rules"
+                fi
+                DIRECT_RC=0
+                DIRECT_OUT=$(auditctl -c -R "$DIRECT_TARGET" 2>&1) || DIRECT_RC=$?
+                if [ -n "$DIRECT_OUT" ]; then
+                    printf '%s\\n' "$DIRECT_OUT" | sed 's/^/[audit-retry] /'
+                fi
+                if [ "$DIRECT_RC" -ne 0 ] && [ "$DIRECT_TARGET" != "$RULES_FILE" ]; then
+                    auditctl -c -R "$RULES_FILE" >/dev/null 2>&1 || true
+                fi
+            fi
+
+            AUDIT_STATUS_NOW=$(auditctl -s 2>/dev/null || true)
+            if printf '%s\\n' "$AUDIT_STATUS_NOW" | grep -qE '^enabled 0$'; then
+                auditctl -e 1 >/dev/null 2>&1 || true
+            fi
+        fi
     fi
 fi"""
 
@@ -9561,7 +9635,8 @@ else
     echo "[INFO] securepulse-agent daemon not currently running on this node."
 fi
 
-BEFORE_COUNT=$(auditctl -l 2>/dev/null | grep -vc '^No rules$' || echo "0")
+BEFORE_COUNT=$(auditctl -l 2>/dev/null | grep -vcE '^(No rules)?$' || true)
+BEFORE_COUNT=${{BEFORE_COUNT:-0}}
 
 # Ensure auditd is installed
 if ! command -v auditctl >/dev/null 2>&1 && ! command -v auditd >/dev/null 2>&1; then
@@ -9580,27 +9655,49 @@ mkdir -p /etc/audit/rules.d/
 
 {rules_snippet}
 
-AFTER_COUNT=$(auditctl -l 2>/dev/null | grep -vc '^No rules$' || echo "0")
-echo "[INFO] Kernel audit rules count: before=$BEFORE_COUNT -> after=$AFTER_COUNT"
+AFTER_COUNT=$(auditctl -l 2>/dev/null | grep -vcE '^(No rules)?$' || true)
+AFTER_COUNT=${{AFTER_COUNT:-0}}
+LOADED_AFTER=$(auditctl -l 2>/dev/null || true)
+KILL_RULES_ACTIVE=$(printf '%s\\n' "$LOADED_AFTER" | grep -cE '(key=|-k )process_kill' || true)
+KILL_RULES_ACTIVE=${{KILL_RULES_ACTIVE:-0}}
+SVC_RULES_ACTIVE=$(printf '%s\\n' "$LOADED_AFTER" | grep -cE '(key=|-k )service_control' || true)
+SVC_RULES_ACTIVE=${{SVC_RULES_ACTIVE:-0}}
+echo "[INFO] Kernel audit rules count: before=$BEFORE_COUNT -> after=$AFTER_COUNT (process_kill=$KILL_RULES_ACTIVE, service_control=$SVC_RULES_ACTIVE)"
 
-# Verify agent process was not touched, modified, or restarted
-if [ -n "$AGENT_PID" ]; then
-    CURRENT_AGENT_PID=$(pgrep -f "node_push_agent.py" || true)
-    AFTER_UPTIME=$(ps -o etime= -p "$CURRENT_AGENT_PID" 2>/dev/null | tr -d ' ' || echo "running")
-    if [ "$CURRENT_AGENT_PID" = "$AGENT_PID" ]; then
-        echo "======================================================================"
-        echo " [VERIFIED] securepulse.rules updated and kernel audit filter active."
-        echo " [VERIFIED] securepulse-agent is UNTOUCHED (PID: $CURRENT_AGENT_PID, Uptime: $BEFORE_UPTIME -> $AFTER_UPTIME)."
-        echo "======================================================================"
+RULES_HEALTH_OK=1
+if [ "$AFTER_COUNT" -eq 0 ] || [ "$KILL_RULES_ACTIVE" -eq 0 ]; then
+    RULES_HEALTH_OK=0
+fi
+
+if [ "$RULES_HEALTH_OK" -eq 1 ]; then
+    # Verify agent process was not touched, modified, or restarted
+    if [ -n "$AGENT_PID" ]; then
+        CURRENT_AGENT_PID=$(pgrep -f "node_push_agent.py" || true)
+        AFTER_UPTIME=$(ps -o etime= -p "$CURRENT_AGENT_PID" 2>/dev/null | tr -d ' ' || echo "running")
+        if [ "$CURRENT_AGENT_PID" = "$AGENT_PID" ]; then
+            echo "======================================================================"
+            echo " [VERIFIED] securepulse.rules updated and kernel audit filter active."
+            echo " [VERIFIED] securepulse-agent is UNTOUCHED (PID: $CURRENT_AGENT_PID, Uptime: $BEFORE_UPTIME -> $AFTER_UPTIME)."
+            echo "======================================================================"
+        else
+            echo "======================================================================"
+            echo " [VERIFIED] securepulse.rules loaded into kernel."
+            echo "======================================================================"
+        fi
     else
         echo "======================================================================"
-        echo " [VERIFIED] securepulse.rules loaded into kernel."
+        echo " [VERIFIED] securepulse.rules updated and kernel audit filter active."
         echo "======================================================================"
     fi
 else
     echo "======================================================================"
-    echo " [VERIFIED] securepulse.rules updated and kernel audit filter active."
+    if auditctl -s 2>/dev/null | grep -qE '^enabled 2$'; then
+        echo " [ERROR] Kernel audit subsystem is locked immutable (enabled 2); reboot required to activate updated rules."
+    else
+        echo " [ERROR] Kernel audit rules failed to load completely (after=$AFTER_COUNT, process_kill=$KILL_RULES_ACTIVE)."
+    fi
     echo "======================================================================"
+    exit 1
 fi
 """
     return Response(content=script, media_type="text/x-shellscript")

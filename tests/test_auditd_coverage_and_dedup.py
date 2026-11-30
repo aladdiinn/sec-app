@@ -933,6 +933,190 @@ class TestAuditdCoverageAndDedup(unittest.TestCase):
         self.assertEqual(len(incs_15), 7, f"Expected all 7 RCE backdoor + human + root SSH incidents, got {incs_15}")
         self.assertTrue(all(i["severity"] == "critical" for i in incs_15))
 
+    def test_audit_rules_guard_missing_paths_and_verify_kernel_load(self):
+        """
+        Regression test for partial kernel audit load (line 14 /root/.ssh/authorized_keys abort):
+        - Heredocs (`AUDIT_EOF`) must NEVER contain unguarded `-w <path>` file/dir watches.
+        - `-i` directive must be emitted at top of rules file so subsequent rules never abort.
+        - All optional/host-specific paths use `add_path_watch` / `[ -e ... ]` guards and
+          binaries (`usermod`, `insmod`, `rmmod`, `modprobe`, `chattr`) use `add_exec_rule`.
+        - Kernel load verifies `process_kill` is loaded and forces `auditctl -c -R` on partial
+          loads or `"No change"` mismatch, refusing to print `[VERIFIED]` if 0 kill rules loaded.
+        """
+        class MockRequest:
+            method = "GET"
+            base_url = "https://soc.bsmartone.com:3443/"
+            query_params = {}
+            headers = {}
+
+        coro = app_module.update_audit_rules_script(MockRequest())
+        try:
+            coro.send(None)
+            resp = None
+        except StopIteration as e:
+            resp = e.value
+
+        script = resp.body.decode("utf-8")
+
+        # Extract static AUDIT_EOF block to ensure ZERO unguarded -w watches exist there
+        start_marker = "cat << 'AUDIT_EOF' > \"$RULES_FILE\"\n"
+        end_marker = "\nAUDIT_EOF"
+        self.assertIn(start_marker, script)
+        body_after = script.split(start_marker, 1)[1]
+        heredoc_body = body_after.split(end_marker, 1)[0]
+        heredoc_lines = [ln.strip() for ln in heredoc_body.splitlines()]
+
+        self.assertIn("-i", heredoc_lines, "Rules header must include `-i` to prevent aborting remaining rules on error")
+        unguarded_watches = [ln for ln in heredoc_lines if ln.startswith("-w ")]
+        self.assertEqual(
+            unguarded_watches, [],
+            f"All `-w <path>` watches must be guarded via add_path_watch/add_exec_rule, found: {unguarded_watches}",
+        )
+
+        # Critical paths that commonly vary by distro/server role must be guarded
+        for guarded_path in (
+            "/etc/ssh/sshd_config.d", "/etc/netplan/", "/etc/apparmor/", "/etc/apparmor.d/",
+            "/etc/selinux/", "/etc/cron.hourly/", "/var/spool/cron/", "/var/log/faillog",
+            "/var/log/lastlog", "/var/run/utmp", "/application", "/data", "/home",
+        ):
+            self.assertIn(f"add_path_watch {guarded_path} ", script)
+        for resolved_bin in ("usermod", "insmod", "rmmod", "modprobe", "chattr"):
+            self.assertIn(f"add_exec_rule {resolved_bin} ", script)
+        self.assertIn("if [ -e /root/.ssh/authorized_keys ]; then", script)
+        self.assertIn("elif [ -d /root/.ssh ]; then", script)
+        self.assertIn("if [ -e /root/.bash_history ]; then", script)
+
+        # Kernel verification & retry safeguards (never silently `|| true` broken loads or use `|| echo "0"` with grep -c)
+        self.assertIn("auditctl -c -R", script)
+        self.assertIn("HAS_KILL_RULE=", script)
+        self.assertIn("process_kill=$KILL_RULES_ACTIVE, service_control=$SVC_RULES_ACTIVE", script)
+        self.assertIn("grep -vcE '^(No rules)?$' || true", script)
+        self.assertNotIn("grep -vc '^No rules$' || echo \"0\"", script)
+        self.assertIn("locked immutable (enabled 2)", script)
+        self.assertIn("exit 1", script)
+        self.assertIn("BEFORE_COUNT=${BEFORE_COUNT:-0}", script)
+        self.assertIn("AFTER_COUNT=${AFTER_COUNT:-0}", script)
+        self.assertNotIn("{APP_BRAND}", script)
+        self.assertNotIn("{rules_snippet}", script)
+
+        # Verify /setup_node.sh shares the exact guarded snippet as well
+        self.assertIn("-i", app_module._build_securepulse_audit_rules_snippet())
+
+        # Optional bash -n + simulated execution check when a functional bash binary is available
+        import re as _re
+        import shutil
+        import subprocess
+        import tempfile
+        bash_candidates = [
+            "/usr/bin/bash",
+            "/bin/bash",
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Git", "bin", "bash.exe"),
+            r"C:\Program Files\Git\bin\bash.exe",
+            shutil.which("bash"),
+        ]
+        bash_bin = None
+        for candidate in bash_candidates:
+            if (
+                candidate
+                and os.path.exists(candidate)
+                and "system32" not in candidate.lower()
+                and "windowsapps" not in candidate.lower()
+            ):
+                try:
+                    probe = subprocess.run([candidate, "-c", "true"], capture_output=True, text=True, timeout=5)
+                    if probe.returncode == 0:
+                        bash_bin = candidate
+                        break
+                except Exception:
+                    pass
+
+        if bash_bin:
+            with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8") as tf:
+                tf.write(script)
+                tf_path = tf.name
+            try:
+                res = subprocess.run([bash_bin, "-n", tf_path], capture_output=True, text=True, timeout=10)
+                self.assertEqual(res.returncode, 0, f"bash -n syntax error in /update_audit_rules.sh: {res.stderr} {res.stdout}")
+            finally:
+                os.unlink(tf_path)
+
+            # Simulate running the generated snippet on a host missing /root/.ssh, /etc/netplan, /etc/apparmor, /application, /data
+            with tempfile.TemporaryDirectory() as td:
+                posix_td = _re.sub(r'^([A-Za-z]):/', lambda m: f"/{m.group(1).lower()}/", td.replace("\\", "/"))
+                rules_d = os.path.join(td, "rules.d")
+                fake_bin = os.path.join(td, "bin")
+                etc_dir = os.path.join(td, "etc")
+                os.makedirs(rules_d, exist_ok=True)
+                os.makedirs(fake_bin, exist_ok=True)
+                os.makedirs(etc_dir, exist_ok=True)
+                for fn in ("passwd", "shadow", "group", "hosts", "hostname", "localtime"):
+                    with open(os.path.join(etc_dir, fn), "w", encoding="utf-8") as fh:
+                        fh.write("x\n")
+                # Mock augenrules, auditctl, systemctl, pkill with executable permissions (0o755)
+                mock_scripts = {
+                    "augenrules": "#!/usr/bin/env bash\necho '/usr/sbin/augenrules: No change'\nexit 0\n",
+                    "auditctl": f"""#!/usr/bin/env bash
+if [ "$1" = "-c" ] && [ "$2" = "-R" ]; then
+    cp "$3" "{posix_td}/loaded.rules"
+    exit 0
+fi
+if [ "$1" = "-l" ]; then
+    if [ -f "{posix_td}/loaded.rules" ]; then
+        cat "{posix_td}/loaded.rules"
+    else
+        echo "No rules"
+    fi
+    exit 0
+fi
+if [ "$1" = "-s" ]; then
+    echo "enabled 1"
+    exit 0
+fi
+exit 0
+""",
+                    "systemctl": "#!/usr/bin/env bash\nexit 0\n",
+                    "pkill": "#!/usr/bin/env bash\nexit 0\n",
+                }
+                for name, body in mock_scripts.items():
+                    p = os.path.join(fake_bin, name)
+                    with open(p, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(body)
+                    os.chmod(p, 0o755)
+
+                snippet = app_module._build_securepulse_audit_rules_snippet()
+                # Remap host paths cleanly into temp dir (leaving /root/.ssh, /etc/netplan, /application, /data missing!)
+                snippet_test = (
+                    snippet
+                    .replace("/etc/audit/rules.d/", f"{posix_td}/rules.d/")
+                    .replace("/etc/audit/audit.rules", f"{posix_td}/audit.rules")
+                    .replace("/etc/", f"{posix_td}/etc/")
+                    .replace("/root/", f"{posix_td}/root_missing/")
+                    .replace("/var/", f"{posix_td}/var_missing/")
+                    .replace("/application", f"{posix_td}/app_missing")
+                    .replace("/data", f"{posix_td}/data_missing")
+                    .replace("/home", f"{posix_td}/home_missing")
+                )
+                sim_script = f"""#!/usr/bin/env bash
+set -e
+export PATH="{posix_td}/bin:$PATH"
+{snippet_test}
+"""
+                sim_path = os.path.join(td, "sim.sh")
+                with open(sim_path, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(sim_script)
+                sim_res = subprocess.run([bash_bin, sim_path], capture_output=True, text=True, timeout=20)
+                self.assertEqual(sim_res.returncode, 0, f"Simulated host run failed:\nSTDOUT:\n{sim_res.stdout}\nSTDERR:\n{sim_res.stderr}")
+                gen_rules_path = os.path.join(rules_d, "securepulse.rules")
+                self.assertTrue(os.path.exists(gen_rules_path))
+                with open(gen_rules_path, "r", encoding="utf-8") as fh:
+                    gen_rules = fh.read()
+                self.assertIn("Skipping missing audit watch path:", sim_res.stdout)
+                self.assertNotIn("authorized_keys -p wa", gen_rules, "Missing /root/.ssh/authorized_keys must NOT be written into securepulse.rules")
+                self.assertNotIn("netplan", gen_rules, "Missing /etc/netplan must NOT be written into securepulse.rules")
+                self.assertNotIn("app_mod", gen_rules, "Missing /application must NOT be written into securepulse.rules")
+                self.assertIn("-k process_kill", gen_rules)
+                self.assertTrue(os.path.exists(os.path.join(td, "loaded.rules")), "Fallback auditctl -c -R must load rules when augenrules prints 'No change' and kernel has 0 kill rules")
+
 
 if __name__ == "__main__":
     unittest.main()
