@@ -11136,7 +11136,7 @@ def api_get_autoupdate_settings(request: Request):
         "enabled": settings.get("autoupdate_enabled", "true").lower() == "true",
         "window_start": settings.get("autoupdate_window_start", "02:00"),
         "window_end": settings.get("autoupdate_window_end", "05:00"),
-        "stage": settings.get("autoupdate_stage", "canary"),
+        "stage": settings.get("autoupdate_stage", "all"),
         "failure_threshold_pct": float(settings.get("autoupdate_failure_threshold_pct", "15")),
         "circuit_broken": settings.get("autoupdate_circuit_broken", "false").lower() == "true",
         "latest_agent_version": version.AGENT_VERSION,
@@ -11158,6 +11158,8 @@ async def api_save_autoupdate_settings(request: Request):
         db.save_setting("autoupdate_window_end", str(body["window_end"]))
     if "stage" in body:
         db.save_setting("autoupdate_stage", str(body["stage"]))
+    elif "enabled" in body:
+        db.save_setting("autoupdate_stage", "all")
     if "failure_threshold_pct" in body:
         db.save_setting("autoupdate_failure_threshold_pct", str(body["failure_threshold_pct"]))
     if "circuit_broken" in body:

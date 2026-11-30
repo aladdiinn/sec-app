@@ -671,7 +671,7 @@ def init_db():
                 ("registered_at", "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP"),
                 ("last_update_attempt", "TIMESTAMP WITH TIME ZONE"),
                 ("update_error", "TEXT"),
-                ("exclude_from_autoupdate", "BOOLEAN DEFAULT TRUE"),
+                ("exclude_from_autoupdate", "BOOLEAN DEFAULT FALSE"),
                 ("degraded_collectors", "JSONB DEFAULT '{}'"),
                 ("is_canary", "BOOLEAN DEFAULT FALSE")
             ]:
@@ -932,11 +932,21 @@ def init_db():
                 ('autoupdate_enabled', 'true'),
                 ('autoupdate_window_start', '02:00'),
                 ('autoupdate_window_end', '05:00'),
-                ('autoupdate_stage', 'canary'),
+                ('autoupdate_stage', 'all'),
                 ('autoupdate_failure_threshold_pct', '15'),
                 ('autoupdate_circuit_broken', 'false')
             ON CONFLICT (key) DO NOTHING;
             """)
+            # One-time migration: ensure existing outdated servers auto-update directly without canary/opt-in gating
+            try:
+                cur.execute("SELECT value FROM settings WHERE key = 'autoupdate_simple_fleet_v1';")
+                _mig = cur.fetchone()
+                if not _mig:
+                    cur.execute("UPDATE settings SET value = 'all' WHERE key = 'autoupdate_stage';")
+                    cur.execute("UPDATE servers SET exclude_from_autoupdate = FALSE WHERE exclude_from_autoupdate IS TRUE OR exclude_from_autoupdate IS NULL;")
+                    cur.execute("INSERT INTO settings (key, value) VALUES ('autoupdate_simple_fleet_v1', '1') ON CONFLICT (key) DO UPDATE SET value = '1';")
+            except Exception:
+                pass
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS server_log_configs (
                     id SERIAL PRIMARY KEY,
@@ -4333,7 +4343,7 @@ def approve_request(app_id: int, approved_by: str = "admin"):
             if not existing_srv:
                 cur.execute("""
                     INSERT INTO servers (name, hostname, ip, ip_address, os_info, agent_token, api_token, status, severity, active_users, failed_logins, last_sudo, last_sudo_ago, is_maintenance, registered_at, approved_at, approved_by, last_seen, project_id, agent_version, machine_id, exclude_from_autoupdate)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'online', 'info', 1, 0, 'None', 'never', FALSE, NOW(), NOW(), %s, NOW(), %s, %s, %s, TRUE)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'online', 'info', 1, 0, 'None', 'never', FALSE, NOW(), NOW(), %s, NOW(), %s, %s, %s, FALSE)
                     RETURNING id;
                 """, (srv_host, srv_host, srv_ip, srv_ip, "Linux (Ubuntu)", token, token, approved_by, pid, version.AGENT_VERSION, machine_id))
                 new_srv = cur.fetchone()
@@ -12474,8 +12484,8 @@ def evaluate_agent_rollout(server_id, current_version, client_ip=None, hostname=
             if not s:
                 return None
 
-            # Check per-asset autoupdate pin (Must be explicitly opted in; default is excluded)
-            if s.get("exclude_from_autoupdate") is not False:
+            # Only skip servers explicitly excluded by an admin
+            if s.get("exclude_from_autoupdate") is True:
                 return None
 
             # Maintenance mode check
@@ -12511,8 +12521,8 @@ def evaluate_agent_rollout(server_id, current_version, client_ip=None, hostname=
                     if (now_ts - att_ts).total_seconds() < 3600:
                         return None
 
-            # Staged Rollout evaluation
-            stage = settings.get("autoupdate_stage", "canary").lower()
+            # Direct outdated-asset rollout by default (`all`); honor legacy stage override only if explicitly configured
+            stage = settings.get("autoupdate_stage", "all").lower()
             if stage == "paused":
                 return None
 

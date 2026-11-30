@@ -578,5 +578,58 @@ print("[{APP_BRAND}] Note: unescaped literal placeholder")
         manifest = db.evaluate_agent_rollout(21, "1.6.2")
         self.assertIsNone(manifest, "Mitra 1 must NOT receive an update manifest while rollout is in canary stage!")
 
+    @patch("database.get_settings")
+    @patch("database.get_db_connection")
+    def test_r7_simple_outdated_assets_auto_update_and_settings_ui(self, mock_db_conn, mock_settings):
+        """R7: Default auto-update delivers manifests to ALL outdated assets when enabled, none when disabled, and Settings UI only exposes Enable + Save."""
+        settings_path = os.path.join(os.path.dirname(__file__), "..", "templates", "settings.html")
+        with open(settings_path, "r", encoding="utf-8") as f:
+            settings_html = f.read()
+
+        self.assertIn('id="autoupdate_enabled"', settings_html)
+        self.assertIn('id="btn-save-autoupdate"', settings_html)
+        self.assertNotIn('id="autoupdate_stage"', settings_html)
+        self.assertNotIn('id="autoupdate_window_start"', settings_html)
+        self.assertNotIn('id="autoupdate_failure_threshold_pct"', settings_html)
+        self.assertNotIn('Canary First', settings_html)
+
+        mock_cur = MagicMock()
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_db_conn.return_value = mock_conn
+
+        # Case A: Enabled with default behavior -> non-canary outdated asset gets update manifest immediately
+        mock_settings.return_value = {
+            "autoupdate_enabled": "true",
+            "autoupdate_circuit_broken": "false",
+        }
+        mock_cur.fetchone.side_effect = [
+            {"id": 21, "name": "Prod-App-01", "hostname": "Prod-App-01", "ip": "10.0.0.10", "agent_version": "1.6.2", "update_status": "up_to_date", "is_canary": False, "exclude_from_autoupdate": False, "is_maintenance": False, "last_update_attempt": None},
+            {"total": 16, "failed_cnt": 0},
+        ]
+        manifest = db.evaluate_agent_rollout(21, "1.6.2")
+        self.assertIsNotNone(manifest, "Outdated non-canary asset must get update manifest when auto-update is enabled")
+        self.assertEqual(manifest.get("version"), version.AGENT_VERSION)
+
+        # Case B: Disabled -> returns None
+        mock_settings.return_value = {
+            "autoupdate_enabled": "false",
+            "autoupdate_circuit_broken": "false",
+        }
+        mock_cur.fetchone.side_effect = [
+            {"id": 21, "name": "Prod-App-01", "hostname": "Prod-App-01", "ip": "10.0.0.10", "agent_version": "1.6.2", "update_status": "up_to_date", "is_canary": False, "exclude_from_autoupdate": False, "is_maintenance": False, "last_update_attempt": None},
+        ]
+        self.assertIsNone(db.evaluate_agent_rollout(21, "1.6.2"))
+
+        # Case C: Up-to-date server -> returns None
+        mock_settings.return_value = {
+            "autoupdate_enabled": "true",
+            "autoupdate_circuit_broken": "false",
+        }
+        mock_cur.fetchone.side_effect = [
+            {"id": 22, "name": "Prod-App-02", "hostname": "Prod-App-02", "ip": "10.0.0.11", "agent_version": version.AGENT_VERSION, "update_status": "up_to_date", "is_canary": False, "exclude_from_autoupdate": False, "is_maintenance": False, "last_update_attempt": None},
+        ]
+        self.assertIsNone(db.evaluate_agent_rollout(22, version.AGENT_VERSION))
+
 if __name__ == "__main__":
     unittest.main()
