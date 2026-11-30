@@ -94,8 +94,10 @@ input:checked + .slider:before { transform: translateX(14px); background-color: 
                 <h3 class="card-title" style="margin-bottom:4px">Autonomous Agent Auto-Update</h3>
                 <div style="font-size:12px; color:var(--text3)">Automatically updates outdated server agents (Ed25519 signed with auto-rollback)</div>
             </div>
-            <span id="autoupdate-target-badge" class="badge" style="font-size:11px; padding:4px 10px; background:rgba(0,212,255,0.1); color:var(--cyan); border:1px solid rgba(0,212,255,0.3)">Target: v{{ latest_agent_version or "2.1.1" }}</span>
+            <span id="autoupdate-target-badge" class="badge" style="font-size:11px; padding:4px 10px; background:rgba(0,212,255,0.1); color:var(--cyan); border:1px solid rgba(0,212,255,0.3)">Target: v{{ latest_agent_version or "2.2.0" }}</span>
         </div>
+
+        <div id="autoupdate-manifest-warning" style="display:none; margin-bottom:14px; padding:10px 14px; border-radius:6px; border:1px solid rgba(245,158,11,0.45); background:rgba(245,158,11,0.12); color:#fbbf24; font-size:12px;"></div>
 
         <!-- Fleet Distribution Overview -->
         <div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:12px; margin-bottom:16px" id="fleet-stats-bar">
@@ -526,6 +528,17 @@ async function loadAutoUpdateSettings() {
         }
 
         const fleet = res.fleet || {};
+        const warnEl = document.getElementById('autoupdate-manifest-warning');
+        const targetVer = res.latest_agent_version || fleet.target_version || '2.2.0';
+        const manifestReady = (res.manifest_ready !== false) && (fleet.manifest_ready !== false);
+        if (warnEl) {
+            if (!manifestReady) {
+                warnEl.style.display = 'block';
+                warnEl.innerText = `Signed release manifest (static/agents/agent-${targetVer}.py.manifest.json) is missing on the server disk, so pending agents cannot download v${targetVer} yet. Pull the CI-signed manifest (git pull) or redeploy the container image.`;
+            } else {
+                warnEl.style.display = 'none';
+            }
+        }
         if (document.getElementById('fleet-stat-total')) {
             document.getElementById('fleet-stat-total').innerText = fleet.total || 0;
         }

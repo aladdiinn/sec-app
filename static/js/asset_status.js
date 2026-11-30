@@ -383,6 +383,8 @@ function renderCompactAssetCard(s, opts = {}) {
     let upStat = s.update_status || (_spIsVerAtLeast(rawAgentV, targetV) ? 'up_to_date' : 'update_available');
     if (_spIsVerAtLeast(rawAgentV, targetV)) {
         upStat = 'up_to_date';
+    } else if (upStat === 'up_to_date' || !upStat) {
+        upStat = 'update_available';
     } else if (upStat === 'unsupported' && (String(s.agent_version).includes('{') || String(s.agent_version).includes('version') || s.is_canary)) {
         upStat = 'update_available';
     }

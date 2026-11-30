@@ -40,7 +40,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ${DOCKER_IMAGE:-mannan070/soc:2.1.9}
+    image: ${DOCKER_IMAGE:-mannan070/soc:latest}
     container_name: bsmart-soc-app
     restart: unless-stopped
     depends_on:

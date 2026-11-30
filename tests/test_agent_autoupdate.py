@@ -648,5 +648,47 @@ print("[{APP_BRAND}] Note: unescaped literal placeholder")
         ]
         self.assertIsNone(db.evaluate_agent_rollout(22, version.AGENT_VERSION))
 
+    @patch("database.get_settings")
+    @patch("database.get_db_connection")
+    def test_r8_stale_uptodate_rows_counted_pending_and_manifest_flag(self, mock_db_conn, mock_settings):
+        """R8: Outdated servers (e.g. 2.1.9 vs 2.2.0) with stale DB 'up_to_date' must count as update_available, and missing manifest is surfaced cleanly."""
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_db_conn.return_value = mock_conn
+
+        # Fleet status must compare server agent_version against current AGENT_VERSION even if DB still says 'up_to_date'
+        mock_cur.fetchall.side_effect = [
+            [
+                {"id": 1, "name": "srv-1", "hostname": "srv-1", "agent_version": "2.1.9", "update_status": "up_to_date", "is_canary": False, "exclude_from_autoupdate": False, "is_maintenance": False},
+                {"id": 2, "name": "srv-2", "hostname": "srv-2", "agent_version": "2.1.9", "update_status": "up_to_date", "is_canary": False, "exclude_from_autoupdate": False, "is_maintenance": False},
+                {"id": 3, "name": "srv-3", "hostname": "srv-3", "agent_version": version.AGENT_VERSION, "update_status": "up_to_date", "is_canary": False, "exclude_from_autoupdate": False, "is_maintenance": False},
+            ],
+            []
+        ]
+        mock_cur.fetchone.return_value = {"value": "false"}
+        with patch.object(version, "AGENT_VERSION", "2.2.0"):
+            fleet = db.get_agent_fleet_status()
+            self.assertEqual(fleet["status"]["update_available"], 2)
+            self.assertEqual(fleet["status"]["up_to_date"], 1)
+            self.assertIn("manifest_ready", fleet)
+
+        # evaluate_agent_rollout clears stale DB 'up_to_date' -> 'update_available' even if manifest file is missing
+        mock_settings.return_value = {"autoupdate_enabled": "true", "autoupdate_circuit_broken": "false"}
+        mock_cur.fetchone.side_effect = [
+            {"id": 1, "name": "srv-1", "hostname": "srv-1", "ip": "10.0.0.1", "agent_version": "2.1.9", "update_status": "up_to_date", "is_canary": False, "exclude_from_autoupdate": False, "is_maintenance": False, "last_update_attempt": None},
+            {"total": 16, "failed_cnt": 0},
+        ]
+        with patch("os.path.exists", return_value=False):
+            self.assertIsNone(db.evaluate_agent_rollout(1, "2.1.9"))
+        executed_sql = " ".join(str(c.args[0]) for c in mock_cur.execute.call_args_list if c.args)
+        self.assertIn("update_status = 'update_available'", executed_sql)
+
+        # Asset card helper must also treat stale 'up_to_date' as 'update_available' when rawAgentV < targetV
+        js_path = os.path.join(os.path.dirname(__file__), "..", "static", "js", "asset_status.js")
+        with open(js_path, "r", encoding="utf-8") as f:
+            js_src = f.read()
+        self.assertIn("else if (upStat === 'up_to_date' || !upStat)", js_src)
+
 if __name__ == "__main__":
     unittest.main()

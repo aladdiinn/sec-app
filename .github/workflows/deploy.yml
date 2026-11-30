@@ -159,11 +159,13 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Verify No .env Exists Before Docker Build
         run: |
@@ -186,6 +188,35 @@ jobs:
           python build_agent_artifact.py
           if [ -n "${AGENT_RELEASE_PRIVATE_KEY_HEX:-}" ]; then
             python -c "import version, json, agent_verifier; v=version.AGENT_VERSION; ok=agent_verifier.verify_manifest(open(f'static/agents/agent-{v}.py','rb').read(), json.load(open(f'static/agents/agent-{v}.py.manifest.json'))); assert ok, f'Signed manifest verification failed for {v}'"
+          fi
+
+      - name: Publish Signed Agent Manifest to Repository
+        if: github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'app-siem')
+        env:
+          AGENT_RELEASE_PRIVATE_KEY_HEX: ${{ secrets.AGENT_RELEASE_PRIVATE_KEY_HEX }}
+        run: |
+          if [ -z "${AGENT_RELEASE_PRIVATE_KEY_HEX:-}" ]; then
+            echo "[INFO] AGENT_RELEASE_PRIVATE_KEY_HEX not set; skipping manifest publish."
+            exit 0
+          fi
+          CUR_VER=$(python -c "import version; print(version.AGENT_VERSION)")
+          MANIFEST_FILE="static/agents/agent-${CUR_VER}.py.manifest.json"
+          AGENT_FILE="static/agents/agent-${CUR_VER}.py"
+          if [ ! -f "$MANIFEST_FILE" ]; then
+            echo "[WARN] Signed manifest $MANIFEST_FILE missing; skipping publish."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$MANIFEST_FILE" "$AGENT_FILE"
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): publish signed agent-v${CUR_VER} manifest [skip ci]"
+            if ! git push origin "HEAD:${{ github.ref_name }}"; then
+              git pull --rebase origin "${{ github.ref_name }}" || true
+              git push origin "HEAD:${{ github.ref_name }}" || echo "[WARN] Could not push signed manifest commit (Docker image still contains signed manifest)."
+            fi
+          else
+            echo "[INFO] Signed manifest $MANIFEST_FILE already up to date in repository."
           fi
 
       - name: Set up QEMU
@@ -272,9 +303,15 @@ jobs:
               echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u "${{ secrets.DOCKERHUB_USERNAME || 'mannan070' }}" --password-stdin || true
             fi
 
-            # 2. Pull latest container image
+            # 2. Pull latest container image and sync signed manifests past host bind-mount
             echo "==> Pulling latest image..."
             docker compose pull soc
+            IMG_ID=$(docker compose images -q soc || true)
+            if [ -n "$IMG_ID" ]; then
+              TMP_CID=$(docker create "$IMG_ID")
+              docker cp "$TMP_CID:/app/static/agents/." /application/Soc/static/agents/ || true
+              docker rm -f "$TMP_CID" >/dev/null 2>&1 || true
+            fi
 
             # 3. Rolling update
             echo "==> Updating container..."

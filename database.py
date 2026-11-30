@@ -12382,7 +12382,17 @@ def get_agent_fleet_status():
                 v = s.get("agent_version") or "unknown"
                 versions[v] = versions.get(v, 0) + 1
 
-                st = s.get("update_status") or "up_to_date"
+                raw_st = s.get("update_status") or "up_to_date"
+                # Derive true rollout state against current version.AGENT_VERSION so
+                # stale DB 'up_to_date' rows from earlier releases still count as pending.
+                if not version.is_newer_version(version.AGENT_VERSION, v):
+                    st = "up_to_date"
+                elif not version.is_supported_version(v):
+                    st = "unsupported"
+                elif raw_st in ("updating", "downloading", "failed"):
+                    st = raw_st
+                else:
+                    st = "update_available"
                 statuses[st] = statuses.get(st, 0) + 1
 
                 if s.get("is_canary"):
@@ -12408,6 +12418,9 @@ def get_agent_fleet_status():
             """)
             recent_events = cur.fetchall() or []
 
+            manifest_path = os.path.join(os.path.dirname(__file__), "static", "agents", f"agent-{version.AGENT_VERSION}.py.manifest.json")
+            manifest_ready = os.path.exists(manifest_path)
+
             return {
                 "total": total_servers,
                 "target_version": version.AGENT_VERSION,
@@ -12417,6 +12430,7 @@ def get_agent_fleet_status():
                 "excluded_count": excluded_cnt,
                 "failure_rate_pct": failure_rate,
                 "circuit_broken": circuit_broken,
+                "manifest_ready": manifest_ready,
                 "recent_events": recent_events
             }
     except Exception as e:
@@ -12511,6 +12525,12 @@ def evaluate_agent_rollout(server_id, current_version, client_ip=None, hostname=
                     cur.execute("UPDATE servers SET update_status = 'up_to_date', target_agent_version = NULL WHERE id = %s;", (server_id,))
                     if hasattr(conn, 'commit'): conn.commit()
                 return None
+
+            # Server is outdated and supported: clear any stale 'up_to_date' status immediately
+            # even if auto-update is paused, excluded, or manifest is not yet synced.
+            if s.get("update_status") in ("up_to_date", None, "") and not s.get("exclude_from_autoupdate") and not s.get("is_maintenance"):
+                cur.execute("UPDATE servers SET update_status = 'update_available', target_agent_version = %s WHERE id = %s;", (version.AGENT_VERSION, server_id))
+                if hasattr(conn, 'commit'): conn.commit()
 
             # Check failure backoff: if failed less than 60 minutes ago, skip
             if s.get("update_status") == "failed" and s.get("last_update_attempt"):

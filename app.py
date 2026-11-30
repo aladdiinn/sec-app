@@ -11131,6 +11131,9 @@ def api_get_autoupdate_settings(request: Request):
     """Retrieve autonomous agent auto-update settings and fleet status."""
     settings = db.get_settings()
     fleet = db.get_agent_fleet_status()
+    manifest_ready = fleet.get("manifest_ready")
+    if manifest_ready is None:
+        manifest_ready = os.path.exists(os.path.join(os.path.dirname(__file__), "static", "agents", f"agent-{version.AGENT_VERSION}.py.manifest.json"))
     return {
         "ok": True,
         "enabled": settings.get("autoupdate_enabled", "true").lower() == "true",
@@ -11140,6 +11143,7 @@ def api_get_autoupdate_settings(request: Request):
         "failure_threshold_pct": float(settings.get("autoupdate_failure_threshold_pct", "15")),
         "circuit_broken": settings.get("autoupdate_circuit_broken", "false").lower() == "true",
         "latest_agent_version": version.AGENT_VERSION,
+        "manifest_ready": bool(manifest_ready),
         "fleet": fleet
     }
 
