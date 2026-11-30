@@ -1548,9 +1548,9 @@ async function openImage3Modal(serverId) {
         const rawAlerts = details.alerts || [];
         const initialFiltered = typeof spFilterAlertsLocally === 'function' ? spFilterAlertsLocally(rawAlerts, 'all', '30') : rawAlerts;
         updateServerReadUI(srv.is_read === true || srv.is_read === 'true');
-        renderModalIncidentsList(initialFiltered, srv);
+        const initialCount = renderModalIncidentsList(initialFiltered, srv, 'all');
         if (typeof spUpdateModalFilterSummary === 'function') {
-            spUpdateModalFilterSummary(initialFiltered.length, 'all', '30');
+            spUpdateModalFilterSummary(typeof initialCount === 'number' ? initialCount : initialFiltered.length, 'all', '30');
         }
         if (typeof spApplyModalIncidentFilters === 'function') {
             spApplyModalIncidentFilters({ silent: true });
@@ -3214,14 +3214,19 @@ function toggleModalIncidentExpand(incId, event) {
     }
 }
 
-function renderModalIncidentsList(rawAlerts, srv) {
+function renderModalIncidentsList(rawAlerts, srv, filterSev) {
     const incList = document.getElementById('i3-incidents-list');
-    if (!incList) return;
+    if (!incList) return 0;
 
-    const alerts = deduplicateAssetAlerts(rawAlerts);
+    let alerts = deduplicateAssetAlerts(rawAlerts);
+    const activeSev = (filterSev || (document.getElementById('i3-filter-type') && document.getElementById('i3-filter-type').value) || 'all').toLowerCase();
+    if (activeSev !== 'all' && typeof spFilterAlertsLocally === 'function') {
+        alerts = spFilterAlertsLocally(alerts, activeSev, 0);
+    }
     if (!alerts.length) {
-        incList.innerHTML = '<div style="text-align:center; padding:30px; color:var(--green); font-weight:600">✅ No active incidents or alerts for this asset</div>';
-        return;
+        const emptyMsg = activeSev === 'all' ? '✅ No active incidents or alerts for this asset' : '✅ No alerts match the selected filter';
+        incList.innerHTML = `<div style="text-align:center; padding:30px; color:var(--green); font-weight:600">${emptyMsg}</div>`;
+        return 0;
     }
 
     const targetName = escapeHtml(srv.hostname || srv.ip || 'This Asset');
@@ -3318,6 +3323,7 @@ function renderModalIncidentsList(rawAlerts, srv) {
             </div>
         </div>`;
     }).join('');
+    return alerts.length;
 }
 
 function renderModalIncidentDetails(inc, ev, targetName, fullDate) {

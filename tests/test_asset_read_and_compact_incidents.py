@@ -419,6 +419,11 @@ class TestAssetAlertsFilterAndCardUI(unittest.TestCase):
         self.assertNotIn("sp-type-pill", title_wrap_block)
         self.assertEqual(js_text.count("function spApplyModalIncidentFilters"), 1)
         self.assertEqual(js_text.count("function spResetModalIncidentFilters"), 1)
+        # Guard against treating apiFetch's parsed JSON response as a raw Response object
+        apply_block = js_text[js_text.index("async function spApplyModalIncidentFilters"):js_text.index("function spResetModalIncidentFilters")]
+        self.assertNotIn("if (res && res.ok)", apply_block)
+        self.assertIn("spUpdateModalFilterSummary(displayedCount, sev, days)", apply_block)
+        self.assertIn("(days === 0 || days === '0') ? 0", js_text)
 
         # 2. CSS keeps #apps-grid compact and widens asset card grids + light/dark filter styles
         css_path = os.path.join(self.base_dir, "static", "css", "theme.css")
@@ -440,6 +445,7 @@ class TestAssetAlertsFilterAndCardUI(unittest.TestCase):
                 self.assertIn(days_val, html)
             self.assertIn("spApplyModalIncidentFilters()", html)
             self.assertIn("spResetModalIncidentFilters()", html)
+            self.assertIn("return alerts.length;", html)
 
         with open(os.path.join(self.base_dir, "templates", "alerts.html"), "r", encoding="utf-8") as f:
             alerts_html = f.read()

@@ -524,7 +524,7 @@ function spUpdateModalFilterSummary(count, sev, days) {
     if (!el) return;
     const typeLabels = { all: 'All Types', critical: 'Critical', warning: 'Warning', info: 'Info' };
     const tLabel = typeLabels[(sev || 'all').toLowerCase()] || 'All Types';
-    const dNum = parseInt(days || '30', 10);
+    const dNum = (days === 0 || days === '0') ? 0 : parseInt(days || '30', 10);
     const dLabel = dNum === 1 ? 'Last 24 Hours' : (dNum > 0 ? `Last ${dNum} Days` : 'All Time');
     el.textContent = `${tLabel} · ${dLabel} · ${count} alert(s)`;
 }
@@ -532,7 +532,7 @@ function spUpdateModalFilterSummary(count, sev, days) {
 function spFilterAlertsLocally(rawAlerts, sev, days) {
     const list = Array.isArray(rawAlerts) ? rawAlerts : [];
     const s = (sev || 'all').toLowerCase();
-    const dNum = parseInt(days || '30', 10);
+    const dNum = (days === 0 || days === '0') ? 0 : parseInt(days || '30', 10);
     const cutoffMs = dNum > 0 ? (Date.now() - dNum * 24 * 60 * 60 * 1000) : 0;
     return list.filter((al) => {
         const alSev = String(al.severity || 'info').toLowerCase();
@@ -559,30 +559,42 @@ async function spApplyModalIncidentFilters(opts = {}) {
     const sev = typeEl ? typeEl.value : 'all';
     const days = daysEl ? daysEl.value : '30';
     const srv = window._spActiveModalSrv || { id: sid };
+    const reqSeq = (window._spModalFilterSeq = (window._spModalFilterSeq || 0) + 1);
+    const prevBtnHtml = applyBtn ? (applyBtn.dataset.origHtml || applyBtn.innerHTML) : '';
+    if (applyBtn && !applyBtn.dataset.origHtml) {
+        applyBtn.dataset.origHtml = prevBtnHtml;
+    }
 
     if (!opts.silent && applyBtn) {
         applyBtn.disabled = true;
-        applyBtn.dataset.prevText = applyBtn.innerHTML;
         applyBtn.innerHTML = 'Filtering...';
     }
     try {
-        const res = await apiFetch(
+        const raw = await apiFetch(
             `/api/servers/${sid}/incidents?status=all&severity=${encodeURIComponent(sev)}&days=${encodeURIComponent(days)}&limit=500`
         );
-        if (res && res.ok) {
-            const payload = await res.json();
-            const items = Array.isArray(payload.items) ? payload.items : [];
+        const payload = (raw && typeof raw.json === 'function') ? await raw.json() : raw;
+        if (reqSeq !== window._spModalFilterSeq) return;
+        if (payload && Array.isArray(payload.items)) {
+            const items = spFilterAlertsLocally(payload.items, sev, 0);
+            let displayedCount = items.length;
             if (typeof window.renderModalIncidentsList === 'function') {
-                window.renderModalIncidentsList(items, srv);
+                const renderedCount = window.renderModalIncidentsList(items, srv, sev);
+                if (typeof renderedCount === 'number' && !Number.isNaN(renderedCount)) {
+                    displayedCount = renderedCount;
+                }
             }
-            spUpdateModalFilterSummary(items.length, sev, days);
+            spUpdateModalFilterSummary(displayedCount, sev, days);
         }
     } catch (e) {
         console.warn('Incident filter fetch failed:', e);
+        if (!opts.silent && typeof showToast === 'function') {
+            showToast('Failed to apply alert filter', 'error');
+        }
     } finally {
-        if (applyBtn) {
+        if (applyBtn && reqSeq === window._spModalFilterSeq) {
             applyBtn.disabled = false;
-            if (applyBtn.dataset.prevText) applyBtn.innerHTML = applyBtn.dataset.prevText;
+            if (applyBtn.dataset.origHtml) applyBtn.innerHTML = applyBtn.dataset.origHtml;
         }
     }
 }
