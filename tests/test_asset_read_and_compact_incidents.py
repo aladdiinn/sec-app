@@ -607,6 +607,148 @@ class TestAssetAlertsFilterAndCardUI(unittest.TestCase):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def test_soc_server_never_links_other_active_servers(self):
+        import shutil
+        import sqlite3
+        import tempfile
+        import database as db
+
+        tmp_dir = tempfile.mkdtemp(prefix="sp_soc_iso_")
+        db_path = os.path.join(tmp_dir, "test_iso.db")
+        orig_connect = sqlite3.connect
+
+        def _get_conn():
+            conn = orig_connect(db_path)
+            conn.row_factory = sqlite3.Row
+            return db.SQLiteConnectionWrapper(conn)
+
+        try:
+            with patch.object(db, "get_db_connection", side_effect=_get_conn):
+                db.init_db()
+                with db.get_db_connection() as conn:
+                    with conn.cursor() as cur:
+                        # Active soc-server #39 and active JVVNL- CCC -1 #36 (with ip NULL, ip_address populated)
+                        cur.execute(
+                            "INSERT INTO servers (id, name, hostname, ip, ip_address, status, is_maintenance) "
+                            "VALUES (39, 'soc-server', 'soc-server', '192.168.10.201', '192.168.10.201', 'online', 0);"
+                        )
+                        cur.execute(
+                            "INSERT INTO servers (id, name, hostname, ip, ip_address, status, is_maintenance) "
+                            "VALUES (36, 'JVVNL- CCC -1', 'JVVNL- CCC -1', NULL, '192.168.150.20', 'online', 0);"
+                        )
+                        # Simulate polluted identity links & file_scans pointing #36 at soc-server
+                        cur.execute(
+                            "INSERT INTO server_identity_links (current_server_id, linked_server_id, link_reason) VALUES (39, 36, 'legacy_polluted');"
+                        )
+                        cur.execute(
+                            "INSERT INTO file_scans (id, server_id, trigger_type, status, server_ip, server_name, server_hostname) "
+                            "VALUES (901, 36, 'manual', 'clean', '192.168.10.201', 'soc-server', 'soc-server');"
+                        )
+                        # True deleted orphan #25 still links to #39 via file_scans
+                        cur.execute(
+                            "INSERT INTO file_scans (id, server_id, trigger_type, status, server_ip, server_name, server_hostname) "
+                            "VALUES (902, 25, 'manual', 'clean', '192.168.10.201', 'soc-server', 'soc-server');"
+                        )
+                        cur.execute(
+                            "INSERT INTO incidents (server_id, title, description, severity, status, created_at, updated_at) "
+                            "VALUES (36, 'Process Kill (kill -9 4031981 -> Tomcat)', 'CCC incident', 'critical', 'open', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);"
+                        )
+
+                linked_soc = db.get_linked_server_ids(39)
+                self.assertIn(39, linked_soc)
+                self.assertIn(25, linked_soc)
+                self.assertNotIn(36, linked_soc, f"Active distinct server #36 leaked into soc-server linked_ids: {linked_soc}")
+
+                soc_alerts = db.get_server_incidents_filtered(39, status="all", limit=50)
+                self.assertEqual(soc_alerts, [], f"soc-server must not return JVVNL- CCC -1 incidents: {soc_alerts}")
+
+                ccc_alerts = db.get_server_incidents_filtered(36, status="all", limit=50)
+                self.assertEqual(len(ccc_alerts), 1)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_ubuntu_apt_tar_extract_auid0_muted_while_archive_creation_active(self):
+        import app
+
+        # Exact Ubuntu apt dep11 icon tar extraction under AUID 0 (including -C / -C<path>) must be muted
+        self.assertTrue(app._is_benign_daemon_tar_extract(
+            "/bin/tar -xzf /var/lib/apt/lists//in.archive.ubuntu.com_ubuntu_dists_jammy-updates_universe_dep11_icons-48x48.tar.gz -C /var/lib",
+            "0",
+        ))
+        self.assertTrue(app._is_benign_daemon_tar_extract(
+            "/bin/tar -xzf /var/lib/apt/lists/icons.tar.gz -C/var/lib",
+            "0",
+        ))
+        self.assertTrue(app._is_benign_daemon_tar_extract("tar -x -f - --warning=no-timestamp", "4294967295"))
+
+        # Archive creation & arbitrary tarball extraction must STAY ACTIVE
+        self.assertFalse(app._is_benign_daemon_tar_extract("tar -C /tmp -czf dump.tar.gz /etc", "0"))
+        self.assertFalse(app._is_benign_daemon_tar_extract("tar -czf /tmp/apt_dump.tar.gz /var/lib/apt/lists/", "0"))
+        self.assertFalse(app._is_benign_daemon_tar_extract("/bin/tar -xzf /tmp/evil.tar.gz -C /var/www/html", "0"))
+        self.assertFalse(app._is_benign_daemon_tar_extract("tar -czf /tmp/exfil.tar.gz /etc/passwd", "1005"))
+
+        created_alerts = []
+        def mock_create(server_id, alert_type, severity, title, message):
+            created_alerts.append({"alert_type": alert_type, "severity": severity, "title": title, "message": message})
+
+        with patch.object(app, "_create_alert_dedup", side_effect=mock_create), \
+             patch.object(app, "_is_rule_enabled", return_value=True):
+            apt_cmd = "/bin/tar -xzf /var/lib/apt/lists//in.archive.ubuntu.com_ubuntu_dists_jammy-updates_universe_dep11_icons-48x48.tar.gz -C /var/lib"
+            apt_hex = apt_cmd.replace(" ", "\x00").encode("utf-8").hex()
+
+            # Benign apt tar extract (auid=0) in quoted proctitle AND hex PROCTITLE / EXECVE -> 0 alerts
+            app._check_unified_fim(19, {
+                "file_changes": [],
+                "log_lines": [],
+                "sudo_events": [],
+                "commands": [],
+                "audit_events": [
+                    {
+                        "key": "archive_staging",
+                        "username": "mannan",
+                        "auid": "0",
+                        "comm": "tar",
+                        "exe": "/usr/bin/tar",
+                        "line": f'type=SYSCALL auid=0 comm="tar" exe="/usr/bin/tar" proctitle="{apt_cmd}"',
+                    },
+                    {
+                        "key": "archive_staging",
+                        "username": "mannan",
+                        "auid": "0",
+                        "comm": "tar",
+                        "exe": "/usr/bin/tar",
+                        "line": f'type=SYSCALL auid=0 comm="tar" exe="/usr/bin/tar"\ntype=EXECVE argc=5 a0="/bin/tar" a1="-xzf" a2="/var/lib/apt/lists/dep11.tar.gz" a3="-C" a4="/var/lib"\ntype=PROCTITLE proctitle={apt_hex}',
+                    },
+                    {
+                        "key": "archive_staging",
+                        "username": "root",
+                        "auid": "4294967295",
+                        "comm": "tar",
+                        "exe": "/usr/bin/tar",
+                        "line": 'type=SYSCALL auid=4294967295 comm="tar" exe="/usr/bin/tar" proctitle="tar -x -f - --warning=no-timestamp"',
+                    },
+                ],
+            })
+            self.assertEqual(created_alerts, [])
+
+            # Real archive staging creation -> fires CRITICAL alert
+            app._check_unified_fim(19, {
+                "file_changes": [],
+                "log_lines": [],
+                "sudo_events": [],
+                "commands": [],
+                "audit_events": [{
+                    "key": "archive_staging",
+                    "username": "mannan",
+                    "auid": "0",
+                    "comm": "tar",
+                    "exe": "/usr/bin/tar",
+                    "line": 'type=SYSCALL auid=0 comm="tar" exe="/usr/bin/tar" proctitle="tar -czf /tmp/dump.tar.gz /etc/passwd"',
+                }],
+            })
+            self.assertEqual(len(created_alerts), 1)
+            self.assertEqual(created_alerts[0]["alert_type"], "AUDIT_ARCHIVE_STAGING")
+
 
 if __name__ == '__main__':
     unittest.main()

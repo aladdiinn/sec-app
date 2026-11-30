@@ -2090,12 +2090,38 @@ def init_db():
                       AND (s.hostname ILIKE '%JVVNL- CCC- 1%' OR s.name ILIKE '%JVVNL- CCC- 1%' OR s.ip = '192.168.150.20')
                       AND a.server_id != s.id;
 
-                    -- Sever any invalid identity links between soc-server and other distinct server assets
+                    -- Auto-close benign Ubuntu apt/dpkg tar extraction incidents/alerts (tar -xzf /var/lib/apt/ or --warning=no-timestamp)
+                    UPDATE incidents
+                    SET status = 'closed', updated_at = NOW(), closed_at = COALESCE(closed_at, NOW())
+                    WHERE status = 'open'
+                      AND (dedup_key ILIKE '%ARCHIVE_STAGING%' OR title ILIKE 'Archive Staging%')
+                      AND (title ILIKE '%/var/lib/apt/%' OR title ILIKE '%--warning=no-timestamp%'
+                           OR description ILIKE '%/var/lib/apt/%' OR description ILIKE '%--warning=no-timestamp%');
+
+                    UPDATE alerts
+                    SET is_resolved = TRUE, resolved_at = COALESCE(resolved_at, NOW())
+                    WHERE is_resolved IS NOT TRUE
+                      AND (alert_type = 'AUDIT_ARCHIVE_STAGING' OR title ILIKE 'Archive Staging%')
+                      AND (title ILIKE '%/var/lib/apt/%' OR title ILIKE '%--warning=no-timestamp%'
+                           OR message ILIKE '%/var/lib/apt/%' OR message ILIKE '%--warning=no-timestamp%');
+
+                    -- Sever any invalid identity links between distinct active servers (especially soc-server vs other nodes)
                     DELETE FROM server_identity_links
-                    WHERE (current_server_id IN (SELECT id FROM servers WHERE ip = '192.168.10.201' OR name ILIKE '%soc-server%')
-                           AND linked_server_id IN (SELECT id FROM servers WHERE ip != '192.168.10.201' AND name NOT ILIKE '%soc-server%'))
-                       OR (linked_server_id IN (SELECT id FROM servers WHERE ip = '192.168.10.201' OR name ILIKE '%soc-server%')
-                           AND current_server_id IN (SELECT id FROM servers WHERE ip != '192.168.10.201' AND name NOT ILIKE '%soc-server%'));
+                    WHERE current_server_id != linked_server_id
+                      AND EXISTS (
+                          SELECT 1 FROM servers c
+                          JOIN servers l ON l.id = server_identity_links.linked_server_id
+                          WHERE c.id = server_identity_links.current_server_id
+                            AND LOWER(COALESCE(l.status, '')) != 'merged'
+                            AND (
+                                (COALESCE(NULLIF(c.ip, ''), c.ip_address, '') != ''
+                                 AND COALESCE(NULLIF(l.ip, ''), l.ip_address, '') != ''
+                                 AND COALESCE(NULLIF(c.ip, ''), c.ip_address, '') != COALESCE(NULLIF(l.ip, ''), l.ip_address, ''))
+                                OR (LOWER(COALESCE(NULLIF(c.hostname, ''), c.name, '')) != ''
+                                    AND LOWER(COALESCE(NULLIF(l.hostname, ''), l.name, '')) != ''
+                                    AND LOWER(COALESCE(NULLIF(c.hostname, ''), c.name, '')) != LOWER(COALESCE(NULLIF(l.hostname, ''), l.name, '')))
+                            )
+                      );
 
                     -- Auto-close daily repeating duplicate CVE incidents on all assets (from scheduled rescans)
                     UPDATE incidents i
@@ -2138,6 +2164,29 @@ def init_db():
                 """)
             except Exception as ex_mig:
                 logger.debug(f"Rule migration error: {ex_mig}")
+
+            try:
+                cur.execute("""
+                    DELETE FROM servers_merge_backup
+                    WHERE target_id != merged_id
+                      AND EXISTS (
+                          SELECT 1 FROM servers t
+                          JOIN servers m ON m.id = servers_merge_backup.merged_id
+                          WHERE t.id = servers_merge_backup.target_id
+                            AND LOWER(COALESCE(m.status, '')) != 'merged'
+                            AND (
+                                (COALESCE(NULLIF(t.ip, ''), t.ip_address, '') != ''
+                                 AND COALESCE(NULLIF(m.ip, ''), m.ip_address, '') != ''
+                                 AND COALESCE(NULLIF(t.ip, ''), t.ip_address, '') != COALESCE(NULLIF(m.ip, ''), m.ip_address, ''))
+                                OR (LOWER(COALESCE(NULLIF(t.hostname, ''), t.name, '')) != ''
+                                    AND LOWER(COALESCE(NULLIF(m.hostname, ''), m.name, '')) != ''
+                                    AND LOWER(COALESCE(NULLIF(t.hostname, ''), t.name, '')) != LOWER(COALESCE(NULLIF(m.hostname, ''), m.name, '')))
+                            )
+                      );
+                """)
+            except Exception:
+                if hasattr(conn, 'rollback'):
+                    conn.rollback()
 
             # Seed 15 Production Detection Rules mapped to MITRE ATT&CK
             default_rules = [
@@ -5529,13 +5578,43 @@ def get_linked_server_ids(server_id) -> list:
                 is_soc_server = True
             if is_soc_server:
                 try:
-                    cur.execute("SELECT id FROM servers WHERE ip IS NOT NULL AND ip != '192.168.10.201' AND ip != '127.0.0.1';")
+                    cur.execute("""
+                        SELECT id FROM servers
+                        WHERE LOWER(COALESCE(status, '')) != 'merged'
+                          AND COALESCE(NULLIF(ip, ''), NULLIF(ip_address, ''), '') NOT IN ('', '192.168.10.201', '127.0.0.1');
+                    """)
                     other_active_ids = {r["id"] if isinstance(r, dict) else r[0] for r in cur.fetchall()}
                 except Exception:
                     other_active_ids = set()
                 for old_id in (25, 26, 30, 33, 34, 36, 38, 39):
                     if old_id not in other_active_ids:
                         linked_ids.add(old_id)
+
+            # 7. Hard isolation guard: NEVER include any other active server with a distinct IP or hostname
+            if len(linked_ids) > 1:
+                other_cids = [cid for cid in linked_ids if cid != sid]
+                placeholders = ",".join(["%s"] * len(other_cids))
+                try:
+                    cur.execute(f"""
+                        SELECT id, name, hostname, ip, ip_address, status
+                        FROM servers
+                        WHERE id IN ({placeholders});
+                    """, tuple(other_cids))
+                    t_ip = str(target_ip or "").strip()
+                    t_host = str(target_host or "").strip().lower()
+                    for cr in cur.fetchall():
+                        cd = dict(cr)
+                        if str(cd.get("status") or "").strip().lower() == "merged":
+                            continue
+                        cid = int(cd["id"])
+                        c_ip = str(cd.get("ip") or cd.get("ip_address") or "").strip()
+                        c_host = str(cd.get("hostname") or cd.get("name") or "").strip().lower()
+                        distinct_ip = bool(c_ip and t_ip and c_ip not in ("127.0.0.1", "0.0.0.0") and t_ip not in ("127.0.0.1", "0.0.0.0") and c_ip != t_ip)
+                        distinct_host = bool(c_host and t_host and c_host != t_host)
+                        if distinct_ip or distinct_host:
+                            linked_ids.discard(cid)
+                except Exception:
+                    if hasattr(conn, 'rollback'): conn.rollback()
 
     except Exception as e:
         logger.error(f"Error in get_linked_server_ids for server {server_id}: {e}")

@@ -2756,20 +2756,26 @@ def _extract_audit_cmdline(raw_line: str) -> str:
             except Exception:
                 pass
 
-    ptitle_m = _re.search(r'proctitle=([^\s]+)', raw_line)
+    ptitle_fallback = ""
+    ptitle_m = _re.search(r'proctitle=("([^"]*)"|([^\s]+))', raw_line)
     if ptitle_m:
-        pt = ptitle_m.group(1)
-        if pt.startswith('"'):
-            decoded = pt.strip('"').strip()
+        if ptitle_m.group(2) is not None:
+            decoded = ptitle_m.group(2).strip()
             if decoded:
-                return decoded[:240]
-        elif _re.match(r'^[0-9A-Fa-f]+$', pt) and len(pt) % 2 == 0:
-            try:
-                decoded = bytes.fromhex(pt).decode('utf-8', errors='replace').replace('\x00', ' ').strip()
-                if decoded:
+                if " " in decoded or "type=EXECVE" not in raw_line:
                     return decoded[:240]
-            except Exception:
-                pass
+                ptitle_fallback = decoded[:240]
+        else:
+            pt = ptitle_m.group(3)
+            if _re.match(r'^[0-9A-Fa-f]+$', pt) and len(pt) % 2 == 0:
+                try:
+                    decoded = bytes.fromhex(pt).decode('utf-8', errors='replace').replace('\x00', ' ').strip()
+                    if decoded:
+                        if " " in decoded or "type=EXECVE" not in raw_line:
+                            return decoded[:240]
+                        ptitle_fallback = decoded[:240]
+                except Exception:
+                    pass
 
     execve_m = _re.search(r'type=EXECVE\b[^\n]*', raw_line)
     if execve_m:
@@ -2789,6 +2795,9 @@ def _extract_audit_cmdline(raw_line: str) -> str:
                 args.append(val.strip())
         if args:
             return " ".join(args)[:240]
+
+    if ptitle_fallback:
+        return ptitle_fallback
 
     comm_m = _re.search(r'comm="([^"]+)"', raw_line)
     exe_m = _re.search(r'exe="([^"]+)"', raw_line)
@@ -2948,13 +2957,14 @@ def _is_readonly_crontab_list(cmdline: str) -> bool:
 
 def _is_benign_daemon_tar_extract(cmdline: str, raw_auid: str) -> bool:
     """
-    Return True for background daemon (`AUID: 4294967295` / `-1` / `unset`) `tar` extraction
-    such as Ubuntu `dpkg` / `apt-daily` (`tar -x -f - --warning=no-timestamp`), while keeping
-    archive creation (`tar -c`, `zip`) and all human `tar` invocations active.
+    Return True for benign `tar` extraction noise:
+    - Background daemon (`AUID: 4294967295` / `-1` / `unset`) `tar -x` extraction without create flags, OR
+    - Ubuntu/Debian `apt` / `dpkg` metadata/package extraction (`tar -xzf /var/lib/apt/lists/...` or
+      `tar -x ... --warning=no-timestamp`) even when triggered under `AUID 0` root cron/updates.
+    Archive creation (`tar -c` / `-r` / `-u`, `zip`) and arbitrary tarball extraction remain 100% active.
     """
-    if str(raw_auid or "").strip().lower() not in ("4294967295", "-1", "unset"):
-        return False
-    toks = [t.strip() for t in (cmdline or "").split() if t.strip()]
+    cmd_str = cmdline or ""
+    toks = [t.strip() for t in cmd_str.split() if t.strip()]
     if not toks or os.path.basename(toks[0].lower()) != "tar":
         return False
 
@@ -2975,19 +2985,36 @@ def _is_benign_daemon_tar_extract(cmdline: str, raw_auid: str) -> bool:
                 i += 1
             i += 1
             continue
-        if tok_low.startswith("-") or (i == 1 and not tok_low.startswith(("/", ".")) and "." not in tok_low):
-            flag_chars = tok_low[1:] if tok_low.startswith("-") else tok_low
-            if any(c in flag_chars for c in ("c", "r", "u")):
-                is_create = True
-            if "x" in flag_chars:
-                is_extract = True
-            if flag_chars.endswith("f"):
+        if tok.startswith("-") or (i == 1 and not tok_low.startswith(("/", ".")) and "." not in tok_low):
+            flag_chars = tok[1:] if tok.startswith("-") else tok
+            needs_next_arg = False
+            for idx_ch, ch in enumerate(flag_chars):
+                if ch in ("c", "r", "u"):
+                    is_create = True
+                elif ch == "x":
+                    is_extract = True
+                elif ch in ("f", "C"):
+                    if idx_ch == len(flag_chars) - 1:
+                        needs_next_arg = True
+                    break
+            if needs_next_arg:
                 i += 1
             i += 1
             continue
         i += 1
 
-    return bool(is_extract and not is_create)
+    if not (is_extract and not is_create):
+        return False
+
+    auid_norm = str(raw_auid or "").strip().lower()
+    if auid_norm in ("4294967295", "-1", "unset"):
+        return True
+
+    cmd_low = cmd_str.lower()
+    if any(pkg in cmd_low for pkg in ("/var/lib/apt/", "/var/cache/apt/", "/var/lib/dpkg/", "--warning=no-timestamp")):
+        return True
+
+    return False
 
 
 def _is_allowed_system_daemon_audit_event(key: str, filename_str: str) -> bool:
@@ -4639,13 +4666,14 @@ def authenticate_agent_request(request: Request, body_data: dict = None) -> tupl
             except Exception: pass
             finally: conn.close()
 
-    # Step 3.5: Local Host / LAN IP Fallback for SOC Node
+    # Step 3.5: Local Host / Docker Bridge Fallback for SOC Node only (never hijack distinct named hosts on corporate 172.16-31 LAN)
+    is_docker_bridge = bool(client_ip and client_ip.startswith(("172.17.", "172.18.")) and (not clean_host or clean_host.lower() in ("soc-server", "ubuntu-dev") or bool(re.fullmatch(r'[0-9a-f]{12}', clean_host.lower()))))
     is_soc_or_local = (
         client_ip in ("127.0.0.1", "localhost", "192.168.10.201") or
         server_ip in ("127.0.0.1", "localhost", "192.168.10.201") or
         clean_host.lower() in ("soc-server", "ubuntu-dev") or
         hostname.lower() in ("soc-server", "ubuntu-dev") or
-        (client_ip and any(client_ip.startswith(prefix) for prefix in ("172.16.", "172.17.", "172.18.", "172.19.", "172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31.")))
+        is_docker_bridge
     )
     if not server_id and is_soc_or_local:
         conn = db.get_db_connection()
@@ -10418,7 +10446,7 @@ async def api_agent_status(request: Request):
                             client_ip in ("127.0.0.1", "localhost", "192.168.10.201") or
                             req_ip in ("127.0.0.1", "localhost", "192.168.10.201") or
                             req_host.lower() in ("soc-server", "ubuntu-dev") or
-                            (client_ip and any(client_ip.startswith(prefix) for prefix in ("172.16.", "172.17.", "172.18.", "172.19.", "172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31.")))
+                            (client_ip and client_ip.startswith(("172.17.", "172.18.")) and (not req_host or req_host.lower() in ("soc-server", "ubuntu-dev") or bool(re.fullmatch(r'[0-9a-f]{12}', req_host.lower()))))
                         ):
                             cur.execute("""
                                 SELECT id, name, hostname, ip, agent_token, api_token 
