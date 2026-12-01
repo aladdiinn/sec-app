@@ -833,12 +833,55 @@ _quarantined_agent_ips = {}  # ip -> unban_timestamp
 _agent_ip_failures = {}  # ip -> list of failure timestamps
 _last_throttled_log = {}  # (ip, reason) -> timestamp
 
+def _is_valid_ip_literal(val: str) -> bool:
+    import ipaddress
+    try:
+        ipaddress.ip_address(val)
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_client_ip(xff, x_real, peer_host) -> str:
+    """Resolve client IP from X-Forwarded-For / X-Real-IP headers or socket peer."""
+    if isinstance(xff, bytes):
+        xff = xff.decode("latin-1", errors="ignore")
+    if isinstance(x_real, bytes):
+        x_real = x_real.decode("latin-1", errors="ignore")
+    if isinstance(xff, str) and xff.strip():
+        candidate = xff.split(",")[0].strip()
+        if candidate and _is_valid_ip_literal(candidate):
+            return candidate
+    if isinstance(x_real, str) and x_real.strip():
+        candidate = x_real.strip()
+        if _is_valid_ip_literal(candidate):
+            return candidate
+    if isinstance(peer_host, str) and peer_host.strip():
+        return peer_host.strip()
+    return "127.0.0.1"
+
+
+def _extract_client_ip_from_scope(scope: dict) -> str:
+    """Extract proxy-aware client IP from a raw ASGI scope without mutating streams."""
+    xff = None
+    x_real = None
+    for h_k, h_v in scope.get("headers") or ():
+        kl = h_k.lower() if isinstance(h_k, (bytes, str)) else b""
+        if kl == b"x-forwarded-for" or kl == "x-forwarded-for":
+            xff = h_v
+        elif kl == b"x-real-ip" or kl == "x-real-ip":
+            x_real = h_v
+    client = scope.get("client")
+    peer_host = client[0] if client else None
+    return _resolve_client_ip(xff, x_real, peer_host)
+
+
 class RawAgentFloodMiddleware:
     """
     Pure Raw ASGI Rate Limiter & Concurrency Load Shedder (Zero AnyIO memory streams).
     - Capped to MAX_CONCURRENT_EVENT_INGESTIONS (20) concurrent DB transactions on /api/app/events.
     - Excess load shed immediately with HTTP 503 and Retry-After: 3.
-    - O(1) in-memory rate limiting: max 10 requests / 5s per IP. Exceeding triggers HTTP 429 and Retry-After: 30.
+    - O(1) in-memory rate limiting: max 50 requests / 5s per IP. Exceeding triggers HTTP 429 and Retry-After: 15.
     - Quarantines malicious / unauthorized agent floods (HTTP 401 repeated failures) with cooldown.
     - Drops payload > 2MB with HTTP 413.
     - Throttled logging: at most 1 warning line per agent per minute to prevent stdout CPU saturation.
@@ -850,8 +893,7 @@ class RawAgentFloodMiddleware:
         if scope.get("type") == "http":
             path = scope.get("path", "")
             if path in ("/api/app/events", "/api/app/heartbeat"):
-                client = scope.get("client")
-                client_ip = client[0] if client else "127.0.0.1"
+                client_ip = _extract_client_ip_from_scope(scope)
                 now = time.time()
 
                 # 1. Check if IP is under quarantine cooldown (e.g. repeated 401s or rate abuse)
@@ -1409,13 +1451,10 @@ ADMIN_ALLOWED_IPS = [ip.strip() for ip in os.getenv("ADMIN_ALLOWED_IPS", "").spl
 
 def get_client_ip(request: Request) -> str:
     """Extracts the client IP address, properly inspecting proxy headers when behind reverse proxies."""
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        return xff.split(",")[0].strip()
-    x_real = request.headers.get("x-real-ip")
-    if x_real:
-        return x_real.strip()
-    return request.client.host if request.client else "127.0.0.1"
+    xff = request.headers.get("x-forwarded-for") if getattr(request, "headers", None) else None
+    x_real = request.headers.get("x-real-ip") if getattr(request, "headers", None) else None
+    peer_host = request.client.host if getattr(request, "client", None) else None
+    return _resolve_client_ip(xff, x_real, peer_host)
 
 def is_admin_ip_permitted(client_ip: str) -> bool:
     """Checks client IP against ADMIN_ALLOWED_IPS if configured."""
@@ -13057,7 +13096,7 @@ def get_cached_component_by_token(token: str, client_ip: str):
 def api_app_heartbeat(request: Request, payload: dict = Body(...)):
     """Receives 30-second heartbeat from securepulse-app collectors."""
     token = (request.headers.get("X-Enrollment-Token") or payload.get("token") or "").strip()
-    client_ip = request.client.host if request.client else "127.0.0.1"
+    client_ip = get_client_ip(request)
 
     comp, err = get_cached_component_by_token(token, client_ip)
     if err:
@@ -13931,7 +13970,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
     if len(events) > 500:
         return JSONResponse(status_code=413, content={"status": "error", "reason": "Batch exceeds maximum limit of 500 events"})
 
-    client_ip = request.client.host if request.client else "127.0.0.1"
+    client_ip = get_client_ip(request)
 
     # Fast in-memory token validation: rejects 401s in 0.001ms with zero DB connections
     comp, err = get_cached_component_by_token(token, client_ip)
