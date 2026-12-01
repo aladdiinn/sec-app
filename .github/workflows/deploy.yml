@@ -150,6 +150,17 @@ jobs:
         run: |
           python -m unittest tests/test_website_rename.py tests/test_unassigned_and_ai.py tests/test_unassigned_membership_fix.py tests/test_agent_autoupdate.py tests/test_hostile_agent_inputs.py tests/test_reinstall_id_stability.py tests/test_alert_distribution_and_user_mgmt.py tests/test_rate_limit_and_load.py
 
+      - name: Run Playwright Headless UI Smoke Tests
+        env:
+          TESTING: "1"
+          PLAYWRIGHT_REQUIRED: "1"
+          SECRET_KEY: "test-secret-key-32-chars-long-abc"
+          DB_PASSWORD: "testpassword"
+        run: |
+          pip install --no-cache-dir playwright
+          python -m playwright install chromium --with-deps
+          python -m unittest tests/test_ui_smoke_playwright.py -v
+
   # ============================================================================
   # Stage 2: Docker Image Build & Push to GHCR
   # ============================================================================
