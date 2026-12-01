@@ -6235,9 +6235,9 @@ def api_get_fleet_cves(
                 JOIN servers s ON v.server_id = s.id
                 LEFT JOIN projects p ON s.project_id = p.id
                 LEFT JOIN (
-                    SELECT DISTINCT ON (cve_id) cve_id, details, cvss_vector, source
-                    FROM advisory_cves
-                    ORDER BY cve_id, id DESC
+                    SELECT a1.cve_id, a1.details, a1.cvss_vector, a1.source
+                    FROM advisory_cves a1
+                    WHERE a1.id IN (SELECT MAX(id) FROM advisory_cves GROUP BY cve_id)
                 ) a ON v.cve_id = a.cve_id
                 WHERE {" AND ".join(where_clauses)}
             """

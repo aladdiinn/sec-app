@@ -1,0 +1,383 @@
+"""
+Headless Browser UI Smoke Tests (Playwright) for BSMART SOC.
+
+Starts an isolated local Uvicorn instance backed by a disposable SQLite DB (`TESTING=1`),
+logs in via the real `/login` form, navigates core pages, verifies key UI assertions,
+and asserts zero uncaught JS exceptions (`pageerror`) and zero HTTP >= 500 responses.
+"""
+
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+
+os.environ.setdefault("TESTING", "1")
+os.environ.setdefault("SECRET_KEY", "test-secret-key-32-chars-long-abc")
+os.environ.setdefault("DB_PASSWORD", "testpassword")
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+try:
+    from playwright.sync_api import sync_playwright
+    HAS_PLAYWRIGHT = True
+except ImportError:
+    HAS_PLAYWRIGHT = False
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _launch_browser(p):
+    """Launch Playwright Chromium cleanly (falls back to system Chrome/Edge on dev boxes)."""
+    errors = []
+    for kwargs in (
+        {"headless": True},
+        {"headless": True, "channel": "chrome"},
+        {"headless": True, "channel": "msedge"},
+    ):
+        try:
+            return p.chromium.launch(**kwargs)
+        except Exception as exc:
+            errors.append(f"{kwargs}: {exc}")
+    raise RuntimeError("No Chromium browser could be launched by Playwright: " + " | ".join(errors))
+
+
+class _JsonAgg:
+    """Minimal SQLite aggregate shim matching PostgreSQL json_agg for TESTING=1 UI smoke."""
+
+    def __init__(self):
+        self.items = []
+
+    def step(self, val):
+        if val is not None:
+            try:
+                self.items.append(json.loads(val) if isinstance(val, str) else val)
+            except Exception:
+                self.items.append(val)
+
+    def finalize(self):
+        return json.dumps(self.items) if self.items else None
+
+
+def _json_build_object(*args):
+    obj = {}
+    for i in range(0, len(args) - 1, 2):
+        obj[str(args[i])] = args[i + 1]
+    return json.dumps(obj)
+
+
+def _serve_test_app():
+    """Child process entry point serving isolated app + disposable seeded SQLite DB."""
+    db_file = os.environ["UI_SMOKE_DB_PATH"]
+    port = int(os.environ["UI_SMOKE_PORT"])
+    test_user = os.environ["UI_SMOKE_USER"]
+    test_pass = os.environ["UI_SMOKE_PASS"]
+
+    orig_connect = sqlite3.connect
+
+    def _redirected_sqlite_connect(path, *args, **kwargs):
+        kwargs.setdefault("check_same_thread", False)
+        target = db_file if (isinstance(path, str) and os.path.basename(path) == "securepulse.db") else path
+        conn = orig_connect(target, *args, **kwargs)
+        conn.create_function("json_build_object", -1, _json_build_object)
+        conn.create_aggregate("json_agg", 1, _JsonAgg)
+        return conn
+
+    sqlite3.connect = _redirected_sqlite_connect
+
+    import bcrypt
+    import uvicorn
+    import database as db
+    import app_siem_db
+    import app as app_module
+
+    # Provide SQLite-safe compatibility for app_siem_db queries using Postgres FILTER syntax
+    def _sqlite_get_applications(conn, project_id=None, status_filter=None):
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, name, primary_url, environment, description, status, project_id, created_by FROM applications;")
+            rows = cur.fetchall() or []
+            out = []
+            for r in rows:
+                d = dict(r)
+                d.update({
+                    "project_name": "Unassigned",
+                    "total_components": 1,
+                    "reporting_components": 1,
+                    "components_ratio": "1/1",
+                    "computed_status": "NORMAL",
+                    "events_per_min": 1,
+                    "open_incidents": 0,
+                    "critical_incidents": 0,
+                    "high_incidents": 0,
+                    "medium_incidents": 0,
+                    "low_incidents": 0,
+                    "last_event_formatted": "just now",
+                    "is_read": False,
+                })
+                out.append(d)
+            return out
+
+    app_siem_db.get_applications = _sqlite_get_applications
+
+    db.init_db()
+    conn = db.get_db_connection()
+    try:
+        app_siem_db.init_app_siem_schema(conn)
+        with conn.cursor() as cur:
+            pw_hash = bcrypt.hashpw(test_pass.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO users (username, email, hashed_password, role, full_name, is_admin, is_active, must_change_password)
+                VALUES (?, ?, ?, 'superuser', 'UI Smoke Admin', 1, 1, 0);
+                """,
+                (test_user, f"{test_user}@smoke.local", pw_hash),
+            )
+            cur.execute("DELETE FROM servers;")
+            cur.execute(
+                """
+                INSERT INTO servers (id, name, hostname, ip, ip_address, os_info, agent_token, status, severity, agent_version, update_status, exclude_from_autoupdate, approved_by, approved_at, last_seen)
+                VALUES (1, 'smoke-srv-01', 'smoke-srv-01', '192.168.150.11', '192.168.150.11', 'Ubuntu 22.04 LTS', 'sp-smoke-tok', 'online', 'critical', '2.1.9', 'up_to_date', 0, 'ui_smoke_admin', datetime('now'), datetime('now'));
+                """
+            )
+            cur.execute("DELETE FROM alerts;")
+            cur.execute(
+                """
+                INSERT INTO alerts (server_id, alert_type, severity, title, message, status, is_resolved)
+                VALUES (1, 'TEST_ALERT', 'critical', 'Smoke Critical Alert', 'Test incident for smoke UI', 'open', 0);
+                """
+            )
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO applications (id, name, primary_url, environment, status, created_by)
+                VALUES (1, 'Smoke Portal', 'https://portal.example.local/login', 'Production', 'RECEIVING', 'smoke');
+                """
+            )
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO application_components (id, application_id, role, node_name, node_ip, token_hash, enrollment_token, status)
+                VALUES (1, 1, 'web', 'smoke-web-1', '192.168.150.11', 'smoke-hash-1', 'smoke-tok-1', 'RECEIVING');
+                """
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    uvicorn.run(app_module.app, host="127.0.0.1", port=port, log_level="warning")
+
+
+@unittest.skipUnless(
+    HAS_PLAYWRIGHT or os.environ.get("PLAYWRIGHT_REQUIRED") == "1",
+    "Playwright not installed (set PLAYWRIGHT_REQUIRED=1 in CI to enforce).",
+)
+class TestPlaywrightUISmoke(unittest.TestCase):
+    server_proc = None
+    temp_dir = None
+    base_url = None
+    storage_state = None
+    smoke_user = "ui_smoke_admin"
+    smoke_pass = "SmokeTest!Pass2026"
+
+    @classmethod
+    def setUpClass(cls):
+        if not HAS_PLAYWRIGHT:
+            raise RuntimeError("PLAYWRIGHT_REQUIRED=1 is set, but `playwright` package is not installed.")
+        cls.temp_dir = tempfile.mkdtemp(prefix="bsmart_ui_smoke_")
+        db_path = os.path.join(cls.temp_dir, "smoke.db")
+        port = _pick_free_port()
+        cls.base_url = f"http://127.0.0.1:{port}"
+
+        env = os.environ.copy()
+        env["TESTING"] = "1"
+        env["SECURE_COOKIES"] = "false"
+        env["SECRET_KEY"] = "test-secret-key-32-chars-long-abc"
+        env["DB_PASSWORD"] = "testpassword"
+        env["UI_SMOKE_DB_PATH"] = db_path
+        env["UI_SMOKE_PORT"] = str(port)
+        env["UI_SMOKE_USER"] = cls.smoke_user
+        env["UI_SMOKE_PASS"] = cls.smoke_pass
+
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        cls.server_proc = subprocess.Popen(
+            [sys.executable, "-c", "from tests.test_ui_smoke_playwright import _serve_test_app; _serve_test_app()"],
+            cwd=repo_root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        deadline = time.time() + 25.0
+        ready = False
+        last_err = None
+        while time.time() < deadline:
+            if cls.server_proc.poll() is not None:
+                out, err = cls.server_proc.communicate(timeout=2)
+                raise RuntimeError(f"Smoke server exited early ({cls.server_proc.returncode}):\nSTDOUT:{out}\nSTDERR:{err}")
+            try:
+                with urllib.request.urlopen(f"{cls.base_url}/api/version", timeout=1.5) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except Exception as exc:
+                last_err = exc
+                time.sleep(0.25)
+
+        if not ready:
+            cls.tearDownClass()
+            raise RuntimeError(f"Smoke server did not become ready in time: {last_err}")
+
+        cls._pw = sync_playwright().start()
+        cls.browser = _launch_browser(cls._pw)
+
+    @classmethod
+    def tearDownClass(cls):
+        if getattr(cls, "browser", None):
+            try:
+                cls.browser.close()
+            except Exception:
+                pass
+        if getattr(cls, "_pw", None):
+            try:
+                cls._pw.stop()
+            except Exception:
+                pass
+        if cls.server_proc and cls.server_proc.poll() is None:
+            cls.server_proc.terminate()
+            try:
+                cls.server_proc.wait(timeout=5)
+            except Exception:
+                cls.server_proc.kill()
+        if cls.temp_dir and os.path.exists(cls.temp_dir):
+            shutil.rmtree(cls.temp_dir, ignore_errors=True)
+
+    def _new_tracked_page(self, authenticated=True):
+        ctx_kwargs = {"viewport": {"width": 1366, "height": 900}}
+        if authenticated and self.__class__.storage_state:
+            ctx_kwargs["storage_state"] = self.__class__.storage_state
+        ctx = self.browser.new_context(**ctx_kwargs)
+        page = ctx.new_page()
+        page_errors = []
+        server_500s = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.on(
+            "response",
+            lambda r: server_500s.append(f"{r.status} {r.url}") if r.status >= 500 else None,
+        )
+        # Abort external CDNs cleanly so offline runners never stall page load
+        page.route(
+            "**/*",
+            lambda route: route.continue_() if route.request.url.startswith(self.base_url) else route.abort(),
+        )
+        self.addCleanup(lambda: ctx.close())
+        return ctx, page, page_errors, server_500s
+
+    def _assert_clean_page(self, ctx, page, page_errors, server_500s, route_label):
+        self.assertEqual(page_errors, [], f"Uncaught JS errors on {route_label}: {page_errors}")
+        self.assertEqual(server_500s, [], f"HTTP >=500 API/asset errors on {route_label}: {server_500s}")
+        ctx.close()
+
+    def test_01_login_error_and_authenticated_dashboard(self):
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=False)
+        page.goto(f"{self.base_url}/login", wait_until="domcontentloaded", timeout=10000)
+        page.locator("#username").wait_for(state="visible", timeout=5000)
+        self.assertTrue(page.locator("#username").is_visible())
+        self.assertTrue(page.locator("#password").is_visible())
+        self.assertTrue(page.locator("#login-btn").is_visible())
+
+        # Invalid login displays inline error cleanly
+        page.fill("#username", self.smoke_user)
+        page.fill("#password", "WrongPass999!")
+        page.click("#login-btn")
+        page.locator("#login-error").wait_for(state="visible", timeout=5000)
+
+        # Valid login authenticates and navigates to dashboard ('/' or '/dashboard')
+        page.fill("#password", self.smoke_pass)
+        page.click("#login-btn")
+        page.wait_for_url(
+            lambda u: u.rstrip("/") == self.base_url or "/dashboard" in u,
+            wait_until="domcontentloaded",
+            timeout=10000,
+        )
+
+        # Persist session cookies + localStorage for subsequent tests
+        self.__class__.storage_state = ctx.storage_state()
+
+        # Confirm seeded outdated agent renders 'Update avail' (not stale 'Up to date')
+        page.wait_for_function("() => document.body.innerText.includes('smoke-srv-01')", timeout=10000)
+        body_text = page.inner_text("body")
+        self.assertIn("v2.1.9", body_text)
+        self.assertIn("Update avail", body_text)
+        self._assert_clean_page(ctx, page, errs, s500, "/login -> /dashboard")
+
+    def test_02_assets_and_websites_pages_render_cleanly(self):
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        page.goto(f"{self.base_url}/servers", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => document.body.innerText.includes('smoke-srv-01')", timeout=10000)
+        self.assertIn("Update avail", page.inner_text("body"))
+        self._assert_clean_page(ctx, page, errs, s500, "/servers")
+
+        ctx2, page2, errs2, s500_2 = self._new_tracked_page(authenticated=True)
+        page2.goto(f"{self.base_url}/apps", wait_until="domcontentloaded", timeout=10000)
+        page2.wait_for_function("() => document.body.innerText.includes('Smoke Portal')", timeout=10000)
+        self._assert_clean_page(ctx2, page2, errs2, s500_2, "/apps")
+
+    def test_03_reports_page_and_full_request_path_wrapping(self):
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        page.goto(f"{self.base_url}/reports", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => document.body.innerText.length > 50", timeout=8000)
+
+        html_src = page.content()
+        self.assertIn("overflow-wrap:anywhere", html_src)
+        self.assertIn("word-break:break-all", html_src)
+
+        apps_res = page.evaluate(
+            """async () => {
+                const res = await fetch('/api/applications');
+                return { status: res.status, data: await res.json() };
+            }"""
+        )
+        self.assertEqual(apps_res["status"], 200)
+        self._assert_clean_page(ctx, page, errs, s500, "/reports")
+
+    def test_04_settings_autoupdate_target_pending_and_save(self):
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        page.goto(f"{self.base_url}/settings", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function(
+            "() => (document.getElementById('fleet-stat-total')?.innerText || '') !== '--'",
+            timeout=10000,
+        )
+
+        badge_text = page.inner_text("#autoupdate-target-badge")
+        self.assertIn("2.2.0", badge_text)
+        self.assertEqual(page.inner_text("#fleet-stat-total").strip(), "1")
+        self.assertEqual(page.inner_text("#fleet-stat-pending").strip(), "1")
+        self.assertEqual(page.locator("#autoupdate_stage").count(), 0)
+        self.assertEqual(page.locator("#autoupdate_window_start").count(), 0)
+
+        with page.expect_response(lambda r: "/api/settings/autoupdate" in r.url and r.request.method == "POST") as resp_info:
+            page.click("#btn-save-autoupdate")
+        self.assertEqual(resp_info.value.status, 200)
+        self._assert_clean_page(ctx, page, errs, s500, "/settings")
+
+    def test_05_secondary_security_pages_load_without_errors(self):
+        for route in ("/alerts", "/vulnerabilities", "/malware", "/rules", "/events", "/audit-log"):
+            ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+            resp = page.goto(f"{self.base_url}{route}", wait_until="domcontentloaded", timeout=10000)
+            self.assertIsNotNone(resp, f"No response for {route}")
+            self.assertEqual(resp.status, 200, f"Expected 200 on {route}, got {resp.status}")
+            page.wait_for_function("() => document.body && document.body.innerText.trim().length > 20", timeout=8000)
+            self._assert_clean_page(ctx, page, errs, s500, route)
+
+
+if __name__ == "__main__":
+    unittest.main()

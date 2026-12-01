@@ -659,7 +659,8 @@
                 if(res && res.app_version) {
                     let v = String(res.app_version);
                     if (v === '2.1.4' || v < '2.1.7' || v.includes('...')) v = '2.1.7';
-                    document.getElementById('sb-app-version').innerText = 'v' + v;
+                    const sbVerEl = document.getElementById('sb-app-version');
+                    if (sbVerEl) sbVerEl.innerText = 'v' + v;
                 }
             }).catch(e => console.error(e));
         });
