@@ -12,10 +12,14 @@ services:
     image: postgres:15-alpine
     container_name: bsmart-soc-db
     restart: unless-stopped
+    command: ["postgres", "-p", "${DB_PORT:-6412}"]
     environment:
       POSTGRES_DB: ${DB_NAME:-bsmart_soc}
       POSTGRES_USER: ${DB_USER:-socadmin}
       POSTGRES_PASSWORD: ${DB_PASSWORD:-SocSecurePass2026_db}
+      PGPORT: ${DB_PORT:-6412}
+    ports:
+      - "127.0.0.1:${DB_PORT:-6412}:${DB_PORT:-6412}"
     logging:
       driver: "json-file"
       options:
@@ -25,7 +29,7 @@ services:
       # Persistent host data storage (dedicated isolated database)
       - /application/Soc/SOC-DB:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-socadmin} -d ${DB_NAME:-bsmart_soc}"]
+      test: ["CMD-SHELL", "pg_isready -p ${DB_PORT:-6412} -U ${DB_USER:-socadmin} -d ${DB_NAME:-bsmart_soc}"]
       interval: 5s
       timeout: 5s
       retries: 10
