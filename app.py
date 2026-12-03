@@ -3,7 +3,7 @@
 # EMBEDDED REAL-TIME HOST SECURITY WATCHER + FIM (FILE INTEGRITY MONITORING)
 # Continuously monitors SSH logs, shell commands, process execution, and FIM
 # ══════════════════════════════════════════════════════════════════════════════
-import time, subprocess, glob, threading, os, re, socket, json, urllib.parse, hmac, uuid, hashlib, base64, collections, asyncio, secrets
+import time, subprocess, glob, threading, os, re, socket, json, urllib.parse, hmac, uuid, hashlib, base64, collections, asyncio, secrets, ipaddress
 import geoip_service
 geoip_service.ensure_database_downloaded_async()
 import psycopg2, psycopg2.extras
@@ -842,23 +842,129 @@ def _is_valid_ip_literal(val: str) -> bool:
         return False
 
 
+def _is_public_ip_literal(ip_str: str) -> bool:
+    """Return True strictly for valid, routable public IPv4/IPv6 addresses."""
+    cand = (ip_str or "").strip()
+    if not cand or cand.lower() in ("unknown", "localhost", "-", "0.0.0.0"):
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(cand)
+        return not (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+        )
+    except ValueError:
+        return False
+
+
+def _pick_best_client_ip(raw_ip_or_chain: str) -> str:
+    """Pick first valid public IP from comma-separated header/log chain, else first valid literal."""
+    if not isinstance(raw_ip_or_chain, str) or not raw_ip_or_chain.strip():
+        return ""
+    parts = [p.strip() for p in raw_ip_or_chain.split(",") if p.strip()]
+    first_valid = ""
+    for cand in parts:
+        if _is_valid_ip_literal(cand):
+            if not first_valid:
+                first_valid = cand
+            if _is_public_ip_literal(cand):
+                return cand
+    return first_valid
+
+
 def _resolve_client_ip(xff, x_real, peer_host) -> str:
-    """Resolve client IP from X-Forwarded-For / X-Real-IP headers or socket peer."""
+    """Resolve client IP from X-Forwarded-For / X-Real-IP headers (preferring public hops) or socket peer."""
     if isinstance(xff, bytes):
         xff = xff.decode("latin-1", errors="ignore")
     if isinstance(x_real, bytes):
         x_real = x_real.decode("latin-1", errors="ignore")
-    if isinstance(xff, str) and xff.strip():
-        candidate = xff.split(",")[0].strip()
-        if candidate and _is_valid_ip_literal(candidate):
-            return candidate
-    if isinstance(x_real, str) and x_real.strip():
-        candidate = x_real.strip()
-        if _is_valid_ip_literal(candidate):
-            return candidate
-    if isinstance(peer_host, str) and peer_host.strip():
-        return peer_host.strip()
+
+    candidates = []
+    for src in (xff, x_real, peer_host):
+        if isinstance(src, str) and src.strip():
+            best = _pick_best_client_ip(src)
+            if best:
+                candidates.append(best)
+    for c in candidates:
+        if _is_public_ip_literal(c):
+            return c
+    if candidates:
+        return candidates[0]
     return "127.0.0.1"
+
+
+_SOC_EGRESS_PUBLIC_IP = None
+_SOC_EGRESS_CHECK_TS = 0.0
+_SOC_EGRESS_LOCK = threading.Lock()
+
+
+def _refresh_soc_egress_public_ip_bg():
+    global _SOC_EGRESS_PUBLIC_IP
+    import urllib.request
+    for url in ("https://checkip.amazonaws.com", "https://api.ipify.org", "http://checkip.amazonaws.com"):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "BSmartSOC/2.2"})
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                cand = resp.read().decode("utf-8", errors="ignore").strip()
+                if _is_public_ip_literal(cand):
+                    _SOC_EGRESS_PUBLIC_IP = cand
+                    return
+        except Exception:
+            continue
+
+
+def _get_soc_egress_public_ip() -> Optional[str]:
+    """Return non-blocking cached SOC server WAN public IP (disabled in TESTING)."""
+    global _SOC_EGRESS_CHECK_TS
+    if os.environ.get("TESTING") or os.environ.get("SKIP_PUBLIC_IP_LOOKUP"):
+        return None
+    now = time.time()
+    with _SOC_EGRESS_LOCK:
+        if now - _SOC_EGRESS_CHECK_TS > 1800:
+            _SOC_EGRESS_CHECK_TS = now
+            threading.Thread(target=_refresh_soc_egress_public_ip_bg, daemon=True).start()
+    return _SOC_EGRESS_PUBLIC_IP
+
+
+def _persist_agent_public_ip(request: Request, server_id: Optional[int], body_data: Optional[dict] = None) -> Optional[str]:
+    """Capture and store asset WAN public IP from proxy headers, agent payload, or local SOC WAN."""
+    if not server_id:
+        return None
+    body_data = body_data or {}
+    payload_pub = str(body_data.get("public_ip") or "").strip()
+    if _is_public_ip_literal(payload_pub):
+        db.update_server_public_ip(server_id, payload_pub)
+        return payload_pub
+
+    req_ip = get_client_ip(request) if request else ""
+    if _is_public_ip_literal(req_ip):
+        db.update_server_public_ip(server_id, req_ip)
+        if isinstance(body_data, dict):
+            body_data.setdefault("public_ip", req_ip)
+        return req_ip
+
+    # If the agent is running on soc-server itself (loopback/Docker bridge), inherit SOC WAN public IP
+    peer = request.client.host if (request and getattr(request, "client", None)) else ""
+    srv_ip = str(body_data.get("server_ip") or "").strip()
+    hname = str(body_data.get("hostname") or body_data.get("target_name") or "").lower()
+    if (
+        peer in ("127.0.0.1", "::1")
+        or str(peer).startswith(("172.17.", "172.18."))
+        or "soc-server" in hname
+        or "ubuntu-dev" in hname
+        or srv_ip == "192.168.10.201"
+    ):
+        soc_pub = _get_soc_egress_public_ip()
+        if soc_pub and _is_public_ip_literal(soc_pub):
+            db.update_server_public_ip(server_id, soc_pub)
+            if isinstance(body_data, dict):
+                body_data.setdefault("public_ip", soc_pub)
+            return soc_pub
+    return None
 
 
 def _extract_client_ip_from_scope(scope: dict) -> str:
@@ -2126,13 +2232,24 @@ async def api_get_counts(request: Request):
 
 _IPV4_EXTRACT_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
 
-def _extract_critical_alert_origin_ip(raw_client_ip: str = "", evidence_data=None, text_blob: str = "", fallback_ip: str = "") -> str:
-    """Resolve highest-signal origin IP (prefer valid non-loopback public IP over internal/fallback server IP)."""
+
+def _extract_critical_alert_origin_context(
+    raw_client_ip: str = "",
+    evidence_data=None,
+    text_blob: str = "",
+    fallback_ip: str = "",
+    server_public_ip: str = "",
+    actor: str = "",
+    server_id: Optional[int] = None,
+) -> dict:
+    """Resolve public/private origin IPs and attribution source (never fabricating fake GeoIP for offline LAN)."""
     import ipaddress
 
     candidates = []
     if raw_client_ip and str(raw_client_ip).strip() not in ("", "-", "unknown", "0.0.0.0"):
-        candidates.append(str(raw_client_ip).split(",")[0].strip())
+        for part in str(raw_client_ip).split(","):
+            if part.strip():
+                candidates.append(("log_client_ip", part.strip()))
 
     ev = {}
     if isinstance(evidence_data, str) and evidence_data.strip().startswith("{"):
@@ -2143,33 +2260,96 @@ def _extract_critical_alert_origin_ip(raw_client_ip: str = "", evidence_data=Non
     elif isinstance(evidence_data, dict):
         ev = evidence_data
 
+    explicit_private = ""
+    ip_source = ""
     if isinstance(ev, dict):
         mf = ev.get("matched_fields") if isinstance(ev.get("matched_fields"), dict) else {}
-        for k in ("source_ip", "client_ip", "attacker_ip", "rhost", "ip"):
+        if ev.get("private_ip") and _is_valid_ip_literal(str(ev.get("private_ip")).strip()):
+            explicit_private = str(ev.get("private_ip")).strip()
+        if ev.get("ip_resolution_source"):
+            ip_source = str(ev.get("ip_resolution_source"))
+        for k in ("public_ip", "source_ip", "client_ip", "attacker_ip", "rhost", "ip", "server_public_ip"):
             val = mf.get(k) or ev.get(k)
             if val:
-                candidates.append(str(val).split(",")[0].strip())
+                for part in str(val).split(","):
+                    if part.strip():
+                        candidates.append((f"ev_{k}", part.strip()))
 
     if text_blob:
-        candidates.extend(_IPV4_EXTRACT_RE.findall(str(text_blob)))
+        for ip_lit in _IPV4_EXTRACT_RE.findall(str(text_blob)):
+            candidates.append(("message_ip", ip_lit))
+
+    if server_public_ip and str(server_public_ip).strip() not in ("", "-", "unknown", "0.0.0.0"):
+        candidates.append(("asset_public_ip", str(server_public_ip).split(",")[0].strip()))
 
     if fallback_ip and str(fallback_ip).strip() not in ("", "-", "unknown", "0.0.0.0"):
-        candidates.append(str(fallback_ip).split(",")[0].strip())
+        candidates.append(("asset_private_ip", str(fallback_ip).split(",")[0].strip()))
 
-    first_valid_private = None
-    for cand in candidates:
+    first_valid_public = ""
+    public_source = ""
+    first_valid_private = explicit_private
+
+    for src_tag, cand in candidates:
         try:
             ip_obj = ipaddress.ip_address(cand)
             if ip_obj.is_unspecified or ip_obj.is_multicast:
                 continue
             if not (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved):
-                return str(ip_obj)
-            if not first_valid_private and not ip_obj.is_loopback:
+                # Do not immediately override if we haven't inspected higher-priority non-asset candidates,
+                # unless this candidate isn't asset_public_ip.
+                if src_tag != "asset_public_ip":
+                    first_valid_public = str(ip_obj)
+                    public_source = ip_source or src_tag
+                    break
+                if not first_valid_public:
+                    first_valid_public = str(ip_obj)
+                    public_source = src_tag
+            elif not first_valid_private and not ip_obj.is_loopback:
                 first_valid_private = str(ip_obj)
         except ValueError:
             continue
 
-    return first_valid_private or (str(fallback_ip).strip() or "127.0.0.1")
+    # If still only private IP (or none), check recent correlated human actor public IP (VPN/Web X-Forwarded-For)
+    if (not first_valid_public or public_source == "asset_public_ip") and actor:
+        actor_pub = db.resolve_actor_recent_public_ip(actor, server_id=server_id)
+        if actor_pub and _is_public_ip_literal(actor_pub):
+            first_valid_public = actor_pub
+            public_source = "actor_session_correlation"
+
+    if not first_valid_private and fallback_ip and _is_valid_ip_literal(str(fallback_ip).strip()):
+        try:
+            fb_obj = ipaddress.ip_address(str(fallback_ip).strip())
+            if fb_obj.is_private and not fb_obj.is_loopback:
+                first_valid_private = str(fb_obj)
+        except ValueError:
+            pass
+
+    if first_valid_public:
+        priv = first_valid_private if (first_valid_private and first_valid_private != first_valid_public) else ""
+        return {
+            "ip": first_valid_public,
+            "public_ip": first_valid_public,
+            "private_ip": priv,
+            "ip_source": public_source or "public_ip",
+        }
+
+    priv_only = first_valid_private or (str(fallback_ip).strip() or "127.0.0.1")
+    return {
+        "ip": priv_only,
+        "public_ip": "",
+        "private_ip": priv_only,
+        "ip_source": "internal_lan",
+    }
+
+
+def _extract_critical_alert_origin_ip(raw_client_ip: str = "", evidence_data=None, text_blob: str = "", fallback_ip: str = "") -> str:
+    """Resolve highest-signal origin IP (prefer valid non-loopback public IP over internal/fallback server IP)."""
+    return _extract_critical_alert_origin_context(
+        raw_client_ip=raw_client_ip,
+        evidence_data=evidence_data,
+        text_blob=text_blob,
+        fallback_ip=fallback_ip,
+    )["ip"]
 
 
 def _build_critical_threat_map_payload(request: Request) -> dict:
@@ -2188,32 +2368,62 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
         src_cat = row.get("source_category") or "server_alert"
         is_web = (src_cat == "web")
         text_blob = row.get("message") or row.get("description") or row.get("url_path") or ""
-        origin_ip = _extract_critical_alert_origin_ip(
+
+        ev_parsed = {}
+        raw_ev = row.get("evidence_data")
+        if isinstance(raw_ev, str) and raw_ev.strip().startswith("{"):
+            try:
+                ev_parsed = json.loads(raw_ev)
+            except Exception:
+                ev_parsed = {}
+        elif isinstance(raw_ev, dict):
+            ev_parsed = raw_ev
+
+        actor_name = (
+            row.get("user_name")
+            or (ev_parsed.get("login_user") if isinstance(ev_parsed, dict) else None)
+            or row.get("assigned_to")
+            or ""
+        )
+        if str(actor_name).strip().lower() == "unassigned":
+            actor_name = ""
+        if not actor_name:
+            m_usr = (
+                re.search(r"(?:for|by)\s+user\s+'([^']+)'", text_blob or "", re.IGNORECASE)
+                or re.search(r"(?:—|\sby)\s+([a-zA-Z0-9_.\-]+)\s*$", str(row.get("title") or ""))
+            )
+            if m_usr:
+                actor_name = m_usr.group(1).strip()
+
+        ip_ctx = _extract_critical_alert_origin_context(
             raw_client_ip=row.get("client_ip") or "",
-            evidence_data=row.get("evidence_data"),
+            evidence_data=ev_parsed,
             text_blob=text_blob,
             fallback_ip=row.get("server_ip") or "",
+            server_public_ip=row.get("server_public_ip") or "",
+            actor=actor_name,
+            server_id=row.get("server_id"),
         )
+        origin_ip = ip_ctx["ip"]
+        private_ip = ip_ctx.get("private_ip") or ""
+        ip_source = ip_ctx.get("ip_source") or ""
 
         geo = geoip_service.get_ip_location(origin_ip)
         is_internal = bool(geo.get("is_private"))
         base_lat = geo.get("lat")
         base_lon = geo.get("lon")
-        if base_lat is None or base_lon is None:
-            # Anchor internal-origin critical alerts to national ops center so clicking zooms on map
-            base_lat = 20.5937
-            base_lon = 78.9629
-
-        coord_key = (round(float(base_lat), 4), round(float(base_lon), 4))
-        slot = coord_counts.get(coord_key, 0)
-        coord_counts[coord_key] = slot + 1
-        if slot == 0:
-            lat, lon = float(base_lat), float(base_lon)
-        else:
-            angle = slot * 2.39996
-            radius = 0.015 * math.sqrt(slot)
-            lat = float(base_lat) + radius * math.sin(angle)
-            lon = float(base_lon) + radius * math.cos(angle)
+        lat, lon = None, None
+        if base_lat is not None and base_lon is not None:
+            coord_key = (round(float(base_lat), 4), round(float(base_lon), 4))
+            slot = coord_counts.get(coord_key, 0)
+            coord_counts[coord_key] = slot + 1
+            if slot == 0:
+                lat, lon = round(float(base_lat), 6), round(float(base_lon), 6)
+            else:
+                angle = slot * 2.39996
+                radius = 0.015 * math.sqrt(slot)
+                lat = round(float(base_lat) + radius * math.sin(angle), 6)
+                lon = round(float(base_lon) + radius * math.cos(angle), 6)
 
         city = (geo.get("city") or ("Internal Network" if is_internal else "External Origin"))
         region = (geo.get("region") or "").strip()
@@ -2221,7 +2431,7 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
         flag = geo.get("flag") or ("🏢" if is_internal else "🌐")
         project_name = row.get("project_name") or "Unassigned"
         if is_internal:
-            location_name = f"Internal LAN ({project_name}) — Gateway / Proxy"
+            location_name = f"Internal LAN ({project_name}) — Private Network (No Public IP)"
         else:
             loc_parts = []
             for lp in (city, region, country):
@@ -2231,7 +2441,8 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
 
         if not is_internal:
             external_origins += 1
-            origin_counts[city] = origin_counts.get(city, 0) + 1
+            origin_label = city if city not in ("External Origin", "External Client") else origin_ip
+            origin_counts[origin_label] = origin_counts.get(origin_label, 0) + 1
         else:
             origin_counts[f"Internal ({origin_ip})"] = origin_counts.get(f"Internal ({origin_ip})", 0) + 1
 
@@ -2273,9 +2484,12 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
             "title": row.get("title") or "Critical Security Alert",
             "alert_type": row.get("alert_type") or ("WEB_INCIDENT" if is_web else "HOST_ALERT"),
             "ip": origin_ip,
+            "public_ip": ip_ctx.get("public_ip") or "",
+            "private_ip": private_ip,
+            "ip_source": ip_source,
             "is_internal_origin": is_internal,
-            "lat": round(lat, 6),
-            "lon": round(lon, 6),
+            "lat": lat,
+            "lon": lon,
             "city": city,
             "region": region,
             "country": country,
@@ -2283,10 +2497,10 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
             "flag": flag,
             "isp": geo.get("isp") or "",
             "target_name": target_name,
-            "target_url": row.get("primary_url") if is_web else (row.get("server_ip") or ""),
+            "target_url": row.get("primary_url") if is_web else (row.get("server_public_ip") or row.get("server_ip") or ""),
             "target_id": target_id,
             "project_name": project_name,
-            "user_name": row.get("user_name") or row.get("assigned_to") or "",
+            "user_name": actor_name or row.get("assigned_to") or "",
             "node": row.get("node") or target_name,
             "url_path": url_path,
             "message": message_detail,
@@ -3736,6 +3950,108 @@ def _create_alert_dedup(server_id, alert_type, severity, title, message):
     except Exception as e:
         logger.error(f"Error in _create_alert_dedup: {e}")
 
+def _resolve_asset_alert_ip_context(server_id: int, data: dict, actor: Optional[str] = None, raw_ip: Optional[str] = None) -> dict:
+    """
+    Resolve best Public IP, Private/VPN peer IP, Server Public IP, and GeoIP location
+    for Server/Asset SIEM alerts (SSH brute force, auth failure, out-of-subnet, sudo, cron, process kill).
+    """
+    data = data if isinstance(data, dict) else {}
+    clean_actor = str(actor or "").strip()
+    clean_raw = str(raw_ip or "").strip()
+    if clean_raw.lower() in ("", "-", "unknown", "none", "0.0.0.0"):
+        clean_raw = ""
+
+    srv_rec = None
+    try:
+        if server_id:
+            srv_rec = db.get_server_by_id(server_id)
+    except Exception:
+        srv_rec = None
+
+    srv_lan_ip = str((srv_rec.get("ip_address") or srv_rec.get("ip")) if srv_rec else (data.get("server_ip") or "")).strip()
+    srv_pub_ip = str(data.get("public_ip") or (srv_rec.get("public_ip") if srv_rec else "") or "").strip()
+    if not _is_public_ip_literal(srv_pub_ip):
+        srv_pub_ip = ""
+
+    public_ip = ""
+    private_ip = ""
+    ip_source = ""
+
+    # 1. Explicit IP already present in the event/log
+    if clean_raw:
+        if _is_public_ip_literal(clean_raw):
+            public_ip = clean_raw
+            ip_source = "log_public_ip"
+        elif _is_valid_ip_literal(clean_raw):
+            private_ip = clean_raw
+
+    # 2. Check active SSH sessions pushed by agent or Accepted SSH log lines in current telemetry batch
+    session_candidates = []
+    for sess in (data.get("active_sessions") or []):
+        if isinstance(sess, dict) and sess.get("ip"):
+            su = str(sess.get("user") or "").strip()
+            sip = str(sess.get("ip") or "").strip()
+            if not clean_actor or not su or su.lower() == clean_actor.lower():
+                session_candidates.append(sip)
+
+    for item in (data.get("log_lines") or data.get("logs") or []):
+        ltxt = item.get("line", "") if isinstance(item, dict) else str(item)
+        m_acc = re.search(
+            r'sshd\[\d+\]:\s+Accepted\s+(?:publickey|password|keyboard-interactive(?:/pam)?)\s+for\s+(?:invalid user\s+)?(\S+)\s+from\s+([\d\.]+)',
+            ltxt,
+            re.IGNORECASE,
+        )
+        if m_acc:
+            su, sip = m_acc.group(1), m_acc.group(2)
+            if not clean_actor or su.lower() == clean_actor.lower():
+                session_candidates.append(sip)
+
+    if not public_ip:
+        for sip in session_candidates:
+            if _is_public_ip_literal(sip):
+                public_ip = sip
+                ip_source = "ssh_session"
+                break
+            elif _is_valid_ip_literal(sip) and not private_ip:
+                private_ip = sip
+
+    # 3. Correlate recent human operator public IP (e.g. FortiClient VPN private IP + SOC/Website X-Forwarded-For login)
+    if not public_ip and clean_actor:
+        actor_pub = db.resolve_actor_recent_public_ip(clean_actor, server_id=server_id)
+        if actor_pub and _is_public_ip_literal(actor_pub):
+            public_ip = actor_pub
+            ip_source = "vpn_session_correlation" if private_ip else "actor_recent_login"
+
+    # 4. Fallback to verified asset egress/NAT public IP when origin is internal/host-based
+    if not public_ip and srv_pub_ip:
+        public_ip = srv_pub_ip
+        ip_source = "asset_public_ip"
+
+    if not private_ip and _is_valid_ip_literal(srv_lan_ip) and not _is_public_ip_literal(srv_lan_ip):
+        private_ip = srv_lan_ip
+
+    display_ip = public_ip or private_ip or srv_lan_ip or ""
+    loc_label = ""
+    if public_ip:
+        try:
+            g = geoip_service.get_ip_location(public_ip)
+            loc_parts = [p for p in (g.get("city"), g.get("region"), g.get("country")) if p]
+            loc_label = ", ".join(dict.fromkeys(loc_parts)) or g.get("display_badge") or ""
+        except Exception:
+            loc_label = ""
+
+    return {
+        "source_ip": display_ip,
+        "client_ip": display_ip,
+        "public_ip": public_ip or None,
+        "private_ip": private_ip if (private_ip and private_ip != public_ip) else None,
+        "server_public_ip": srv_pub_ip or None,
+        "ip_resolution_source": ip_source or ("internal_lan" if display_ip else "unknown"),
+        "network_zone": "EXTERNAL" if public_ip else "INTERNAL",
+        "location_label": loc_label,
+    }
+
+
 def _check_failed_logins(server_id, data):
     """Detection: SSH/VPN/App failed login threshold and brute force detection."""
     if not _is_rule_enabled('AUTH_FAIL') and not _is_rule_enabled('SSH Brute Force Attempt'):
@@ -3784,13 +4100,53 @@ def _check_failed_logins(server_id, data):
         attempt_count = len(state["attempts"])
         if attempt_count >= brute_thresh:
             if now - state["last_alert"] >= 60:
-                _create_alert_dedup(server_id, f'SSH_BRUTE_{ip}', 'critical', 'SSH Brute Force Attempt', f"{attempt_count} failed SSH login attempts from {ip} in the last 60 seconds targeting user '{user}'.")
+                ip_ctx = _resolve_asset_alert_ip_context(server_id, data, actor=user, raw_ip=ip)
+                pub_note = ""
+                if ip_ctx.get("public_ip") and ip_ctx["public_ip"] != ip:
+                    loc_s = f" · {ip_ctx['location_label']}" if ip_ctx.get("location_label") else ""
+                    pub_note = f" [Public IP: {ip_ctx['public_ip']}{loc_s}]"
+                _set_pending_alert_context(server_id, f'SSH_BRUTE_{ip}', {
+                    "event_ts": now,
+                    "evidence_data": {
+                        "source": "ssh_auth",
+                        "rule_id": "AUTH-SSH-BRUTE",
+                        "login_user": user,
+                        "source_ip": ip_ctx["source_ip"],
+                        "public_ip": ip_ctx["public_ip"],
+                        "private_ip": ip_ctx["private_ip"] or (ip if not _is_public_ip_literal(ip) else None),
+                        "server_public_ip": ip_ctx["server_public_ip"],
+                        "ip_resolution_source": ip_ctx["ip_resolution_source"],
+                        "network_zone": ip_ctx["network_zone"],
+                        "raw_log_redacted": line[:200],
+                    },
+                })
+                _create_alert_dedup(server_id, f'SSH_BRUTE_{ip}', 'critical', 'SSH Brute Force Attempt', f"{attempt_count} failed SSH login attempts from {ip}{pub_note} in the last 60 seconds targeting user '{user}'.")
                 state["last_alert"] = now
             else:
                 logger.debug(f"[AUTH] brute alert suppressed for {ip}")
         elif attempt_count >= fail_thresh:
             if now - state["last_alert"] >= 60:
-                _create_alert_dedup(server_id, f'AUTH_FAIL_TARGET_{user}_{ip}', 'critical', 'Targeted SSH Authentication Failure', f"{attempt_count} failed SSH login attempts for user '{user}' from {ip} in the last 60 seconds. Last log: {line[:200]}")
+                ip_ctx = _resolve_asset_alert_ip_context(server_id, data, actor=user, raw_ip=ip)
+                pub_note = ""
+                if ip_ctx.get("public_ip") and ip_ctx["public_ip"] != ip:
+                    loc_s = f" · {ip_ctx['location_label']}" if ip_ctx.get("location_label") else ""
+                    pub_note = f" [Public IP: {ip_ctx['public_ip']}{loc_s}]"
+                _set_pending_alert_context(server_id, f'AUTH_FAIL_TARGET_{user}_{ip}', {
+                    "event_ts": now,
+                    "evidence_data": {
+                        "source": "ssh_auth",
+                        "rule_id": "AUTH-SSH-FAIL",
+                        "login_user": user,
+                        "source_ip": ip_ctx["source_ip"],
+                        "public_ip": ip_ctx["public_ip"],
+                        "private_ip": ip_ctx["private_ip"] or (ip if not _is_public_ip_literal(ip) else None),
+                        "server_public_ip": ip_ctx["server_public_ip"],
+                        "ip_resolution_source": ip_ctx["ip_resolution_source"],
+                        "network_zone": ip_ctx["network_zone"],
+                        "raw_log_redacted": line[:200],
+                    },
+                })
+                _create_alert_dedup(server_id, f'AUTH_FAIL_TARGET_{user}_{ip}', 'critical', 'Targeted SSH Authentication Failure', f"{attempt_count} failed SSH login attempts for user '{user}' from {ip}{pub_note} in the last 60 seconds. Last log: {line[:200]}")
                 state["last_alert"] = now
             else:
                 logger.debug(f"[AUTH] alert suppressed (already alerted for {user} from {ip} in window)")
@@ -3958,6 +4314,7 @@ def _check_sudo_misuse(server_id, data):
                 if ev_ts_val is None:
                     ev_ts_val = time.time()
 
+                ip_ctx = _resolve_asset_alert_ip_context(server_id, data, actor=display_actor)
                 _set_pending_alert_context(server_id, atype, {
                     "event_ts": ev_ts_val,
                     "cmdline": clean_text,
@@ -3966,6 +4323,12 @@ def _check_sudo_misuse(server_id, data):
                         "source": "command_telemetry",
                         "rule_id": f"CMD-{atype}",
                         "login_user": display_actor,
+                        "source_ip": ip_ctx["source_ip"],
+                        "public_ip": ip_ctx["public_ip"],
+                        "private_ip": ip_ctx["private_ip"],
+                        "server_public_ip": ip_ctx["server_public_ip"],
+                        "ip_resolution_source": ip_ctx["ip_resolution_source"],
+                        "network_zone": ip_ctx["network_zone"],
                         "command": clean_text,
                         "event_time": ev_ts_val,
                         "attribution_status": "attributed" if display_actor not in ("unknown", "attribution unverified") else "unattributed",
@@ -4346,6 +4709,7 @@ def _check_unified_fim(server_id, data):
                 _pm = re.search(r'\bpid=(\d+)', line)
                 pid_val = _pm.group(1) if _pm else None
 
+            ip_ctx = _resolve_asset_alert_ip_context(server_id, data, actor=real_actor)
             ev_payload = {
                 "source": "auditd",
                 "rule_id": f"DET-AUD-{key.upper()}",
@@ -4355,6 +4719,12 @@ def _check_unified_fim(server_id, data):
                 "login_user": real_actor,
                 "effective_user": eff_user,
                 "auid": str(auid_str),
+                "source_ip": ip_ctx["source_ip"],
+                "public_ip": ip_ctx["public_ip"],
+                "private_ip": ip_ctx["private_ip"],
+                "server_public_ip": ip_ctx["server_public_ip"],
+                "ip_resolution_source": ip_ctx["ip_resolution_source"],
+                "network_zone": ip_ctx["network_zone"],
                 "command": cmdline,
                 "exe": exe_str_val,
                 "target_path": filename_str,
@@ -4689,9 +5059,25 @@ def _check_vpn_subnets_and_reverse_shell(server_id, data):
                             auth_failures = data.get("auth_failures", [])
                             for ev in auth_failures:
                                 ip = ev.get("ip")
+                                user = ev.get("user")
                                 if ip and ip != "unknown":
                                     ip_obj = ipaddress.ip_address(ip)
                                     if not any(ip_obj in net for net in allowed_nets):
+                                        ip_ctx = _resolve_asset_alert_ip_context(server_id, data, actor=user, raw_ip=ip)
+                                        _set_pending_alert_context(server_id, f'OUT_OF_SUBNET_{ip}', {
+                                            "event_ts": time.time(),
+                                            "evidence_data": {
+                                                "source": "vpn_subnet",
+                                                "rule_id": "NET-OUT-OF-SUBNET",
+                                                "login_user": user or "unknown",
+                                                "source_ip": ip_ctx["source_ip"],
+                                                "public_ip": ip_ctx["public_ip"],
+                                                "private_ip": ip_ctx["private_ip"],
+                                                "server_public_ip": ip_ctx["server_public_ip"],
+                                                "ip_resolution_source": ip_ctx["ip_resolution_source"],
+                                                "network_zone": ip_ctx["network_zone"],
+                                            },
+                                        })
                                         _create_alert_dedup(server_id, f'OUT_OF_SUBNET_{ip}', 'critical', 'External Access Attempt', f'Detection Rule [Out-of-Subnet Access]: Login attempt from {ip}, which is strictly outside the authorized VPN subnets ({subnet_cidr}).')
                         except: pass
         except Exception as e: logger.error(f"VPN subnet error: {e}")
@@ -5041,6 +5427,7 @@ async def api_agent_heartbeat(request: Request):
     degraded = data.get("degraded_collectors") or {}
 
     db.update_server_heartbeat(server_id, cpu=cpu, memory=mem, disk=disk, degraded_collectors=degraded)
+    _persist_agent_public_ip(request, server_id, data)
 
     return JSONResponse(status_code=200, content={
         "ok": True,
@@ -5063,7 +5450,7 @@ async def api_agent_push(request: Request):
         agent_version = version.AGENT_VERSION
     server_id, err_msg = authenticate_agent_request(request, data)
     machine_id = (request.headers.get("x-machine-id") or data.get("machine_id") or "").strip()
-    client_ip = request.client.host if request.client else None
+    client_ip = get_client_ip(request)
     hostname = (data.get("hostname") or data.get("target_name") or data.get("system_hostname") or "").strip()
 
     # Step 4: Reject unknown or unapproved agents with HTTP 401 (Never auto-create/auto-heal)
@@ -5075,8 +5462,9 @@ async def api_agent_push(request: Request):
             content={"status": "error", "ok": False, "message": err_msg or f"Unknown or unapproved agent from {client_or_srv_ip}. Re-onboarding required."}
         )
 
-    # Inject resolved server_id back into data
+    # Inject resolved server_id & public WAN IP back into data before persistence & rules run
     data["server_id"] = server_id
+    _persist_agent_public_ip(request, server_id, data)
 
     db.save_agent_data(server_id, data)
 
@@ -8407,6 +8795,43 @@ def get_hostname():
     try: return socket.gethostname()
     except: return TARGET_NAME
 
+_PUBLIC_IP_CACHE = {{"ip": "", "ts": 0.0}}
+
+def get_public_ip():
+    now_ts = time.time()
+    if _PUBLIC_IP_CACHE["ip"] and (now_ts - _PUBLIC_IP_CACHE["ts"] < 1800):
+        return _PUBLIC_IP_CACHE["ip"]
+    if _PUBLIC_IP_CACHE["ts"] > 0 and (now_ts - _PUBLIC_IP_CACHE["ts"] < 300):
+        return _PUBLIC_IP_CACHE["ip"]
+    _PUBLIC_IP_CACHE["ts"] = now_ts
+    def _probe():
+        for url in ("https://checkip.amazonaws.com", "https://api.ipify.org", "http://checkip.amazonaws.com"):
+            try:
+                req = urllib.request.Request(url, headers={{"User-Agent": "BSmartAgent/2.2"}})
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    val = r.read().decode("utf-8", errors="ignore").strip()
+                    if re.match(r"^(?:\\d{{1,3}}\\.){{3}}\\d{{1,3}}$", val) and not val.startswith(("127.", "10.", "192.168.")):
+                        _PUBLIC_IP_CACHE["ip"] = val
+                        return
+            except Exception:
+                continue
+    threading.Thread(target=_probe, daemon=True).start()
+    return _PUBLIC_IP_CACHE["ip"]
+
+def get_active_sessions():
+    sessions = []
+    try:
+        out = subprocess.check_output(["who", "-u"], stderr=subprocess.DEVNULL, timeout=2).decode("utf-8", errors="ignore")
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and "(" in parts[-1]:
+                sip = parts[-1].strip("()")
+                if re.match(r"^(?:\\d{{1,3}}\\.){{3}}\\d{{1,3}}$", sip):
+                    sessions.append({{"user": parts[0], "tty": parts[1], "ip": sip}})
+    except Exception:
+        pass
+    return sessions[:20]
+
 def get_machine_id():
     try:
         with open("/etc/machine-id", "r") as f:
@@ -9668,6 +10093,8 @@ def main():
                 "server_id": sid,
                 "agent_version": AGENT_VERSION,
                 "server_ip": TARGET_IP,
+                "public_ip": get_public_ip(),
+                "active_sessions": get_active_sessions(),
                 "hostname": get_hostname(),
                 "machine_id": get_machine_id(),
                 "inventory_error": inventory_error,
@@ -10595,7 +11022,7 @@ async def api_agents_register(request: Request):
         body = await request.json()
     except Exception:
         body = {}
-    client_ip = request.client.host if request.client else "127.0.0.1"
+    client_ip = get_client_ip(request)
     hostname = body.get("hostname") or f"node-{client_ip}"
     ip = body.get("ip_address") or client_ip
     machine_id = body.get("machine_id") or request.headers.get("x-machine-id") or ""
@@ -10609,6 +11036,7 @@ async def api_agents_register(request: Request):
             if incoming_secret and stored_token and hmac.compare_digest(str(incoming_secret), str(stored_token)):
                 # Valid secret: reuse existing approved record and keep history intact
                 db.update_server_network(existing["id"], ip=ip, hostname=hostname)
+                _persist_agent_public_ip(request, existing["id"], body)
                 return JSONResponse(status_code=200, content={
                     "agent_token": stored_token,
                     "server_id": existing["id"],
@@ -14254,7 +14682,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
         if m:
             if is_noise_tomcat_access_log(raw_line):
                 continue
-            c_ip = m.group("ip").split(",")[0].strip()
+            c_ip = _pick_best_client_ip(m.group("ip")) or m.group("ip").split(",")[0].strip()
             user = m.group("user") if ("user" in m.groupdict() and m.group("user")) else "-"
             method = m.group("method")
             raw_path = m.group("path")

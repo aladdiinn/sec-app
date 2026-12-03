@@ -673,7 +673,8 @@ def init_db():
                 ("update_error", "TEXT"),
                 ("exclude_from_autoupdate", "BOOLEAN DEFAULT FALSE"),
                 ("degraded_collectors", "JSONB DEFAULT '{}'"),
-                ("is_canary", "BOOLEAN DEFAULT FALSE")
+                ("is_canary", "BOOLEAN DEFAULT FALSE"),
+                ("public_ip", "VARCHAR(64)")
             ]:
                 try:
                     cur.execute(f"ALTER TABLE servers ADD COLUMN IF NOT EXISTS {col} {col_type};")
@@ -3169,7 +3170,7 @@ def log_alert(
                 # Standard deduplication check if not merged via cross-signal correlation above
                 if not existing_inc:
                     cur.execute("""
-                        SELECT id, occurrences, first_seen, severity FROM incidents 
+                        SELECT id, occurrences, first_seen, severity, evidence_data FROM incidents 
                         WHERE server_id = %s 
                           AND (dedup_key = %s OR (title = %s AND (description = %s OR description ILIKE %s)))
                           AND status = 'open'
@@ -3194,9 +3195,20 @@ def log_alert(
                         ))
                         logger.info(f"[CORRELATION MERGE] Merged occurrence #{new_occ} into incident #{inc_id} for server #{valid_server_id} ({final_title}).")
                     else:
+                        existing_ev_raw = existing_inc.get("evidence_data") if isinstance(existing_inc, dict) else (existing_inc[4] if len(existing_inc) > 4 else None)
+                        merged_ev = _parse_json_dict(existing_ev_raw)
+                        ev_changed = False
+                        for _ip_k in ("public_ip", "private_ip", "source_ip", "server_public_ip", "ip_resolution_source", "login_user"):
+                            if ev_dict.get(_ip_k) and not merged_ev.get(_ip_k):
+                                merged_ev[_ip_k] = ev_dict.get(_ip_k)
+                                ev_changed = True
+                        if ev_dict.get("public_ip") and merged_ev.get("public_ip") != ev_dict.get("public_ip"):
+                            merged_ev["public_ip"] = ev_dict.get("public_ip")
+                            ev_changed = True
                         cur.execute("""
                             UPDATE incidents 
                             SET occurrences = %s, last_seen = NOW(), updated_at = NOW(), dedup_key = %s,
+                                evidence_data = CASE WHEN %s THEN %s ELSE evidence_data END,
                                 title = CASE 
                                     WHEN (title ILIKE '%ΓÇö root%' OR title ILIKE '%ΓÇö Unknown%') AND %s NOT ILIKE '%ΓÇö root%' AND %s NOT ILIKE '%ΓÇö Unknown%' 
                                     THEN %s 
@@ -3208,7 +3220,7 @@ def log_alert(
                                     ELSE description 
                                 END
                             WHERE id = %s;
-                        """, (new_occ, canonical_dedup_key, final_title, final_title, final_title, message, message, message, inc_id))
+                        """, (new_occ, canonical_dedup_key, bool(ev_changed), json.dumps(merged_ev) if ev_changed else existing_ev_raw, final_title, final_title, final_title, message, message, message, inc_id))
                         logger.info(f"[INCIDENT DEDUP] Aggregated occurrence #{new_occ} into open incident #{inc_id} for server #{valid_server_id} ({final_title}). Suppressed duplicate incident row.")
                 else:
                     try:
@@ -3297,6 +3309,152 @@ def log_alert(
         logger.error(f"Error in log_alert: {e}")
     finally:
         conn.close()
+
+_NON_HUMAN_USERNAMES = frozenset({
+    "", "-", "unknown", "root", "admin", "administrator", "ubuntu", "ec2-user",
+    "centos", "debian", "oracle", "postgres", "www-data", "nobody", "daemon",
+    "system", "system daemon", "attribution unverified", "invalid", "test", "user",
+})
+
+
+def is_public_ip_literal(ip_str: str) -> bool:
+    """Return True strictly for valid, routable public IPv4/IPv6 addresses."""
+    cand = (ip_str or "").strip()
+    if not cand or cand.lower() in ("unknown", "localhost", "-", "0.0.0.0"):
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(cand)
+        return not (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+        )
+    except ValueError:
+        return False
+
+
+def _servers_public_ip_select_expr(cur, alias: str = "s") -> str:
+    """Return safe SELECT expression for servers.public_ip across migrated & minimal schemas."""
+    has_col = False
+    try:
+        if hasattr(cur, "cursor") and isinstance(cur.cursor, sqlite3.Cursor):
+            cur.execute("PRAGMA table_info(servers);")
+            rows = cur.fetchall() or []
+            has_col = any((r.get("name") if isinstance(r, dict) else r[1]) == "public_ip" for r in rows)
+        else:
+            cur.execute(
+                "SELECT 1 FROM information_schema.columns WHERE table_name = 'servers' AND column_name = 'public_ip' LIMIT 1;"
+            )
+            has_col = bool(cur.fetchone())
+    except Exception:
+        has_col = False
+    return f"{alias}.public_ip AS server_public_ip" if has_col else "NULL AS server_public_ip"
+
+
+def update_server_public_ip(server_id: int, public_ip: str) -> bool:
+    """Persist a verified public WAN IP for an asset without overwriting with private IPs."""
+    clean_ip = (public_ip or "").strip()
+    if not server_id or not is_public_ip_literal(clean_ip):
+        return False
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE servers SET public_ip = %s WHERE id = %s AND (public_ip IS NULL OR public_ip != %s);",
+                (clean_ip, int(server_id), clean_ip),
+            )
+            if hasattr(conn, "commit"):
+                conn.commit()
+        return True
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def resolve_actor_recent_public_ip(actor: str, server_id: int = None) -> Optional[str]:
+    """Correlate a real human username's most recent verified public IP across SSH, Website SIEM, and SOC web logins."""
+    clean_actor = str(actor or "").strip()
+    if clean_actor.lower() in _NON_HUMAN_USERNAMES:
+        return None
+    conn = get_db_connection()
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            # 1. Recent public SSH/OS logins for this user (prefer matching server, then global)
+            try:
+                cur.execute("""
+                    SELECT server_id, ip_address
+                    FROM login_history
+                    WHERE LOWER(username) = LOWER(%s)
+                      AND timestamp >= NOW() - INTERVAL '24 hours'
+                    ORDER BY CASE WHEN server_id = %s THEN 0 ELSE 1 END, timestamp DESC
+                    LIMIT 25;
+                """, (clean_actor, server_id or -1))
+                for r in (cur.fetchall() or []):
+                    cand = (r.get("ip_address") if isinstance(r, dict) else r[1]) or ""
+                    if is_public_ip_literal(cand):
+                        return cand.strip()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+            # 2. Recent Website SIEM public client IP seen for this same authenticated user (via X-Forwarded-For)
+            try:
+                cur.execute("""
+                    SELECT client_ip
+                    FROM app_events
+                    WHERE LOWER(COALESCE(user_name, '')) = LOWER(%s)
+                      AND client_ip IS NOT NULL
+                      AND event_time >= NOW() - INTERVAL '24 hours'
+                    ORDER BY event_time DESC
+                    LIMIT 20;
+                """, (clean_actor,))
+                for r in (cur.fetchall() or []):
+                    cand = (r.get("client_ip") if isinstance(r, dict) else r[0]) or ""
+                    if is_public_ip_literal(cand):
+                        return cand.strip()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+            # 3. Recent SOC dashboard web authentication for this username (via X-Forwarded-For)
+            try:
+                cur.execute("""
+                    SELECT details
+                    FROM audit_logs
+                    WHERE LOWER(COALESCE(target, '')) = LOWER(%s)
+                      AND action IN ('LOGIN_SUCCESS', 'LOGIN_FAILED')
+                      AND created_at >= NOW() - INTERVAL '24 hours'
+                    ORDER BY created_at DESC
+                    LIMIT 15;
+                """, (clean_actor,))
+                for r in (cur.fetchall() or []):
+                    det = (r.get("details") if isinstance(r, dict) else r[0]) or ""
+                    for m_ip in re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', str(det)):
+                        if is_public_ip_literal(m_ip):
+                            return m_ip
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    return None
+
 
 def save_agent_data(server_id: int, data: dict):
     """Save agent telemetry with command deduplication and last_sudo update."""
@@ -3471,30 +3629,92 @@ def save_agent_data(server_id: int, data: dict):
 
 
 
-            # 2. Ingest logins & check against threat intel + failed thresholds
-            raw_logins = data.get("logins", []) or data.get("events", [])
-            if isinstance(raw_logins, list):
-                # Fetch threshold from settings
-                warn_thresh = 3
-                crit_thresh = 10
+            # 2. Ingest logins (explicit logins, SSH Accepted log lines, active sessions, auth failures)
+            raw_logins = list(data.get("logins", []) or data.get("events", []) or [])
+
+            for sess in (data.get("active_sessions") or []):
+                if isinstance(sess, dict) and sess.get("ip") and sess.get("user"):
+                    raw_logins.append({
+                        "ip": sess.get("ip"),
+                        "user": sess.get("user"),
+                        "success": True,
+                    })
+
+            for af in (data.get("auth_failures") or []):
+                if isinstance(af, dict) and af.get("ip") and af.get("ip") != "unknown":
+                    raw_logins.append({
+                        "ip": af.get("ip"),
+                        "user": af.get("user") or "unknown",
+                        "success": False,
+                    })
+
+            for item in (data.get("log_lines") or data.get("logs") or []):
+                ltxt = item.get("line", "") if isinstance(item, dict) else str(item)
+                m_acc = re.search(
+                    r'sshd\[\d+\]:\s+Accepted\s+(?:publickey|password|keyboard-interactive(?:/pam)?)\s+for\s+(?:invalid user\s+)?(\S+)\s+from\s+([\d\.]+)',
+                    ltxt,
+                    re.IGNORECASE,
+                )
+                if m_acc:
+                    raw_logins.append({
+                        "user": m_acc.group(1),
+                        "ip": m_acc.group(2),
+                        "success": True,
+                    })
+
+            if raw_logins:
                 try:
-                    cur.execute("SELECT key, value FROM settings WHERE key IN ('failed_logins_warning', 'failed_logins_critical');")
-                    for s_row in cur.fetchall():
-                        if s_row.get("key") == "failed_logins_warning": warn_thresh = int(s_row.get("value", 3))
-                        elif s_row.get("key") == "failed_logins_critical": crit_thresh = int(s_row.get("value", 10))
+                    import geoip_service as _geo
+                except Exception:
+                    _geo = None
+                seen_login_tuples = set()
+                for login in raw_logins:
+                    ip = str(login.get("ip") or login.get("ip_address") or "").strip()
+                    user = str(login.get("user") or login.get("username") or "unknown").strip()
+                    success = bool(login.get("success", False if login.get("type") == "AUTH_FAIL" else True))
+                    if not ip or ip in ("unknown", "-", "0.0.0.0"):
+                        continue
+                    tup = (user.lower(), ip, success)
+                    if tup in seen_login_tuples:
+                        continue
+                    seen_login_tuples.add(tup)
+                    loc_label = "Unknown"
+                    if _geo:
+                        try:
+                            g = _geo.get_ip_location(ip)
+                            if g.get("is_private"):
+                                loc_label = "Internal LAN / VPN"
+                            else:
+                                loc_parts = [p for p in (g.get("city"), g.get("region"), g.get("country")) if p]
+                                loc_label = ", ".join(dict.fromkeys(loc_parts)) or g.get("display_badge") or "External"
+                        except Exception:
+                            pass
+                    try:
+                        cur.execute("""
+                            SELECT id FROM login_history
+                            WHERE server_id = %s AND username = %s AND ip_address = %s AND success = %s
+                              AND timestamp >= NOW() - INTERVAL '2 minutes'
+                            LIMIT 1;
+                        """, (server_id, user, ip, success))
+                        if cur.fetchone():
+                            continue
+                    except Exception:
+                        pass
+                    cur.execute('''
+                        INSERT INTO login_history (server_id, username, ip_address, login_type, success, location, timestamp)
+                        VALUES (%s, %s, %s, %s, %s, %s, NOW());
+                    ''', (server_id, user, ip, 'SSH', success, loc_label[:120]))
+
+            # 3. Persist agent-detected public WAN IP if valid and non-private
+            raw_pub_ip = str(data.get("public_ip") or "").strip()
+            if raw_pub_ip and is_public_ip_literal(raw_pub_ip):
+                try:
+                    cur.execute(
+                        "UPDATE servers SET public_ip = %s WHERE id = %s AND (public_ip IS NULL OR public_ip != %s);",
+                        (raw_pub_ip, server_id, raw_pub_ip),
+                    )
                 except Exception:
                     pass
-
-                for login in raw_logins:
-                    ip = login.get("ip") or login.get("ip_address")
-                    user = login.get("user") or login.get("username", "unknown")
-                    success = login.get("success", False if login.get("type") == "AUTH_FAIL" else True)
-                    count = login.get("count", 1)
-                    if ip:
-                        cur.execute('''
-                            INSERT INTO login_history (server_id, username, ip_address, login_type, success, timestamp)
-                            VALUES (%s, %s, %s, %s, %s, NOW());
-                        ''', (server_id, user, ip, 'SSH', success))
 
 
 
@@ -4454,6 +4674,7 @@ def get_alerts(limit=100, project_id=None):
     if not conn: return []
     try:
         with conn.cursor() as cur:
+            pub_ip_expr = _servers_public_ip_select_expr(cur, "s")
             sql_clause, params = _build_pid_filter("s.project_id", project_id)
             where_sql = ("WHERE " + sql_clause[5:]) if sql_clause else "WHERE 1=1"
 
@@ -4464,7 +4685,7 @@ def get_alerts(limit=100, project_id=None):
                 info_cap = max(1, limit - crit_cap - med_cap)
 
                 cur.execute(f"""
-                    SELECT a.*, s.hostname, s.ip, s.project_id
+                    SELECT a.*, s.hostname, s.ip, {pub_ip_expr}, s.project_id
                     FROM alerts a
                     LEFT JOIN servers s ON a.server_id = s.id
                     {where_sql} AND LOWER(a.severity) = 'critical'
@@ -4473,7 +4694,7 @@ def get_alerts(limit=100, project_id=None):
                 crit_items = cur.fetchall() or []
 
                 cur.execute(f"""
-                    SELECT a.*, s.hostname, s.ip, s.project_id
+                    SELECT a.*, s.hostname, s.ip, {pub_ip_expr}, s.project_id
                     FROM alerts a
                     LEFT JOIN servers s ON a.server_id = s.id
                     {where_sql} AND LOWER(a.severity) IN ('warning', 'high', 'medium', 'trouble')
@@ -4482,7 +4703,7 @@ def get_alerts(limit=100, project_id=None):
                 med_items = cur.fetchall() or []
 
                 cur.execute(f"""
-                    SELECT a.*, s.hostname, s.ip, s.project_id
+                    SELECT a.*, s.hostname, s.ip, {pub_ip_expr}, s.project_id
                     FROM alerts a
                     LEFT JOIN servers s ON a.server_id = s.id
                     {where_sql} AND LOWER(a.severity) IN ('info', 'low', 'informational', 'notice')
@@ -4493,7 +4714,7 @@ def get_alerts(limit=100, project_id=None):
                 combined = list(crit_items) + list(med_items) + list(info_items)
                 if len(combined) < limit:
                     existing_ids = [it['id'] for it in combined if isinstance(it, dict) and 'id' in it]
-                    bf_sql = f"SELECT a.*, s.hostname, s.ip, s.project_id FROM alerts a LEFT JOIN servers s ON a.server_id = s.id {where_sql}"
+                    bf_sql = f"SELECT a.*, s.hostname, s.ip, {pub_ip_expr}, s.project_id FROM alerts a LEFT JOIN servers s ON a.server_id = s.id {where_sql}"
                     bf_params = list(params)
                     if existing_ids:
                         bf_sql += " AND a.id != ALL(%s)"
@@ -4510,7 +4731,7 @@ def get_alerts(limit=100, project_id=None):
                 return combined[:limit]
             else:
                 cur.execute(f"""
-                    SELECT a.*, s.hostname, s.ip, s.project_id
+                    SELECT a.*, s.hostname, s.ip, {pub_ip_expr}, s.project_id
                     FROM alerts a
                     LEFT JOIN servers s ON a.server_id = s.id
                     {where_sql}
@@ -5064,10 +5285,12 @@ def get_incidents(status=None, severity=None, limit=50, offset=0, project_id=Non
             total_count = (row_tot["cnt"] if isinstance(row_tot, dict) else row_tot[0]) if row_tot else 0
 
             # Items query
+            pub_ip_expr = _servers_public_ip_select_expr(cur, "s")
             query = f"""
                 SELECT i.*, 
                        COALESCE(s.hostname, s.name, 'server-' || i.server_id) as hostname,
                        COALESCE(s.ip, s.ip_address) as server_ip,
+                       {pub_ip_expr},
                        s.project_id,
                        p.name as project_name,
                        COALESCE(i.occurrences, 1) as occurrences,
@@ -8225,6 +8448,7 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
 
             # 2. Server SIEM active open CRITICAL incidents
             srv_pid_sql, srv_pid_params = _build_pid_filter("s.project_id", project_id)
+            pub_ip_expr = _servers_public_ip_select_expr(cur, "s")
             try:
                 cur.execute(f"""
                     SELECT i.id, i.server_id, i.title, i.severity, i.description, i.status, i.assigned_to,
@@ -8233,6 +8457,7 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
                            COALESCE(i.first_seen, i.created_at) AS first_seen,
                            COALESCE(s.hostname, s.name) AS target_name,
                            COALESCE(s.ip_address, s.ip) AS server_ip,
+                           {pub_ip_expr},
                            s.project_id,
                            COALESCE(p.name, 'Unassigned') AS project_name
                     FROM incidents i
@@ -8277,6 +8502,7 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
                            COALESCE(a.first_seen, a.created_at) AS first_seen,
                            COALESCE(s.hostname, s.name) AS target_name,
                            COALESCE(s.ip_address, s.ip) AS server_ip,
+                           {pub_ip_expr},
                            s.project_id,
                            COALESCE(p.name, 'Unassigned') AS project_name
                     FROM alerts a

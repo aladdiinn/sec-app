@@ -442,12 +442,16 @@ function renderMapMarkers(items) {
         });
 
         const locName = formatLocationName(pt);
+        const privIpHtml = (pt.private_ip && pt.private_ip !== pt.ip)
+            ? `<div>Internal / VPN IP: <b style="font-family:monospace; color:#475569">${escapeHtml(pt.private_ip)}</b></div>`
+            : '';
         const popupHtml = `
-            <div style="font-family:sans-serif; font-size:12px; color:#0f172a; min-width:210px; max-width:280px">
+            <div style="font-family:sans-serif; font-size:12px; color:#0f172a; min-width:220px; max-width:290px">
                 <div style="font-weight:800; color:${isWeb ? '#0284c7' : '#dc2626'}; font-size:10px; margin-bottom:2px">CRITICAL • ${isWeb ? 'WEBSITES' : 'ASSETS'}</div>
                 <div style="font-weight:700; margin-bottom:5px; font-size:12.5px">${escapeHtml(pt.title)}</div>
                 <div>Location: <b>${pt.flag || '🌐'} ${escapeHtml(locName)}</b></div>
-                <div>Origin IP: <b style="font-family:monospace">${escapeHtml(pt.ip)}</b></div>
+                <div>${pt.public_ip ? 'Public / Origin IP' : 'Origin IP'}: <b style="font-family:monospace">${escapeHtml(pt.ip)}</b></div>
+                ${privIpHtml}
                 <div>${isWeb ? 'Website' : 'Asset'}: <b>${escapeHtml(pt.target_name)}</b></div>
                 ${pt.last_seen ? `<div style="font-size:10.5px; color:#475569; margin-top:2px">Last seen: ${escapeHtml(pt.last_seen)}</div>` : ''}
             </div>
@@ -486,6 +490,8 @@ function applyFeedFilter(rehighlight = true) {
         if (!q) return true;
         return (
             (pt.ip || '').toLowerCase().includes(q) ||
+            (pt.public_ip || '').toLowerCase().includes(q) ||
+            (pt.private_ip || '').toLowerCase().includes(q) ||
             (pt.title || '').toLowerCase().includes(q) ||
             (pt.target_name || '').toLowerCase().includes(q) ||
             (pt.location_name || '').toLowerCase().includes(q) ||
@@ -507,13 +513,14 @@ function renderFeedItemRow(pt) {
     const badgeColor = isWeb ? '#38bdf8' : '#f59e0b';
     const sectionTag = isWeb ? 'WEBSITES' : 'ASSETS';
     const locName = formatLocationName(pt);
+    const privHint = (pt.private_ip && pt.private_ip !== pt.ip) ? ` (${pt.private_ip})` : '';
     return `
         <div class="threat-feed-item ${isActive ? 'active' : ''}" data-alert-key="${escapeHtml(pt.key)}" onclick="selectCriticalAlert(this.getAttribute('data-alert-key'), { scrollFeed: false, zoomToMarker: true })">
             <div class="threat-feed-flag">${pt.flag || '🌐'}</div>
             <div style="flex:1; min-width:0">
                 <div style="font-weight:700; color:#f8fafc; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">${escapeHtml(pt.title)}</div>
-                <div style="color:#cbd5e1; font-size:10.5px; font-family:monospace; margin-top:2px">
-                    ${escapeHtml(pt.ip)} <span style="color:#64748b">→</span> ${escapeHtml(pt.target_name)}
+                <div style="color:#cbd5e1; font-size:10.5px; font-family:monospace; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">
+                    ${escapeHtml(pt.ip)}${escapeHtml(privHint)} <span style="color:#64748b">→</span> ${escapeHtml(pt.target_name)}
                 </div>
                 <div style="color:#64748b; font-size:10px; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">
                     ${escapeHtml(locName)}${pt.last_seen ? ` · ${escapeHtml(pt.last_seen)}` : ''}${pt.occurrences > 1 ? ` · ×${pt.occurrences}` : ''}
@@ -649,8 +656,9 @@ function renderSelectedAlertDetails(pt) {
             <div class="alert-meta-box">
                 <div class="alert-meta-label">Origin IP &amp; Location</div>
                 <div class="alert-meta-val" style="font-family:monospace">${pt.flag || '🌐'} ${escapeHtml(pt.ip)}</div>
+                ${(pt.private_ip && pt.private_ip !== pt.ip) ? `<div style="font-size:10.5px; color:#94a3b8; font-family:monospace; margin-top:2px">Internal / VPN IP: ${escapeHtml(pt.private_ip)}</div>` : ''}
                 <div style="font-size:11px; color:#cbd5e1; margin-top:3px">Location: ${escapeHtml(geoText)}${pt.isp ? ` · ${escapeHtml(pt.isp)}` : ''}</div>
-                <div style="font-size:10px; color:#64748b; font-family:monospace; margin-top:2px">${pt.lat}, ${pt.lon}</div>
+                <div style="font-size:10px; color:#64748b; font-family:monospace; margin-top:2px">${(pt.lat !== null && pt.lat !== undefined && pt.lon !== null && pt.lon !== undefined) ? `${pt.lat}, ${pt.lon}` : 'Private / Un-geolocated Network'}</div>
             </div>
 
             <div class="alert-meta-box">

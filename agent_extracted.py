@@ -312,6 +312,7 @@ class HeartbeatThread(threading.Thread):
                 "machine_id": mid,
                 "hostname": get_node_name(),
                 "server_ip": get_node_ip(),
+                "public_ip": get_public_ip(),
                 "cpu_percent": cpu,
                 "memory_percent": mem,
                 "disk_percent": disk,
@@ -914,6 +915,49 @@ def execute_agent_tasks(tasks):
 def get_hostname():
     try: return socket.gethostname()
     except: return TARGET_NAME
+
+
+_PUBLIC_IP_CACHE = {"ip": "", "ts": 0.0}
+
+
+def get_public_ip():
+    now_ts = time.time()
+    if _PUBLIC_IP_CACHE["ip"] and (now_ts - _PUBLIC_IP_CACHE["ts"] < 1800):
+        return _PUBLIC_IP_CACHE["ip"]
+    if _PUBLIC_IP_CACHE["ts"] > 0 and (now_ts - _PUBLIC_IP_CACHE["ts"] < 300):
+        return _PUBLIC_IP_CACHE["ip"]
+    _PUBLIC_IP_CACHE["ts"] = now_ts
+
+    def _probe():
+        for url in ("https://checkip.amazonaws.com", "https://api.ipify.org", "http://checkip.amazonaws.com"):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "BSmartAgent/2.2"})
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    val = r.read().decode("utf-8", errors="ignore").strip()
+                    if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", val) and not val.startswith(("127.", "10.", "192.168.")):
+                        _PUBLIC_IP_CACHE["ip"] = val
+                        return
+            except Exception:
+                continue
+
+    threading.Thread(target=_probe, daemon=True).start()
+    return _PUBLIC_IP_CACHE["ip"]
+
+
+def get_active_sessions():
+    sessions = []
+    try:
+        out = subprocess.check_output(["who", "-u"], stderr=subprocess.DEVNULL, timeout=2).decode("utf-8", errors="ignore")
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and "(" in parts[-1]:
+                sip = parts[-1].strip("()")
+                if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", sip):
+                    sessions.append({"user": parts[0], "tty": parts[1], "ip": sip})
+    except Exception:
+        pass
+    return sessions[:20]
+
 
 def get_machine_id():
     for p in ["/etc/machine-id", "/var/lib/dbus/machine-id", "/etc/hostid"]:
@@ -2989,6 +3033,8 @@ def main():
                 "token": tok,
                 "agent_version": AGENT_VERSION,
                 "server_ip": cur_ip,
+                "public_ip": get_public_ip(),
+                "active_sessions": get_active_sessions(),
                 "hostname": cur_host,
                 "system_hostname": get_hostname(),
                 "machine_id": get_machine_id(),
