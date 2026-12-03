@@ -7039,7 +7039,11 @@ def get_projects(allowed_project_ids=None):
             projects = cur.fetchall() or []
 
             if allowed_project_ids is not None:
-                projects = [p for p in projects if p.get("id") in allowed_project_ids]
+                if isinstance(allowed_project_ids, int):
+                    allowed_set = {allowed_project_ids}
+                else:
+                    allowed_set = {int(x) for x in allowed_project_ids}
+                projects = [p for p in projects if p.get("id") in allowed_set]
 
             for p in projects:
                 pid = p.get("id")

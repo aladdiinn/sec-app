@@ -111,10 +111,12 @@
             <h2 class="card-title" style="font-size:20px; font-family:var(--font-sans); font-weight:700; letter-spacing:0.5px">PROJECTS / WORKSPACES</h2>
             <p class="text-sub" style="margin-top:4px">Assign assets and websites to projects for focused SOC view mode monitoring</p>
         </div>
+        {% if is_admin %}
         <button class="btn btn-primary" onclick="openCreateModal()" style="display:flex; align-items:center; gap:8px">
             <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" fill="none" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
             New Project
         </button>
+        {% endif %}
     </div>
 
     <!-- Projects Grid -->
@@ -305,7 +307,8 @@
 
 {% block extra_js %}
 <script>
-let currentProjects = [];
+const IS_ADMIN = {{ 'true' if is_admin else 'false' }};
+let currentProjects = {{ projects | tojson }};
 let allServersList = [];
 let allAppsList = [];
 
@@ -336,7 +339,7 @@ async function loadData() {
     try {
         currentProjects = await apiFetch('/api/projects');
         renderProjects();
-        checkDuplicates();
+        if (IS_ADMIN) checkDuplicates();
     } catch (err) {
         showToast(err.message || 'Failed to load projects', 'error');
     }
@@ -398,7 +401,7 @@ function renderProjects() {
                 ${visibleChips.map(c => `
                     <span class="member-chip" title="">
                         ${escapeHtml(c.name)}
-                        <button type="button" class="member-chip-remove" onclick="event.stopPropagation(); quickRemoveMember(${id}, '${c.type}', ${c.id}, '${escapeHtml(c.name)}', '${safeNameJs}')" title="Remove member">✕</button>
+                        ${IS_ADMIN ? `<button type="button" class="member-chip-remove" onclick="event.stopPropagation(); quickRemoveMember(${id}, '${c.type}', ${c.id}, '${escapeHtml(c.name)}', '${safeNameJs}')" title="Remove member">✕</button>` : ''}
                     </span>
                 `).join('')}
                 ${extraCount > 0 ? `<span class="text-meta" style="font-size:9.5px; padding:2px 4px">+${extraCount} more</span>` : ''}
@@ -416,7 +419,7 @@ function renderProjects() {
                     <div style="display:flex; gap:4px; align-items:center;">
                         ${(p.is_default || (p.name || '').toLowerCase() === 'unassigned') ? `
                             <span class="badge" style="background:rgba(245,158,11,0.2); border:1px solid #f59e0b; color:#f59e0b; font-size:10px; font-weight:700; padding:3px 8px; border-radius:4px;">DEFAULT</span>
-                        ` : `
+                        ` : (IS_ADMIN ? `
                             <button onclick="event.stopPropagation(); openEditModal(${id})"
                                 title="Edit project"
                                 style="background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.4); color:var(--cyan); border-radius:4px; padding:4px 8px; cursor:pointer; font-size:10px; font-family:var(--mono);">
@@ -427,7 +430,7 @@ function renderProjects() {
                                 style="background:rgba(255,59,92,0.1); border:1px solid rgba(255,59,92,0.4); color:var(--red); border-radius:4px; padding:4px 8px; cursor:pointer; font-size:10px; font-family:var(--mono);">
                                 DEL
                             </button>
-                        `}
+                        ` : '')}
                     </div>
                 </div>
                 <p class="text-meta" style="margin-bottom:12px; line-height:1.4; height:34px; overflow:hidden">${escapeHtml(desc)}</p>
@@ -456,6 +459,7 @@ function renderProjects() {
 
                 ${chipsHtml}
 
+                ${IS_ADMIN ? `
                 <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px">
                     <button class="btn btn-glass" style="flex:1; font-size:10px; padding:6px 8px; border-color:var(--cyan); color:var(--cyan)" onclick="event.stopPropagation(); openManageMembersModal(${id}, '${safeNameJs}')">
                         ASSETS & APPS
@@ -464,6 +468,7 @@ function renderProjects() {
                         GROUPS
                     </button>
                 </div>
+                ` : ''}
             </div>
         </div>
         `;
@@ -485,16 +490,16 @@ async function enterProjectView(projectId) {
         }
         if (typeof showToast === 'function') showToast('Entering project...', 'info');
         const res = await apiFetch(`/api/projects/select/${projectId}`, { method: 'POST' });
-        if (res.ok) window.location.href = res.redirect || '/dashboard';
+        if (res.ok) window.location.href = res.redirect || '/assets';
         else {
             if (card) {
                 card.style.opacity = '1';
                 card.style.pointerEvents = 'auto';
             }
-            if (typeof showToast === 'function') showToast('Failed to enter project', 'error');
+            if (typeof showToast === 'function') showToast((res && res.message) || 'Failed to enter project', 'error');
         }
     } catch(e) {
-        window.location.href = `/dashboard?project_id=${projectId}`;
+        window.location.href = `/assets?project_id=${projectId}`;
     }
 }
 

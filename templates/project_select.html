@@ -433,16 +433,16 @@ async function enterProjectView(projectId) {
         if (typeof showToast === 'function') showToast('Entering project...', 'info');
         const res = await apiFetch(`/api/projects/select/${projectId}`, { method: 'POST' });
         if (res.ok) {
-            window.location.href = res.redirect || '/dashboard';
+            window.location.href = res.redirect || '/assets';
         } else {
             if (card) {
                 card.style.opacity = '1';
                 card.style.pointerEvents = 'auto';
             }
-            if (typeof showToast === 'function') showToast('Failed to enter project', 'error');
+            if (typeof showToast === 'function') showToast((res && res.message) || 'Failed to enter project', 'error');
         }
     } catch(err) {
-        window.location.href = `/dashboard?project_id=${projectId}`;
+        window.location.href = `/assets?project_id=${projectId}`;
     }
 }
 

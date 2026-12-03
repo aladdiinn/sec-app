@@ -137,7 +137,7 @@
                 <div class="sb-divider" title="Inventory"></div>
 
                 <!-- 3. Total Assets -->
-                <a href="/assets" data-nav="assets" class="nav-item {% if active == 'assets' %}active{% endif %}">
+                <a href="/assets" data-nav="assets" class="nav-item {% if active in ('assets', 'servers') %}active{% endif %}">
                     <svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
                     <span>TOTAL ASSETS</span>
                 </a>
@@ -559,7 +559,7 @@
                 if (typeof showToast === 'function') showToast(`Entering ${projectName || 'Project'}...`, 'info');
                 const res = await apiFetch(`/api/projects/select/${projectId}`, { method: 'POST' });
                 if (res && res.ok) {
-                    window.location.href = res.redirect || '/dashboard';
+                    window.location.href = res.redirect || '/assets';
                 } else {
                     if (event && event.currentTarget) {
                         event.currentTarget.style.opacity = '1';
@@ -568,7 +568,7 @@
                     if (typeof showToast === 'function') showToast('Failed to select project', 'error');
                 }
             } catch(e) {
-                window.location.href = `/dashboard?project_id=${projectId}`;
+                window.location.href = `/assets?project_id=${projectId}`;
             }
         }
 
