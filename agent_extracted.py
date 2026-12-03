@@ -1,6 +1,6 @@
 import os, sys, time, json, socket, subprocess, glob, re, hashlib, gzip, threading, random, platform, zipfile, tarfile, hmac, ssl, traceback
 import urllib.request, urllib.error
-from datetime import datetime
+from datetime import datetime, timezone
 
 AGENT_VERSION = "2.2.0"
 APP_BRAND = "BSMART SOC"
@@ -2182,7 +2182,7 @@ def _execute_full_scan(trigger_type="scheduled", custom_paths=None, exclusions=N
     skipped_size_count = 0
     data_hashed_bytes = 0
     scan_start_mono = time.time()
-    scan_started_utc = datetime.now(timezone.utc).isoformat() if "timezone" in globals() else datetime.utcnow().isoformat()
+    scan_started_utc = datetime.now(timezone.utc).isoformat()
 
     if checkpoint and isinstance(checkpoint, dict):
         start_segment_idx = checkpoint.get("segment_index", 0)
