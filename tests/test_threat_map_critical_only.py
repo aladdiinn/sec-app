@@ -75,13 +75,13 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
             );
             CREATE TABLE incidents (
                 id INTEGER PRIMARY KEY, server_id INTEGER, title TEXT, severity TEXT,
-                description TEXT, status TEXT, assigned_to TEXT, occurrences INTEGER,
+                description TEXT, status TEXT, assigned_to TEXT, occurrences INTEGER, dedup_key TEXT,
                 evidence_data TEXT, first_seen TEXT, last_seen TEXT, updated_at TEXT, created_at TEXT
             );
             CREATE TABLE alerts (
                 id INTEGER PRIMARY KEY, server_id INTEGER, case_id INTEGER, alert_type TEXT,
                 severity TEXT, title TEXT, message TEXT, status TEXT, is_resolved INTEGER DEFAULT 0,
-                mitre_tactic TEXT, mitre_technique TEXT, occurrences INTEGER DEFAULT 1,
+                mitre_tactic TEXT, mitre_technique TEXT, occurrences INTEGER DEFAULT 1, dedup_key TEXT,
                 evidence_data TEXT, first_seen TEXT, last_seen TEXT, created_at TEXT
             );
 
@@ -109,6 +109,7 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
                        (202, 11, 'Resolved Old Incident', 'critical', 'Resolved', 'closed', 1, '2026-12-03T08:00:00Z');
             INSERT INTO alerts (id, server_id, case_id, alert_type, severity, title, message, status, is_resolved, created_at)
                 VALUES (301, 11, 201, 'SUDO_ESCALATION', 'critical', 'Linked Duplicate Alert', 'dup', 'open', 0, '2026-12-03T10:04:00Z'),
+                       (306, 11, NULL, 'SUDO_ESCALATION', 'critical', 'Unauthorized Root Escalation', 'SSH root escalation from 122.176.10.5', 'open', 0, '2026-12-03T10:04:00Z'),
                        (302, 11, NULL, 'AUDIT_DELETE', 'critical', 'Critical Audit File Deletion', 'rm -rf triggered on node', 'open', 0, '2026-12-03T10:03:00Z'),
                        (303, 11, NULL, 'INFO_CHECK', 'warning', 'Warning Alert', 'should be excluded', 'open', 0, '2026-12-03T10:02:00Z'),
                        (304, 11, NULL, 'RESOLVED_CRIT', 'critical', 'Resolved Critical Alert', 'should be excluded', 'open', 1, '2026-12-03T10:01:00Z'),
@@ -138,9 +139,11 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
         summary = res["summary"]
         titles = [it["title"] for it in items]
 
-        # Strictly only project 2 active open critical items (app_incident 101, incident 201, unlinked alert 302)
+        # Strictly only project 2 active open critical items (app_incident 101, incident 201, unlinked alert 302 — unlinked duplicate 306 merged cleanly)
         self.assertEqual(len(items), 3)
         self.assertEqual(summary["total_critical"], 3)
+        self.assertEqual(summary["web_critical"], 1)
+        self.assertEqual(summary["asset_critical"], 2)
         self.assertIn("Successful SQL Injection Data Extraction (HTTP 200)", titles)
         self.assertIn("Unauthorized Root Escalation", titles)
         self.assertIn("Critical Audit File Deletion", titles)
@@ -150,18 +153,21 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
             self.assertNotIn(forbidden, titles)
         self.assertFalse(any(it.get("type") == "server" for it in items))
 
-        # Verify Origin IP extraction + detail fields for click inspector
+        # Verify Origin IP extraction + location_name + detail fields for click inspector
         web_item = next(it for it in items if it["source_category"] == "web")
         self.assertEqual(web_item["ip"], "157.50.206.39")
+        self.assertIn("Jaipur", web_item["location_name"])
         self.assertIn("/login?id=1 UNION SELECT 1--", web_item["message"])
         self.assertEqual(web_item["target_name"], "JVVNL - Bhijliprabhand")
 
         inc_item = next(it for it in items if it["title"] == "Unauthorized Root Escalation")
         self.assertEqual(inc_item["ip"], "122.176.10.5")
+        self.assertEqual(inc_item["alert_type"], "SUDO_ESCALATION")
         self.assertFalse(inc_item["is_internal_origin"])
 
         host_item = next(it for it in items if it["title"] == "Critical Audit File Deletion")
         self.assertEqual(host_item["ip"], "192.168.150.11")
+        self.assertIn("Internal LAN", host_item["location_name"])
         self.assertTrue(host_item["is_internal_origin"])
         self.assertIsNotNone(host_item["lat"])
         self.assertIsNotNone(host_item["lon"])

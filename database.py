@@ -8154,14 +8154,16 @@ def clear_threat(ip: str):
         conn.close()
 
 def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
-    """Fetch active/open CRITICAL alerts and incidents across Website SIEM and Server SIEM."""
+    """Fetch deduplicated active/open CRITICAL alerts across Website SIEM and Server SIEM."""
     conn = get_db_connection()
     if not conn:
         return []
 
     cap = max(1, min(int(limit or 100), 200))
-    items = []
+    web_items = []
+    server_items = []
     seen_incident_ids = set()
+    server_incident_index = {}  # (server_id, key_token) -> rec
 
     try:
         with conn.cursor() as cur:
@@ -8214,7 +8216,7 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
                     rec["event_time"] = rec.get("last_event_at") or rec.get("first_event_at")
                     rec["first_seen"] = rec.get("first_event_at")
                     rec["occurrences"] = rec.get("events_count") or 1
-                    items.append(rec)
+                    web_items.append(rec)
             except Exception:
                 try:
                     conn.rollback()
@@ -8226,7 +8228,7 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
             try:
                 cur.execute(f"""
                     SELECT i.id, i.server_id, i.title, i.severity, i.description, i.status, i.assigned_to,
-                           i.occurrences, i.evidence_data,
+                           i.occurrences, i.dedup_key, i.evidence_data,
                            COALESCE(i.last_seen, i.updated_at, i.created_at) AS event_time,
                            COALESCE(i.first_seen, i.created_at) AS first_seen,
                            COALESCE(s.hostname, s.name) AS target_name,
@@ -8247,19 +8249,30 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
                     seen_incident_ids.add(rec.get("id"))
                     rec["source_category"] = "server_incident"
                     rec["alert_type"] = "HOST_CRITICAL_INCIDENT"
-                    items.append(rec)
+                    sid = rec.get("server_id")
+                    t_norm = str(rec.get("title") or "").strip().lower()
+                    dk_norm = str(rec.get("dedup_key") or "").strip().lower()
+                    if t_norm and (sid, "t", t_norm) in server_incident_index:
+                        continue
+                    if dk_norm and (sid, "d", dk_norm) in server_incident_index:
+                        continue
+                    server_items.append(rec)
+                    if t_norm:
+                        server_incident_index[(sid, "t", t_norm)] = rec
+                    if dk_norm:
+                        server_incident_index[(sid, "d", dk_norm)] = rec
             except Exception:
                 try:
                     conn.rollback()
                 except Exception:
                     pass
 
-            # 3. Server SIEM unresolved open CRITICAL alerts (not already covered by an open incident)
+            # 3. Server SIEM unresolved open CRITICAL alerts (deduped against incidents by case_id, dedup_key, or server+title)
             try:
                 cur.execute(f"""
                     SELECT a.id, a.server_id, a.case_id, a.alert_type, a.severity, a.title, a.message,
                            a.status, a.is_resolved, a.mitre_tactic, a.mitre_technique,
-                           a.occurrences, a.evidence_data,
+                           a.occurrences, a.dedup_key, a.evidence_data,
                            COALESCE(a.last_seen, a.created_at) AS event_time,
                            COALESCE(a.first_seen, a.created_at) AS first_seen,
                            COALESCE(s.hostname, s.name) AS target_name,
@@ -8279,18 +8292,46 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
                 for row in (cur.fetchall() or []):
                     rec = dict(row)
                     cid = rec.get("case_id")
+                    sid = rec.get("server_id")
+                    t_norm = str(rec.get("title") or "").strip().lower()
+                    dk_norm = str(rec.get("dedup_key") or "").strip().lower()
+
+                    matched_inc = None
                     if cid and cid in seen_incident_ids:
+                        matched_inc = next((x for x in server_items if x.get("source_category") == "server_incident" and x.get("id") == cid), None)
+                    elif dk_norm and (sid, "d", dk_norm) in server_incident_index:
+                        matched_inc = server_incident_index[(sid, "d", dk_norm)]
+                    elif t_norm and (sid, "t", t_norm) in server_incident_index:
+                        matched_inc = server_incident_index[(sid, "t", t_norm)]
+
+                    if matched_inc is not None or (cid and cid in seen_incident_ids):
+                        # Enrich matched incident with specific alert_type/MITRE instead of duplicating it
+                        if matched_inc is not None:
+                            if matched_inc.get("alert_type") == "HOST_CRITICAL_INCIDENT" and rec.get("alert_type"):
+                                matched_inc["alert_type"] = rec.get("alert_type")
+                            if not matched_inc.get("mitre_tactic") and rec.get("mitre_tactic"):
+                                matched_inc["mitre_tactic"] = rec.get("mitre_tactic")
+                            if not matched_inc.get("mitre_technique") and rec.get("mitre_technique"):
+                                matched_inc["mitre_technique"] = rec.get("mitre_technique")
                         continue
+
                     rec["source_category"] = "server_alert"
-                    items.append(rec)
+                    server_items.append(rec)
+                    if t_norm:
+                        server_incident_index[(sid, "t", t_norm)] = rec
+                    if dk_norm:
+                        server_incident_index[(sid, "d", dk_norm)] = rec
             except Exception:
                 try:
                     conn.rollback()
                 except Exception:
                     pass
 
-        items.sort(key=lambda r: str(r.get("event_time") or ""), reverse=True)
-        return items[:cap]
+        web_items.sort(key=lambda r: str(r.get("event_time") or ""), reverse=True)
+        server_items.sort(key=lambda r: str(r.get("event_time") or ""), reverse=True)
+        combined = web_items[:cap] + server_items[:cap]
+        combined.sort(key=lambda r: str(r.get("event_time") or ""), reverse=True)
+        return combined
     except Exception as e:
         logger.error(f"Error in get_active_critical_threat_alerts: {e}")
         return []
