@@ -14,14 +14,18 @@ Design & Performance:
 
 import os
 import sys
+import json
+import time
 import ipaddress
 import threading
+import urllib.request
 from typing import Optional, Dict, Any
 
 # In-memory thread-safe cache
 _GEOIP_CACHE: Dict[str, Dict[str, Any]] = {}
 _CACHE_LOCK = threading.Lock()
 _MAX_CACHE_SIZE = 20000
+_ONLINE_GEO_FAIL_UNTIL = 0.0
 
 # Global reader reference
 _MMDB_READER = None
@@ -240,6 +244,72 @@ def _get_mmdb_reader():
 
     return None
 
+def _refine_coarse_public_ip(clean_ip: str) -> Optional[Dict[str, Any]]:
+    """Refine city/region when offline MMDB only provides a coarse country-level centroid."""
+    global _ONLINE_GEO_FAIL_UNTIL
+    if os.environ.get("TESTING") or os.environ.get("SKIP_GEOIP_DOWNLOAD") or os.environ.get("SKIP_PUBLIC_IP_LOOKUP"):
+        return None
+    now = time.monotonic()
+    if now < _ONLINE_GEO_FAIL_UNTIL:
+        return None
+
+    endpoints = (
+        f"https://ipwho.is/{clean_ip}",
+        f"http://ip-api.com/json/{clean_ip}?fields=status,country,countryCode,regionName,city,isp,lat,lon",
+    )
+    for url in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "BSmartSOC/2.2"})
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if not isinstance(data, dict):
+                continue
+            if "ipwho.is" in url:
+                if not data.get("success"):
+                    continue
+                city_n = str(data.get("city") or "").strip()
+                reg_n = str(data.get("region") or "").strip()
+                c_n = str(data.get("country") or "").strip() or "Unknown"
+                c_code = str(data.get("country_code") or "UNK").strip().upper()
+                isp_n = str((data.get("connection") or {}).get("isp") or "").strip()
+                lat_v = data.get("latitude")
+                lon_v = data.get("longitude")
+            else:
+                if data.get("status") != "success":
+                    continue
+                city_n = str(data.get("city") or "").strip()
+                reg_n = str(data.get("regionName") or "").strip()
+                c_n = str(data.get("country") or "").strip() or "Unknown"
+                c_code = str(data.get("countryCode") or "UNK").strip().upper()
+                isp_n = str(data.get("isp") or "").strip()
+                lat_v = data.get("lat")
+                lon_v = data.get("lon")
+
+            if not city_n and not reg_n:
+                continue
+            flag = get_flag_emoji(c_code)
+            loc_parts = [p for p in (city_n, reg_n) if p]
+            loc_text = ", ".join(loc_parts) if loc_parts else c_n
+            return {
+                "ip": clean_ip,
+                "is_private": False,
+                "country": c_n,
+                "country_code": c_code,
+                "flag": flag,
+                "region": reg_n,
+                "city": city_n or loc_text,
+                "isp": isp_n,
+                "lat": float(lat_v) if lat_v is not None else None,
+                "lon": float(lon_v) if lon_v is not None else None,
+                "display_badge": f"{flag} {loc_text}",
+            }
+        except Exception:
+            continue
+
+    _ONLINE_GEO_FAIL_UNTIL = time.monotonic() + 300.0
+    return None
+
+
 def _heuristic_fallback_location(ip: str) -> Dict[str, Any]:
     """
     Fast offline heuristic for well-known cloud providers and Indian ISP IP blocks
@@ -364,6 +434,14 @@ def get_ip_location(ip_str: str) -> Dict[str, Any]:
                 lon = loc.get("longitude")
 
                 display_parts = [p for p in [city_name, region_name] if p]
+                if not display_parts:
+                    refined = _refine_coarse_public_ip(clean_ip)
+                    if refined is not None:
+                        with _CACHE_LOCK:
+                            if len(_GEOIP_CACHE) < _MAX_CACHE_SIZE:
+                                _GEOIP_CACHE[clean_ip] = refined
+                        return refined
+
                 loc_text = ", ".join(display_parts) if display_parts else country_name
                 badge = f"{flag} {loc_text}"
 
@@ -385,10 +463,17 @@ def get_ip_location(ip_str: str) -> Dict[str, Any]:
                     if len(_GEOIP_CACHE) < _MAX_CACHE_SIZE:
                         _GEOIP_CACHE[clean_ip] = res
                 return res
-        except Exception as e:
+        except Exception:
             pass  # Fall through to heuristic
 
-    # 3. Built-in heuristic fallback
+    # 3. Online city refinement or built-in heuristic fallback
+    refined = _refine_coarse_public_ip(clean_ip)
+    if refined is not None:
+        with _CACHE_LOCK:
+            if len(_GEOIP_CACHE) < _MAX_CACHE_SIZE:
+                _GEOIP_CACHE[clean_ip] = refined
+        return refined
+
     h = _heuristic_fallback_location(clean_ip)
     res = {
         "ip": clean_ip,
