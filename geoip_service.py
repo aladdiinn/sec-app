@@ -56,8 +56,155 @@ def is_private_or_internal_ip(ip_str: str) -> bool:
     except ValueError:
         return True
 
+def _decode_mmdb_pointer(data: bytes, ctrl: int, off: int, data_start: int):
+    psize = (ctrl >> 3) & 0x3
+    val_bits = ctrl & 0x7
+    if psize == 0:
+        ptr = (val_bits << 8) + data[off]
+        off += 1
+    elif psize == 1:
+        ptr = ((val_bits << 16) + int.from_bytes(data[off:off + 2], "big")) + 2048
+        off += 2
+    elif psize == 2:
+        ptr = ((val_bits << 24) + int.from_bytes(data[off:off + 3], "big")) + 526336
+        off += 3
+    else:
+        ptr = int.from_bytes(data[off:off + 4], "big")
+        off += 4
+    return data_start + ptr, off
+
+
+def _decode_mmdb_value(data: bytes, offset: int, data_start: int):
+    import struct
+    ctrl = data[offset]
+    dtype = ctrl >> 5
+    if dtype == 1:
+        target, next_off = _decode_mmdb_pointer(data, ctrl, offset + 1, data_start)
+        val, _ = _decode_mmdb_value(data, target, data_start)
+        return val, next_off
+
+    offset += 1
+    if dtype == 0:
+        dtype = 7 + data[offset]
+        offset += 1
+
+    size = ctrl & 0x1F
+    if size == 29:
+        size = 29 + data[offset]
+        offset += 1
+    elif size == 30:
+        size = 285 + int.from_bytes(data[offset:offset + 2], "big")
+        offset += 2
+    elif size == 31:
+        size = 65821 + int.from_bytes(data[offset:offset + 3], "big")
+        offset += 3
+
+    if dtype == 2:  # UTF-8 string
+        return data[offset:offset + size].decode("utf-8", errors="replace"), offset + size
+    if dtype == 3:  # IEEE-754 double
+        return struct.unpack(">d", data[offset:offset + 8])[0], offset + 8
+    if dtype == 4:  # bytes
+        return data[offset:offset + size], offset + size
+    if dtype in (5, 6, 9, 10):  # uint16 / uint32 / uint64 / uint128
+        return int.from_bytes(data[offset:offset + size], "big"), offset + size
+    if dtype == 8:  # int32
+        return int.from_bytes(data[offset:offset + size], "big", signed=True), offset + size
+    if dtype == 7:  # map
+        out = {}
+        for _ in range(size):
+            k, offset = _decode_mmdb_value(data, offset, data_start)
+            v, offset = _decode_mmdb_value(data, offset, data_start)
+            out[k] = v
+        return out, offset
+    if dtype == 11:  # array
+        out = []
+        for _ in range(size):
+            v, offset = _decode_mmdb_value(data, offset, data_start)
+            out.append(v)
+        return out, offset
+    if dtype == 14:  # bool
+        return bool(size), offset
+    if dtype == 15:  # float
+        return struct.unpack(">f", data[offset:offset + 4])[0], offset + 4
+    return None, offset + size
+
+
+class _PurePythonMMDBReader:
+    """Zero-dependency mmap-backed MaxMind DB v2 reader when `maxminddb` C extension is absent."""
+
+    def __init__(self, path: str):
+        import atexit
+        import mmap
+        self._fh = open(path, "rb")
+        self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+        atexit.register(self.close)
+        marker = b"\xab\xcd\xefMaxMind.com"
+        meta_idx = self._mm.rfind(marker)
+        if meta_idx == -1:
+            raise ValueError("Invalid MMDB file: missing metadata marker")
+        meta, _ = _decode_mmdb_value(self._mm, meta_idx + len(marker), 0)
+        self.node_count = int(meta["node_count"])
+        self.record_size = int(meta["record_size"])
+        self.ip_version = int(meta.get("ip_version", 6))
+        self.node_byte_size = (self.record_size * 2) // 8
+        self.search_tree_size = self.node_count * self.node_byte_size
+        self.data_section_start = self.search_tree_size + 16
+        self._ipv4_start = None
+
+    def _read_node_record(self, node: int, bit: int) -> int:
+        off = node * self.node_byte_size
+        if self.record_size == 24:
+            o = off + bit * 3
+            return int.from_bytes(self._mm[o:o + 3], "big")
+        if self.record_size == 28:
+            mid = self._mm[off + 3]
+            if bit == 0:
+                return int.from_bytes(self._mm[off:off + 3], "big") | ((mid & 0xF0) << 20)
+            return int.from_bytes(self._mm[off + 4:off + 7], "big") | ((mid & 0x0F) << 24)
+        o = off + bit * 4
+        return int.from_bytes(self._mm[o:o + 4], "big")
+
+    def get(self, ip_str: str):
+        ip_obj = ipaddress.ip_address(ip_str)
+        bits = int.from_bytes(ip_obj.packed, "big")
+        bitlen = 32 if ip_obj.version == 4 else 128
+
+        node = 0
+        if self.ip_version == 6 and ip_obj.version == 4:
+            if self._ipv4_start is None:
+                n = 0
+                for _ in range(96):
+                    if n >= self.node_count:
+                        break
+                    n = self._read_node_record(n, 0)
+                self._ipv4_start = n
+            node = self._ipv4_start
+
+        for i in range(bitlen - 1, -1, -1):
+            if node >= self.node_count:
+                break
+            node = self._read_node_record(node, (bits >> i) & 1)
+
+        if node == self.node_count:
+            return None
+        if node > self.node_count:
+            val, _ = _decode_mmdb_value(self._mm, self.search_tree_size + (node - self.node_count), self.data_section_start)
+            return val
+        return None
+
+    def close(self):
+        for attr in ("_mm", "_fh"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+
 def _get_mmdb_reader():
-    """Lazily initializes the MaxMind DB reader if available."""
+    """Lazily initializes the MaxMind DB reader if available (uses pure-Python mmap fallback if C ext missing)."""
     global _MMDB_READER, _MMDB_LOADED_PATH
     if _MMDB_READER is not None:
         return _MMDB_READER
@@ -66,17 +213,17 @@ def _get_mmdb_reader():
         if _MMDB_READER is not None:
             return _MMDB_READER
 
-        # Try to import maxminddb
+        maxminddb_mod = None
         try:
             import maxminddb
+            maxminddb_mod = maxminddb
         except ImportError:
-            return None
+            maxminddb_mod = None
 
-        # Look for existing database file
         for path in DEFAULT_MMDB_PATHS:
             if path and os.path.isfile(path) and os.path.getsize(path) > 1000000:
                 try:
-                    _MMDB_READER = maxminddb.open_database(path)
+                    _MMDB_READER = maxminddb_mod.open_database(path) if maxminddb_mod else _PurePythonMMDBReader(path)
                     _MMDB_LOADED_PATH = path
                     print(f"[GEOIP] Successfully loaded offline GeoLite2 database: {path}")
                     return _MMDB_READER
@@ -95,7 +242,7 @@ def _heuristic_fallback_location(ip: str) -> Dict[str, Any]:
         return {
             "country": "Unknown", "country_code": "UNK", "flag": "🌐",
             "region": "Unknown", "city": "Unknown", "isp": "Public Internet",
-            "lat": 20.5937, "lon": 78.9629, "display": f"{ip} (Public Internet)"
+            "lat": None, "lon": None, "display": f"{ip} (Public Internet)"
         }
 
     try:
@@ -122,14 +269,14 @@ def _heuristic_fallback_location(ip: str) -> Dict[str, Any]:
         isp_name = "Bharti Airtel" if p0 == 122 else ("Reliance Jio" if p0 == 49 else "Indian Telecom / ISP")
         return {
             "country": "India", "country_code": "IN", "flag": "🇮🇳",
-            "region": "India", "city": "Jaipur / Regional", "isp": isp_name,
+            "region": "India", "city": "India (Regional ISP)", "isp": isp_name,
             "lat": 26.9124, "lon": 75.7873, "display": f"🇮🇳 India ({isp_name})"
         }
 
     return {
         "country": "Public Internet", "country_code": "PUB", "flag": "🌐",
         "region": "Public WAN", "city": "External Client", "isp": "Public Route",
-        "lat": 20.5937, "lon": 78.9629, "display": f"🌐 {ip} (External)"
+        "lat": None, "lon": None, "display": f"🌐 {ip} (External)"
     }
 
 def get_ip_location(ip_str: str) -> Dict[str, Any]:
