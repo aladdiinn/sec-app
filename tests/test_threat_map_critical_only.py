@@ -370,7 +370,7 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
                 def __exit__(self, *a): return False
                 def read(self): return payload
 
-            with patch.dict(os.environ, {"TESTING": "", "SKIP_GEOIP_DOWNLOAD": "", "SKIP_PUBLIC_IP_LOOKUP": ""}), \
+            with patch.dict(os.environ, {"TESTING": "", "SKIP_GEOIP_DOWNLOAD": "false", "SKIP_PUBLIC_IP_LOOKUP": "false"}), \
                  patch.object(geoip_service.urllib.request, "urlopen", return_value=_FakeResp()):
                 res = geoip_service.get_ip_location("210.89.54.74")
 

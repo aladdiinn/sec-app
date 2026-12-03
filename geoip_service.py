@@ -244,10 +244,15 @@ def _get_mmdb_reader():
 
     return None
 
+def _env_flag_enabled(name: str) -> bool:
+    """Return True strictly for explicit truthy env values (never treating 'false'/'0' as True)."""
+    return str(os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _refine_coarse_public_ip(clean_ip: str) -> Optional[Dict[str, Any]]:
     """Refine city/region when offline MMDB only provides a coarse country-level centroid."""
     global _ONLINE_GEO_FAIL_UNTIL
-    if os.environ.get("TESTING") or os.environ.get("SKIP_GEOIP_DOWNLOAD") or os.environ.get("SKIP_PUBLIC_IP_LOOKUP"):
+    if _env_flag_enabled("TESTING") or _env_flag_enabled("SKIP_GEOIP_DOWNLOAD") or _env_flag_enabled("SKIP_PUBLIC_IP_LOOKUP"):
         return None
     now = time.monotonic()
     if now < _ONLINE_GEO_FAIL_UNTIL:
@@ -260,7 +265,7 @@ def _refine_coarse_public_ip(clean_ip: str) -> Optional[Dict[str, Any]]:
     for url in endpoints:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "BSmartSOC/2.2"})
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             if not isinstance(data, dict):
                 continue
@@ -497,7 +502,7 @@ def get_ip_location(ip_str: str) -> Dict[str, Any]:
 
 def ensure_database_downloaded_async():
     """Starts a non-blocking background thread to download GeoLite2-City.mmdb if missing."""
-    if os.environ.get("TESTING") or os.environ.get("SKIP_GEOIP_DOWNLOAD"):
+    if _env_flag_enabled("TESTING") or _env_flag_enabled("SKIP_GEOIP_DOWNLOAD"):
         return
     reader = _get_mmdb_reader()
     if reader is not None:
