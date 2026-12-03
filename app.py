@@ -2216,8 +2216,19 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
             lon = float(base_lon) + radius * math.cos(angle)
 
         city = (geo.get("city") or ("Internal Network" if is_internal else "External Origin"))
+        region = (geo.get("region") or "").strip()
         country = (geo.get("country") or ("Internal LAN" if is_internal else "Public Internet"))
         flag = geo.get("flag") or ("🏢" if is_internal else "🌐")
+        project_name = row.get("project_name") or "Unassigned"
+        if is_internal:
+            location_name = f"Internal LAN ({project_name}) — Gateway / Proxy"
+        else:
+            loc_parts = []
+            for lp in (city, region, country):
+                if lp and lp not in loc_parts:
+                    loc_parts.append(lp)
+            location_name = ", ".join(loc_parts) or "External Origin"
+
         if not is_internal:
             external_origins += 1
             origin_counts[city] = origin_counts.get(city, 0) + 1
@@ -2256,7 +2267,7 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
             "key": key,
             "record_id": rec_id,
             "source_category": "web" if is_web else "server",
-            "source_label": "Website SIEM" if is_web else "Server SIEM",
+            "source_label": "Websites" if is_web else "Assets",
             "severity": "critical",
             "status": str(row.get("status") or "OPEN").upper(),
             "title": row.get("title") or "Critical Security Alert",
@@ -2266,14 +2277,15 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
             "lat": round(lat, 6),
             "lon": round(lon, 6),
             "city": city,
-            "region": geo.get("region") or "",
+            "region": region,
             "country": country,
+            "location_name": location_name,
             "flag": flag,
             "isp": geo.get("isp") or "",
             "target_name": target_name,
             "target_url": row.get("primary_url") if is_web else (row.get("server_ip") or ""),
             "target_id": target_id,
-            "project_name": row.get("project_name") or "Unassigned",
+            "project_name": project_name,
             "user_name": row.get("user_name") or row.get("assigned_to") or "",
             "node": row.get("node") or target_name,
             "url_path": url_path,
@@ -2287,10 +2299,14 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
         })
 
     top_origin = max(origin_counts.items(), key=lambda kv: kv[1])[0] if origin_counts else "None"
+    web_count = sum(1 for it in enriched_items if it["source_category"] == "web")
+    asset_count = len(enriched_items) - web_count
     return {
         "items": enriched_items,
         "summary": {
             "total_critical": len(enriched_items),
+            "web_critical": web_count,
+            "asset_critical": asset_count,
             "external_origins": external_origins,
             "affected_targets": len(affected_targets),
             "top_origin": top_origin,

@@ -181,6 +181,8 @@ def _serve_test_app():
 )
 class TestPlaywrightUISmoke(unittest.TestCase):
     server_proc = None
+    server_log_fh = None
+    server_log_path = None
     temp_dir = None
     base_url = None
     storage_state = None
@@ -207,12 +209,14 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         env["UI_SMOKE_PASS"] = cls.smoke_pass
 
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        cls.server_log_path = os.path.join(cls.temp_dir, "smoke_server.log")
+        cls.server_log_fh = open(cls.server_log_path, "w", encoding="utf-8", errors="replace")
         cls.server_proc = subprocess.Popen(
             [sys.executable, "-c", "from tests.test_ui_smoke_playwright import _serve_test_app; _serve_test_app()"],
             cwd=repo_root,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=cls.server_log_fh,
+            stderr=subprocess.STDOUT,
             text=True,
         )
 
@@ -221,8 +225,13 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         last_err = None
         while time.time() < deadline:
             if cls.server_proc.poll() is not None:
-                out, err = cls.server_proc.communicate(timeout=2)
-                raise RuntimeError(f"Smoke server exited early ({cls.server_proc.returncode}):\nSTDOUT:{out}\nSTDERR:{err}")
+                try:
+                    cls.server_log_fh.flush()
+                    with open(cls.server_log_path, "r", encoding="utf-8", errors="replace") as lf:
+                        log_tail = lf.read()[-4000:]
+                except Exception:
+                    log_tail = ""
+                raise RuntimeError(f"Smoke server exited early ({cls.server_proc.returncode}):\n{log_tail}")
             try:
                 with urllib.request.urlopen(f"{cls.base_url}/api/version", timeout=1.5) as resp:
                     if resp.status == 200:
@@ -257,6 +266,12 @@ class TestPlaywrightUISmoke(unittest.TestCase):
                 cls.server_proc.wait(timeout=5)
             except Exception:
                 cls.server_proc.kill()
+        if getattr(cls, "server_log_fh", None):
+            try:
+                cls.server_log_fh.close()
+            except Exception:
+                pass
+            cls.server_log_fh = None
         if cls.temp_dir and os.path.exists(cls.temp_dir):
             shutil.rmtree(cls.temp_dir, ignore_errors=True)
 
@@ -395,15 +410,15 @@ class TestPlaywrightUISmoke(unittest.TestCase):
             timeout=10000,
         )
 
-        # 3. Threat Map renders ONLY active open critical alert, zooms on click, and displays detail panel
+        # 3. Threat Map splits Websites vs Assets, renders ONLY active open critical alert, zooms on click, and shows Location + detail panel
         page.goto(f"{self.base_url}/threat-map", wait_until="domcontentloaded", timeout=10000)
         page.wait_for_function(
-            "() => document.body.innerText.includes('Smoke Critical Alert') && !document.body.innerText.includes('PROTECTED NODE')",
+            "() => document.getElementById('feed-section-websites') && document.getElementById('feed-section-assets') && document.body.innerText.includes('Smoke Critical Alert') && !document.body.innerText.includes('PROTECTED NODE')",
             timeout=10000,
         )
         page.locator(".threat-feed-item").first.click()
         page.wait_for_function(
-            "() => { const p = document.getElementById('critical-alert-detail-panel'); return p && p.textContent.includes('Smoke Critical Alert') && p.textContent.includes('Evidence / Payload / Message:'); }",
+            "() => { const p = document.getElementById('critical-alert-detail-panel'); return p && p.textContent.includes('Smoke Critical Alert') && p.textContent.includes('Location:') && p.textContent.includes('Evidence / Payload / Message:'); }",
             timeout=8000,
         )
         self._assert_clean_page(ctx, page, errs, s500, "/projects/select -> /assets & /user-management & /threat-map")
