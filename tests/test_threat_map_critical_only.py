@@ -287,6 +287,37 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
         self.assertTrue(all(has_memo for _, _, has_memo in call_actors))
         self.assertNotIn("soc l2 analyst", [a for a, _, _ in call_actors])
 
+    def test_public_ip_210_89_54_74_and_subnet_wan_fallback(self):
+        c = sqlite3.connect(self.db_path)
+        c.execute(
+            "INSERT INTO servers (id, name, hostname, ip, ip_address, public_ip, project_id, severity, status) "
+            "VALUES (14, 'srv-jvvnl-gw', 'srv-jvvnl-gw', '192.168.150.1', '192.168.150.1', '210.89.54.74', 2, 'info', 'online');"
+        )
+        c.commit()
+        c.close()
+
+        req = Request({
+            "type": "http", "method": "GET", "path": "/api/dashboard/geoip",
+            "query_string": b"", "headers": [], "client": ("127.0.0.1", 50000),
+            "session": {"user_id": 10, "project_id": 2},
+        })
+        scoped_user = {"id": 10, "username": "jvvnl_op", "role": "normal", "is_admin": False}
+
+        with patch.object(db, "get_db_connection", side_effect=lambda: _RowConn(self.db_path)), \
+             patch.object(app_module, "get_session_user", return_value=scoped_user), \
+             patch.object(app_module, "is_admin_user", return_value=False), \
+             patch.object(db, "get_user_allowed_project_ids", return_value=[2]):
+            res = _run_async(app_module.api_get_geoip(req))
+
+        # Server 11 (192.168.150.11, own public_ip NULL) inherits same-project /24 sibling WAN public IP 210.89.54.74 -> Bengaluru
+        host_item = next(it for it in res["items"] if it["title"] == "Critical Audit File Deletion")
+        self.assertEqual(host_item["ip"], "210.89.54.74")
+        self.assertEqual(host_item["private_ip"], "192.168.150.11")
+        self.assertEqual(host_item["ip_source"], "project_subnet_wan")
+        self.assertIn("Bengaluru", host_item["location_name"])
+        self.assertFalse(host_item["is_internal_origin"])
+        self.assertEqual(res["summary"]["top_origin"], "Bengaluru")
+
 
 if __name__ == "__main__":
     unittest.main()

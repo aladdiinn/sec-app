@@ -426,10 +426,10 @@ class TestPlaywrightUISmoke(unittest.TestCase):
     def test_07_malware_monthly_schedule_and_log_monitor_paused_by_default(self):
         ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
 
-        # 1. Malware Defense displays Once-a-Month (1st at 03:00 AM) schedule
+        # 1. Malware Defense displays Once-a-Month (1st at 03:00 AM) schedule and select-all bulk close controls
         page.goto(f"{self.base_url}/malware", wait_until="domcontentloaded", timeout=10000)
         page.wait_for_function(
-            "() => document.body && document.body.textContent.includes('Once a Month (1st at 03:00 AM)')",
+            "() => document.body && document.body.textContent.includes('Once a Month (1st at 03:00 AM)') && document.getElementById('chk-select-all-findings') && document.getElementById('btn-bulk-close-findings')",
             timeout=10000,
         )
 

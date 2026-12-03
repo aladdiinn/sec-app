@@ -80,6 +80,9 @@ services:
       - /application/Soc/s3_archiver.py:/app/s3_archiver.py
       - /application/Soc/gemini_client.py:/app/gemini_client.py
       - /application/Soc/models.py:/app/models.py
+      - /application/Soc/geoip_service.py:/app/geoip_service.py
+      - /application/Soc/download_geoip_db.py:/app/download_geoip_db.py
+      - /application/Soc/display_labels.py:/app/display_labels.py
       - /application/Soc/templates:/app/templates
       - /application/Soc/static:/app/static
     healthcheck:
