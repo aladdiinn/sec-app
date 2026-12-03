@@ -348,6 +348,40 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
         self.assertFalse(host_item["is_internal_origin"])
         self.assertEqual(res["summary"]["top_origin"], "Bengaluru")
 
+    def test_coarse_country_only_mmdb_refines_city_coordinates(self):
+        class _CoarseCountryMMDB:
+            def get(self, _ip):
+                return {
+                    "country": {"names": {"en": "India"}, "iso_code": "IN"},
+                    "subdivisions": [],
+                    "city": {},
+                    "location": {"latitude": 21.9974, "longitude": 79.0011},
+                }
+
+        orig_reader = geoip_service._MMDB_READER
+        try:
+            geoip_service._MMDB_READER = _CoarseCountryMMDB()
+            geoip_service._GEOIP_CACHE.clear()
+            geoip_service._ONLINE_GEO_FAIL_UNTIL = 0.0
+
+            payload = b'{"success": true, "country": "India", "country_code": "IN", "region": "Karnataka", "city": "Bengaluru", "latitude": 12.9716, "longitude": 77.5946, "connection": {"isp": "Tata Play Broadband"}}'
+            class _FakeResp:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self): return payload
+
+            with patch.dict(os.environ, {"TESTING": "", "SKIP_GEOIP_DOWNLOAD": "", "SKIP_PUBLIC_IP_LOOKUP": ""}), \
+                 patch.object(geoip_service.urllib.request, "urlopen", return_value=_FakeResp()):
+                res = geoip_service.get_ip_location("210.89.54.74")
+
+            self.assertEqual(res["city"], "Bengaluru")
+            self.assertEqual(res["region"], "Karnataka")
+            self.assertAlmostEqual(res["lat"], 12.9716, delta=0.01)
+            self.assertAlmostEqual(res["lon"], 77.5946, delta=0.01)
+        finally:
+            geoip_service._MMDB_READER = orig_reader
+            geoip_service._GEOIP_CACHE.clear()
+
 
 if __name__ == "__main__":
     unittest.main()
