@@ -474,11 +474,11 @@ def _get_pg_pool():
                     }
                     if DATABASE_URL:
                         url = DATABASE_URL.replace("postgresql+psycopg2://", "postgresql://").replace("postgresql+psycopg://", "postgresql://")
-                        _db_pool = psycopg2.pool.ThreadedConnectionPool(minconn=4, maxconn=30, dsn=url, **kwargs)
+                        _db_pool = psycopg2.pool.ThreadedConnectionPool(minconn=6, maxconn=80, dsn=url, **kwargs)
                     else:
                         _db_pool = psycopg2.pool.ThreadedConnectionPool(
-                            minconn=4,
-                            maxconn=30,
+                            minconn=6,
+                            maxconn=80,
                             host=DB_HOST,
                             port=DB_PORT,
                             dbname=DB_NAME,
@@ -1318,12 +1318,25 @@ def init_db():
                 "CREATE INDEX IF NOT EXISTS idx_servers_machine_ip ON servers (machine_id, ip_address);",
                 "CREATE INDEX IF NOT EXISTS idx_servers_status ON servers (status);",
                 "CREATE INDEX IF NOT EXISTS idx_server_identity_links_curr ON server_identity_links (current_server_id);",
-                "CREATE INDEX IF NOT EXISTS idx_server_identity_links_link ON server_identity_links (linked_server_id);"
+                "CREATE INDEX IF NOT EXISTS idx_server_identity_links_link ON server_identity_links (linked_server_id);",
+                "CREATE INDEX IF NOT EXISTS idx_login_history_srv_ts ON login_history (server_id, timestamp DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_login_history_user_ts ON login_history (username, timestamp DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs (created_at DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_audit_logs_action_created ON audit_logs (action, created_at DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_file_scans_started_desc ON file_scans (started_at DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_file_scans_status_started ON file_scans (status, started_at DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_file_scan_res_status_seen ON file_scan_results (status, last_seen DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_file_scan_res_seen ON file_scan_results (last_seen DESC);"
             ]
             for idx_stmt in perf_indexes:
                 try:
                     cur.execute(idx_stmt)
+                    if hasattr(conn, 'commit'):
+                        conn.commit()
                 except Exception as ex_idx:
+                    if hasattr(conn, 'rollback'):
+                        try: conn.rollback()
+                        except Exception: pass
                     logger.debug(f"Index creation notice: {ex_idx}")
 
             # Backfill existing pushed_logs so categories (postgres, tomcat, os) display immediately
@@ -3323,10 +3336,15 @@ def log_alert(
         conn.close()
 
 _NON_HUMAN_USERNAMES = frozenset({
-    "", "-", "unknown", "root", "admin", "administrator", "ubuntu", "ec2-user",
+    "", "-", "unknown", "unassigned", "root", "admin", "administrator", "ubuntu", "ec2-user",
     "centos", "debian", "oracle", "postgres", "www-data", "nobody", "daemon",
     "system", "system daemon", "attribution unverified", "invalid", "test", "user",
+    "soc l2 analyst", "soc l1 analyst", "soc analyst", "analyst", "automation", "scanner", "agent",
 })
+
+_SERVERS_PUBLIC_IP_COL_CACHE = {}
+_ACTOR_PUBLIC_IP_CACHE = {}
+_ACTOR_IP_CACHE_LOCK = threading.Lock()
 
 
 def is_public_ip_literal(ip_str: str) -> bool:
@@ -3350,9 +3368,13 @@ def is_public_ip_literal(ip_str: str) -> bool:
 
 def _servers_public_ip_select_expr(cur, alias: str = "s") -> str:
     """Return safe SELECT expression for servers.public_ip across migrated & minimal schemas."""
+    is_sqlite = hasattr(cur, "cursor") and isinstance(cur.cursor, sqlite3.Cursor)
+    if not is_sqlite and _SERVERS_PUBLIC_IP_COL_CACHE.get("pg") is True:
+        return f"{alias}.public_ip AS server_public_ip"
+
     has_col = False
     try:
-        if hasattr(cur, "cursor") and isinstance(cur.cursor, sqlite3.Cursor):
+        if is_sqlite:
             cur.execute("PRAGMA table_info(servers);")
             rows = cur.fetchall() or []
             has_col = any((r.get("name") if isinstance(r, dict) else r[1]) == "public_ip" for r in rows)
@@ -3361,6 +3383,8 @@ def _servers_public_ip_select_expr(cur, alias: str = "s") -> str:
                 "SELECT 1 FROM information_schema.columns WHERE table_name = 'servers' AND column_name = 'public_ip' LIMIT 1;"
             )
             has_col = bool(cur.fetchone())
+            if has_col:
+                _SERVERS_PUBLIC_IP_COL_CACHE["pg"] = True
     except Exception:
         has_col = False
     return f"{alias}.public_ip AS server_public_ip" if has_col else "NULL AS server_public_ip"
@@ -3389,11 +3413,28 @@ def update_server_public_ip(server_id: int, public_ip: str) -> bool:
         conn.close()
 
 
-def resolve_actor_recent_public_ip(actor: str, server_id: int = None) -> Optional[str]:
+def resolve_actor_recent_public_ip(actor: str, server_id: int = None, _memo: dict = None) -> Optional[str]:
     """Correlate a real human username's most recent verified public IP across SSH, Website SIEM, and SOC web logins."""
     clean_actor = str(actor or "").strip()
-    if clean_actor.lower() in _NON_HUMAN_USERNAMES:
+    actor_low = clean_actor.lower()
+    if actor_low in _NON_HUMAN_USERNAMES:
         return None
+
+    cache_key = (actor_low, int(server_id or 0))
+    if _memo is not None and cache_key in _memo:
+        return _memo[cache_key]
+
+    use_ttl_cache = (os.getenv("TESTING") != "1")
+    now_ts = time.time()
+    if use_ttl_cache:
+        with _ACTOR_IP_CACHE_LOCK:
+            cached = _ACTOR_PUBLIC_IP_CACHE.get(cache_key)
+            if cached and (now_ts - cached[0] < 30.0):
+                if _memo is not None:
+                    _memo[cache_key] = cached[1]
+                return cached[1]
+
+    resolved_ip = None
     conn = get_db_connection()
     if not conn:
         return None
@@ -3404,15 +3445,16 @@ def resolve_actor_recent_public_ip(actor: str, server_id: int = None) -> Optiona
                 cur.execute("""
                     SELECT server_id, ip_address
                     FROM login_history
-                    WHERE LOWER(username) = LOWER(%s)
+                    WHERE (username = %s OR LOWER(username) = LOWER(%s))
                       AND timestamp >= NOW() - INTERVAL '24 hours'
                     ORDER BY CASE WHEN server_id = %s THEN 0 ELSE 1 END, timestamp DESC
-                    LIMIT 25;
-                """, (clean_actor, server_id or -1))
+                    LIMIT 20;
+                """, (clean_actor, clean_actor, server_id or -1))
                 for r in (cur.fetchall() or []):
                     cand = (r.get("ip_address") if isinstance(r, dict) else r[1]) or ""
                     if is_public_ip_literal(cand):
-                        return cand.strip()
+                        resolved_ip = cand.strip()
+                        break
             except Exception:
                 try:
                     conn.rollback()
@@ -3420,52 +3462,68 @@ def resolve_actor_recent_public_ip(actor: str, server_id: int = None) -> Optiona
                     pass
 
             # 2. Recent Website SIEM public client IP seen for this same authenticated user (via X-Forwarded-For)
-            try:
-                cur.execute("""
-                    SELECT client_ip
-                    FROM app_events
-                    WHERE LOWER(COALESCE(user_name, '')) = LOWER(%s)
-                      AND client_ip IS NOT NULL
-                      AND event_time >= NOW() - INTERVAL '24 hours'
-                    ORDER BY event_time DESC
-                    LIMIT 20;
-                """, (clean_actor,))
-                for r in (cur.fetchall() or []):
-                    cand = (r.get("client_ip") if isinstance(r, dict) else r[0]) or ""
-                    if is_public_ip_literal(cand):
-                        return cand.strip()
-            except Exception:
+            if not resolved_ip:
                 try:
-                    conn.rollback()
+                    cur.execute("""
+                        SELECT client_ip
+                        FROM app_events
+                        WHERE user_name IS NOT NULL
+                          AND (user_name = %s OR LOWER(user_name) = LOWER(%s))
+                          AND client_ip IS NOT NULL
+                          AND event_time >= NOW() - INTERVAL '24 hours'
+                        ORDER BY event_time DESC
+                        LIMIT 20;
+                    """, (clean_actor, clean_actor))
+                    for r in (cur.fetchall() or []):
+                        cand = (r.get("client_ip") if isinstance(r, dict) else r[0]) or ""
+                        if is_public_ip_literal(cand):
+                            resolved_ip = cand.strip()
+                            break
                 except Exception:
-                    pass
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
 
             # 3. Recent SOC dashboard web authentication for this username (via X-Forwarded-For)
-            try:
-                cur.execute("""
-                    SELECT details
-                    FROM audit_logs
-                    WHERE LOWER(COALESCE(target, '')) = LOWER(%s)
-                      AND action IN ('LOGIN_SUCCESS', 'LOGIN_FAILED')
-                      AND created_at >= NOW() - INTERVAL '24 hours'
-                    ORDER BY created_at DESC
-                    LIMIT 15;
-                """, (clean_actor,))
-                for r in (cur.fetchall() or []):
-                    det = (r.get("details") if isinstance(r, dict) else r[0]) or ""
-                    for m_ip in re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', str(det)):
-                        if is_public_ip_literal(m_ip):
-                            return m_ip
-            except Exception:
+            if not resolved_ip:
                 try:
-                    conn.rollback()
+                    cur.execute("""
+                        SELECT details
+                        FROM audit_logs
+                        WHERE action IN ('LOGIN_SUCCESS', 'LOGIN_FAILED')
+                          AND created_at >= NOW() - INTERVAL '24 hours'
+                          AND target IS NOT NULL
+                          AND (target = %s OR LOWER(target) = LOWER(%s))
+                        ORDER BY created_at DESC
+                        LIMIT 15;
+                    """, (clean_actor, clean_actor))
+                    for r in (cur.fetchall() or []):
+                        det = (r.get("details") if isinstance(r, dict) else r[0]) or ""
+                        for m_ip in re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', str(det)):
+                            if is_public_ip_literal(m_ip):
+                                resolved_ip = m_ip
+                                break
+                        if resolved_ip:
+                            break
                 except Exception:
-                    pass
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
     except Exception:
         pass
     finally:
         conn.close()
-    return None
+
+    if _memo is not None:
+        _memo[cache_key] = resolved_ip
+    if use_ttl_cache:
+        with _ACTOR_IP_CACHE_LOCK:
+            if len(_ACTOR_PUBLIC_IP_CACHE) > 5000:
+                _ACTOR_PUBLIC_IP_CACHE.clear()
+            _ACTOR_PUBLIC_IP_CACHE[cache_key] = (now_ts, resolved_ip)
+    return resolved_ip
 
 
 def save_agent_data(server_id: int, data: dict):
@@ -3855,99 +3913,187 @@ def get_servers(project_id=None):
                 except Exception:
                     pass
             sql_clause, params = _build_pid_filter("s.project_id", project_id)
-            where_parts = []
-            if sql_clause:
-                where_parts.append(sql_clause[5:])
-            where_parts.append("""
-                (
-                    s.status = 'online' 
-                    OR s.approved_by IS NOT NULL
-                    OR s.approved_at IS NOT NULL
-                    OR EXISTS (
-                        SELECT 1 FROM approvals a2 
-                        WHERE (LOWER(a2.hostname) = LOWER(s.hostname) OR LOWER(a2.hostname) = LOWER(s.name) OR a2.ip_address = s.ip OR a2.ip_address = s.ip_address) 
-                        AND a2.status = 'approved'
-                    )
-                    OR NOT EXISTS (
-                        SELECT 1 FROM approvals a 
-                        WHERE (LOWER(a.hostname) = LOWER(s.hostname) OR LOWER(a.hostname) = LOWER(s.name) OR a.ip_address = s.ip OR a.ip_address = s.ip_address) 
-                        AND a.status = 'pending'
+            where_sql = f"WHERE {sql_clause[5:]}" if sql_clause else ""
+            cur.execute(f"""
+                SELECT s.*, p.name as project_name
+                FROM servers s
+                LEFT JOIN projects p ON s.project_id = p.id
+                {where_sql}
+                ORDER BY s.id ASC;
+            """, params)
+            server_rows = cur.fetchall() or []
+            if not server_rows:
+                return []
+
+            approved_hosts, approved_ips = set(), set()
+            pending_hosts, pending_ips = set(), set()
+            try:
+                cur.execute("SELECT LOWER(COALESCE(hostname,'')) AS h, COALESCE(ip_address,'') AS ip, LOWER(COALESCE(status,'')) AS st FROM approvals WHERE LOWER(COALESCE(status,'')) IN ('approved', 'pending');")
+                for ar in (cur.fetchall() or []):
+                    h = (ar.get("h") if isinstance(ar, dict) else ar[0]) or ""
+                    ip_v = (ar.get("ip") if isinstance(ar, dict) else ar[1]) or ""
+                    st_v = (ar.get("st") if isinstance(ar, dict) else ar[2]) or ""
+                    if st_v == "approved":
+                        if h: approved_hosts.add(h)
+                        if ip_v: approved_ips.add(ip_v)
+                    elif st_v == "pending":
+                        if h: pending_hosts.add(h)
+                        if ip_v: pending_ips.add(ip_v)
+            except Exception:
+                try:
+                    if hasattr(conn, "rollback"): conn.rollback()
+                except Exception:
+                    pass
+
+            linked_map = {}
+            try:
+                cur.execute("SELECT current_server_id, linked_server_id FROM server_identity_links;")
+                for lr in (cur.fetchall() or []):
+                    c_id = lr.get("current_server_id") if isinstance(lr, dict) else lr[0]
+                    l_id = lr.get("linked_server_id") if isinstance(lr, dict) else lr[1]
+                    if c_id is not None and l_id is not None:
+                        linked_map.setdefault(int(c_id), set()).add(int(l_id))
+            except Exception:
+                try:
+                    if hasattr(conn, "rollback"): conn.rollback()
+                except Exception:
+                    pass
+
+            inc_by_sid = {}
+            try:
+                cur.execute("""
+                    SELECT server_id,
+                           COUNT(*) AS total_any,
+                           SUM(CASE WHEN status NOT IN ('closed', 'resolved') THEN 1 ELSE 0 END) AS open_cnt,
+                           SUM(CASE WHEN status NOT IN ('closed', 'resolved') AND LOWER(COALESCE(severity,'')) = 'critical' THEN 1 ELSE 0 END) AS crit_cnt,
+                           SUM(CASE WHEN status NOT IN ('closed', 'resolved') AND LOWER(COALESCE(severity,'')) IN ('warning', 'high', 'medium') THEN 1 ELSE 0 END) AS warn_cnt
+                    FROM incidents
+                    WHERE server_id IS NOT NULL
+                    GROUP BY server_id;
+                """)
+                for ir in (cur.fetchall() or []):
+                    sid_k = ir.get("server_id") if isinstance(ir, dict) else ir[0]
+                    if sid_k is not None:
+                        inc_by_sid[int(sid_k)] = {
+                            "total_any": int((ir.get("total_any") if isinstance(ir, dict) else ir[1]) or 0),
+                            "open_cnt": int((ir.get("open_cnt") if isinstance(ir, dict) else ir[2]) or 0),
+                            "crit_cnt": int((ir.get("crit_cnt") if isinstance(ir, dict) else ir[3]) or 0),
+                            "warn_cnt": int((ir.get("warn_cnt") if isinstance(ir, dict) else ir[4]) or 0),
+                        }
+            except Exception:
+                try:
+                    if hasattr(conn, "rollback"): conn.rollback()
+                except Exception:
+                    pass
+
+            al_by_sid = {}
+            try:
+                cur.execute("""
+                    SELECT server_id,
+                           COUNT(*) AS open_cnt,
+                           SUM(CASE WHEN LOWER(COALESCE(severity,'')) = 'critical' THEN 1 ELSE 0 END) AS crit_cnt,
+                           SUM(CASE WHEN LOWER(COALESCE(severity,'')) IN ('warning', 'high', 'medium') THEN 1 ELSE 0 END) AS warn_cnt
+                    FROM alerts
+                    WHERE server_id IS NOT NULL
+                      AND is_resolved IS NOT TRUE
+                      AND status NOT IN ('closed', 'resolved')
+                    GROUP BY server_id;
+                """)
+                for ar in (cur.fetchall() or []):
+                    sid_k = ar.get("server_id") if isinstance(ar, dict) else ar[0]
+                    if sid_k is not None:
+                        al_by_sid[int(sid_k)] = {
+                            "open_cnt": int((ar.get("open_cnt") if isinstance(ar, dict) else ar[1]) or 0),
+                            "crit_cnt": int((ar.get("crit_cnt") if isinstance(ar, dict) else ar[2]) or 0),
+                            "warn_cnt": int((ar.get("warn_cnt") if isinstance(ar, dict) else ar[3]) or 0),
+                        }
+            except Exception:
+                try:
+                    if hasattr(conn, "rollback"): conn.rollback()
+                except Exception:
+                    pass
+
+            comp_by_sid = {}
+            comp_by_ip = {}
+            try:
+                cur.execute("""
+                    SELECT ac.id, ac.role, ac.node_name, ac.node_ip, ac.linked_server_id, app.name AS app_name
+                    FROM application_components ac
+                    LEFT JOIN applications app ON ac.application_id = app.id
+                    WHERE ac.enabled = TRUE;
+                """)
+                for cr in (cur.fetchall() or []):
+                    c_dict = {
+                        "id": cr.get("id") if isinstance(cr, dict) else cr[0],
+                        "role": cr.get("role") if isinstance(cr, dict) else cr[1],
+                        "node_name": cr.get("node_name") if isinstance(cr, dict) else cr[2],
+                        "app_name": cr.get("app_name") if isinstance(cr, dict) else cr[5],
+                    }
+                    lsid = cr.get("linked_server_id") if isinstance(cr, dict) else cr[4]
+                    nip = (cr.get("node_ip") if isinstance(cr, dict) else cr[3]) or ""
+                    if lsid is not None:
+                        comp_by_sid.setdefault(int(lsid), []).append(c_dict)
+                    if nip:
+                        comp_by_ip.setdefault(nip, []).append(c_dict)
+            except Exception:
+                try:
+                    if hasattr(conn, "rollback"): conn.rollback()
+                except Exception:
+                    pass
+
+            ret = []
+            for r in server_rows:
+                d = dict(r)
+                s_host_low = str(d.get("hostname") or "").lower()
+                s_name_low = str(d.get("name") or "").lower()
+                s_ip = str(d.get("ip") or "")
+                s_ip_addr = str(d.get("ip_address") or "")
+
+                is_visible = (
+                    d.get("status") == "online"
+                    or d.get("approved_by") is not None
+                    or d.get("approved_at") is not None
+                    or (s_host_low and s_host_low in approved_hosts)
+                    or (s_name_low and s_name_low in approved_hosts)
+                    or (s_ip and s_ip in approved_ips)
+                    or (s_ip_addr and s_ip_addr in approved_ips)
+                    or not (
+                        (s_host_low and s_host_low in pending_hosts)
+                        or (s_name_low and s_name_low in pending_hosts)
+                        or (s_ip and s_ip in pending_ips)
+                        or (s_ip_addr and s_ip_addr in pending_ips)
                     )
                 )
-            """)
-            where_sql = "WHERE " + " AND ".join(where_parts)
-            query = f"""
-                SELECT s.*, 
-                       p.name as project_name,
-                       (SELECT CASE 
-                           WHEN EXISTS (SELECT 1 FROM incidents i WHERE (i.server_id = s.id OR i.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id))) THEN 
-                               (SELECT COUNT(*) FROM incidents i 
-                                WHERE (i.server_id = s.id OR i.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id)) 
-                                  AND i.status NOT IN ('closed', 'resolved'))
-                           ELSE 
-                               (SELECT COUNT(*) FROM alerts a 
-                                WHERE (a.server_id = s.id OR a.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id)) 
-                                  AND a.is_resolved IS NOT TRUE 
-                                  AND a.status NOT IN ('closed', 'resolved'))
-                       END) as alert_count,
-                       (SELECT CASE 
-                           WHEN EXISTS (SELECT 1 FROM incidents i WHERE (i.server_id = s.id OR i.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id))) THEN 
-                               (SELECT COUNT(*) FROM incidents i 
-                                WHERE (i.server_id = s.id OR i.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id)) 
-                                  AND i.status NOT IN ('closed', 'resolved') 
-                                  AND LOWER(i.severity) = 'critical')
-                           ELSE 
-                               (SELECT COUNT(*) FROM alerts a 
-                                WHERE (a.server_id = s.id OR a.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id)) 
-                                  AND a.is_resolved IS NOT TRUE 
-                                  AND a.status NOT IN ('closed', 'resolved') 
-                                  AND LOWER(a.severity) = 'critical')
-                       END) as critical_alert_count,
-                       (SELECT CASE 
-                           WHEN EXISTS (SELECT 1 FROM incidents i WHERE (i.server_id = s.id OR i.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id))) THEN 
-                               (SELECT COUNT(*) FROM incidents i 
-                                WHERE (i.server_id = s.id OR i.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id)) 
-                                  AND i.status NOT IN ('closed', 'resolved') 
-                                  AND LOWER(i.severity) IN ('warning', 'high', 'medium'))
-                           ELSE 
-                               (SELECT COUNT(*) FROM alerts a 
-                                WHERE (a.server_id = s.id OR a.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id)) 
-                                  AND a.is_resolved IS NOT TRUE 
-                                  AND a.status NOT IN ('closed', 'resolved') 
-                                  AND (LOWER(a.severity) IN ('warning', 'high', 'medium')))
-                       END) as trouble_alert_count,
-                       (SELECT CASE 
-                           WHEN EXISTS (SELECT 1 FROM incidents i WHERE (i.server_id = s.id OR i.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id))) THEN 
-                               (CASE 
-                                   WHEN EXISTS (SELECT 1 FROM incidents i WHERE (i.server_id = s.id OR i.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id)) AND i.status NOT IN ('closed', 'resolved') AND LOWER(i.severity) = 'critical') THEN 'critical'
-                                   WHEN EXISTS (SELECT 1 FROM incidents i WHERE (i.server_id = s.id OR i.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id)) AND i.status NOT IN ('closed', 'resolved') AND LOWER(i.severity) IN ('warning', 'high', 'medium')) THEN 'warning'
-                                   ELSE 'info'
-                               END)
-                           ELSE 
-                               (CASE 
-                                   WHEN EXISTS (SELECT 1 FROM alerts a WHERE (a.server_id = s.id OR a.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id)) AND a.is_resolved IS NOT TRUE AND a.status NOT IN ('closed', 'resolved') AND LOWER(a.severity) = 'critical') THEN 'critical'
-                                   WHEN EXISTS (SELECT 1 FROM alerts a WHERE (a.server_id = s.id OR a.server_id IN (SELECT linked_server_id FROM server_identity_links WHERE current_server_id = s.id)) AND a.is_resolved IS NOT TRUE AND a.status NOT IN ('closed', 'resolved') AND (LOWER(a.severity) IN ('warning', 'high', 'medium'))) THEN 'warning'
-                                   ELSE 'info'
-                               END)
-                       END) as computed_severity,
-                       (SELECT json_agg(json_build_object('id', ac.id, 'role', ac.role, 'node_name', ac.node_name, 'app_name', app.name))
-                        FROM application_components ac
-                        LEFT JOIN applications app ON ac.application_id = app.id
-                        WHERE (ac.linked_server_id = s.id OR ac.node_ip = s.ip OR ac.node_ip = s.ip_address)
-                          AND ac.enabled = TRUE
-                       ) as app_components
-                FROM servers s 
-                LEFT JOIN projects p ON s.project_id = p.id
-                {where_sql} 
-                ORDER BY s.id ASC;
-            """
-            cur.execute(query, params)
-            results = cur.fetchall()
-            ret = []
-            for r in results:
-                d = dict(r)
+                if not is_visible:
+                    continue
+
+                sid_val = int(d["id"])
+                all_ids = {sid_val} | linked_map.get(sid_val, set())
+                has_any_inc = any(inc_by_sid.get(k, {}).get("total_any", 0) > 0 for k in all_ids)
+                if has_any_inc:
+                    alert_cnt = sum(inc_by_sid.get(k, {}).get("open_cnt", 0) for k in all_ids)
+                    crit_cnt = sum(inc_by_sid.get(k, {}).get("crit_cnt", 0) for k in all_ids)
+                    warn_cnt = sum(inc_by_sid.get(k, {}).get("warn_cnt", 0) for k in all_ids)
+                else:
+                    alert_cnt = sum(al_by_sid.get(k, {}).get("open_cnt", 0) for k in all_ids)
+                    crit_cnt = sum(al_by_sid.get(k, {}).get("crit_cnt", 0) for k in all_ids)
+                    warn_cnt = sum(al_by_sid.get(k, {}).get("warn_cnt", 0) for k in all_ids)
+
+                comp_seen = set()
+                comps_out = []
+                for c_item in (comp_by_sid.get(sid_val, []) + (comp_by_ip.get(s_ip, []) if s_ip else []) + (comp_by_ip.get(s_ip_addr, []) if s_ip_addr else [])):
+                    if c_item["id"] not in comp_seen:
+                        comp_seen.add(c_item["id"])
+                        comps_out.append(c_item)
+
+                comp_sev = "critical" if crit_cnt > 0 else ("warning" if warn_cnt > 0 else "info")
+                d['alert_count'] = alert_cnt
+                d['critical_alert_count'] = crit_cnt
+                d['trouble_alert_count'] = warn_cnt
+                d['computed_severity'] = comp_sev
+                d['app_components'] = comps_out if comps_out else None
                 d['project_name'] = d.get('project_name') or 'Unassigned'
-                d['severity'] = d.get('computed_severity', 'info')
+                d['severity'] = comp_sev
                 # Strict security: A record with no approved_by must never display as UP/approved
                 if not d.get('approved_by'):
                     if d.get('status') == 'online':
@@ -6326,6 +6472,49 @@ def release_malware_scan_slot(server_id: int):
     finally:
         conn.close()
 
+_STALE_SCAN_REAP_LOCK = threading.Lock()
+_LAST_STALE_SCAN_REAP_TS = 0.0
+
+def _reap_stale_in_progress_scans_throttled(cur, conn):
+    """Expire stale in_progress scans at most once per 60s to avoid concurrent GET lock contention."""
+    global _LAST_STALE_SCAN_REAP_TS
+    now_ts = time.time()
+    if now_ts - _LAST_STALE_SCAN_REAP_TS < 60.0:
+        return
+    if not _STALE_SCAN_REAP_LOCK.acquire(blocking=False):
+        return
+    try:
+        if time.time() - _LAST_STALE_SCAN_REAP_TS < 60.0:
+            return
+        _LAST_STALE_SCAN_REAP_TS = time.time()
+        try:
+            cur.execute("""
+                UPDATE file_scans
+                SET status = 'timeout', completed_at = CURRENT_TIMESTAMP
+                WHERE status = 'in_progress'
+                  AND (
+                      started_at < NOW() - INTERVAL '7200 seconds'
+                      OR (
+                          started_at < NOW() - INTERVAL '600 seconds'
+                          AND EXISTS (
+                              SELECT 1 FROM servers s
+                              WHERE s.id = file_scans.server_id
+                                AND (s.last_seen < NOW() - INTERVAL '5 minutes' OR s.status = 'OFFLINE')
+                          )
+                      )
+                  );
+            """)
+            if hasattr(conn, 'commit'):
+                conn.commit()
+        except Exception:
+            try:
+                if hasattr(conn, 'rollback'): conn.rollback()
+            except Exception:
+                pass
+    finally:
+        _STALE_SCAN_REAP_LOCK.release()
+
+
 def get_latest_file_scans(project_id=None, server_id=None, limit=50):
     """
     Fetches latest file scans filtered by optional project_id and server_id.
@@ -6355,26 +6544,7 @@ def get_latest_file_scans(project_id=None, server_id=None, limit=50):
         params.append(limit)
         
         with conn.cursor() as cur:
-            # Auto-expire stale in_progress scans (allow up to 2 hours for massive cold scans, or 10 min if server is offline)
-            try:
-                cur.execute("""
-                    UPDATE file_scans fs
-                    SET status = 'timeout', completed_at = CURRENT_TIMESTAMP
-                    WHERE fs.status = 'in_progress'
-                      AND (
-                          fs.started_at < NOW() - INTERVAL '7200 seconds'
-                          OR (
-                              fs.started_at < NOW() - INTERVAL '600 seconds'
-                              AND EXISTS (
-                                  SELECT 1 FROM servers s
-                                  WHERE s.id = fs.server_id
-                                    AND (s.last_seen < NOW() - INTERVAL '5 minutes' OR s.status = 'OFFLINE')
-                              )
-                          )
-                      );
-                """)
-                if hasattr(conn, 'commit'): conn.commit()
-            except Exception: pass
+            _reap_stale_in_progress_scans_throttled(cur, conn)
 
             cur.execute(f"""
                 SELECT fs.id, fs.server_id, fs.project_id, fs.trigger_type, fs.status,
@@ -6551,46 +6721,40 @@ def get_malware_defense_summary(project_id=None, server_id=None):
         }
 
         with conn.cursor() as cur:
-            # Auto-expire stale in_progress scans (allow up to 2 hours for massive cold scans, or 10 min if server is offline)
-            try:
-                cur.execute("""
-                    UPDATE file_scans fs
-                    SET status = 'timeout', completed_at = CURRENT_TIMESTAMP
-                    WHERE fs.status = 'in_progress'
-                      AND (
-                          fs.started_at < NOW() - INTERVAL '7200 seconds'
-                          OR (
-                              fs.started_at < NOW() - INTERVAL '600 seconds'
-                              AND EXISTS (
-                                  SELECT 1 FROM servers s
-                                  WHERE s.id = fs.server_id
-                                    AND (s.last_seen < NOW() - INTERVAL '5 minutes' OR s.status = 'OFFLINE')
-                              )
-                          )
-                      );
-                """)
-                if hasattr(conn, 'commit'): conn.commit()
-            except Exception: pass
+            _reap_stale_in_progress_scans_throttled(cur, conn)
 
-            # 1. Scans aggregate
+            # 1. Single consolidated file_scans aggregate (eliminates 3 extra full-table passes)
             if p_filter_scan:
                 cur.execute(f"""
-                    SELECT COUNT(*) as total_scans,
-                           COALESCE(SUM(total_files_scanned), 0) as total_files_scanned
+                    SELECT COUNT(*) AS total_scans,
+                           COALESCE(SUM(fs.total_files_scanned), 0) AS total_files_scanned,
+                           COALESCE(SUM(fs.threats_found), 0) AS total_threats_found,
+                           MAX(fs.started_at) AS last_scan_at,
+                           COALESCE(SUM(CASE WHEN fs.status = 'in_progress' THEN 1 ELSE 0 END), 0) AS in_prog_cnt
                     FROM file_scans fs
                     LEFT JOIN servers s ON fs.server_id = s.id
                     {p_filter_scan};
                 """, params_scan)
             else:
                 cur.execute("""
-                    SELECT COUNT(*) as total_scans,
-                           COALESCE(SUM(total_files_scanned), 0) as total_files_scanned
+                    SELECT COUNT(*) AS total_scans,
+                           COALESCE(SUM(total_files_scanned), 0) AS total_files_scanned,
+                           COALESCE(SUM(threats_found), 0) AS total_threats_found,
+                           MAX(started_at) AS last_scan_at,
+                           COALESCE(SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END), 0) AS in_prog_cnt
                     FROM file_scans fs;
                 """)
             row = cur.fetchone()
+            scans_tf = 0
+            in_prog_cnt = 0
             if row:
-                summary['total_scans'] = int(row['total_scans'] if isinstance(row, dict) else row[0])
-                summary['total_files_scanned'] = int(row['total_files_scanned'] if isinstance(row, dict) else row[1])
+                summary['total_scans'] = int((row['total_scans'] if isinstance(row, dict) else row[0]) or 0)
+                summary['total_files_scanned'] = int((row['total_files_scanned'] if isinstance(row, dict) else row[1]) or 0)
+                scans_tf = int((row['total_threats_found'] if isinstance(row, dict) else row[2]) or 0)
+                last_dt = row['last_scan_at'] if isinstance(row, dict) else row[3]
+                if last_dt is not None:
+                    summary['last_scan_at'] = str(last_dt)
+                in_prog_cnt = int((row['in_prog_cnt'] if isinstance(row, dict) else row[4]) or 0)
 
             # 2. Findings counts by status
             if p_filter_res:
@@ -6621,52 +6785,11 @@ def get_malware_defense_summary(project_id=None, server_id=None):
                     summary['active_threats'] += cnt
 
             if len(rows) == 0 and summary['quarantined_count'] == 0 and summary['deleted_count'] == 0 and summary['whitelisted_count'] == 0:
-                if p_filter_scan:
-                    cur.execute(f"""
-                        SELECT COALESCE(SUM(threats_found), 0) as tf
-                        FROM file_scans fs
-                        LEFT JOIN servers s ON fs.server_id = s.id
-                        {p_filter_scan};
-                    """, params_scan)
-                else:
-                    cur.execute("SELECT COALESCE(SUM(threats_found), 0) as tf FROM file_scans fs;")
-                tf_row = cur.fetchone()
-                if tf_row:
-                    summary['active_threats'] = int(tf_row['tf'] if isinstance(tf_row, dict) else tf_row[0])
+                summary['active_threats'] = scans_tf
 
-            # 3. Last scan timestamp
-            if p_filter_scan:
-                cur.execute(f"""
-                    SELECT fs.started_at, fs.status
-                    FROM file_scans fs
-                    LEFT JOIN servers s ON fs.server_id = s.id
-                    {p_filter_scan}
-                    ORDER BY fs.started_at DESC LIMIT 1;
-                """, params_scan)
-            else:
-                cur.execute("""
-                    SELECT started_at, status
-                    FROM file_scans
-                    ORDER BY started_at DESC LIMIT 1;
-                """)
-            l_row = cur.fetchone()
-            if l_row:
-                summary['last_scan_at'] = str(l_row['started_at'] if isinstance(l_row, dict) else l_row[0])
-                last_st = l_row['status'] if isinstance(l_row, dict) else l_row[1]
-                if last_st == 'in_progress':
-                    summary['overall_status'] = 'Scanning'
-
-            # Also check if any scan in fleet is currently in_progress
-            try:
-                cur.execute("SELECT COUNT(*) as in_prog_cnt FROM file_scans WHERE status = 'in_progress';")
-                ip_row = cur.fetchone()
-                ip_cnt = (ip_row.get('in_prog_cnt') if isinstance(ip_row, dict) else ip_row[0]) if ip_row else 0
-                if ip_cnt > 0:
-                    summary['overall_status'] = 'Scanning'
-            except Exception:
-                pass
-
-            if summary['active_threats'] > 0 and summary['overall_status'] != 'Scanning':
+            if in_prog_cnt > 0:
+                summary['overall_status'] = 'Scanning'
+            elif summary['active_threats'] > 0:
                 summary['overall_status'] = 'Threats Detected'
 
         return summary
@@ -8428,25 +8551,7 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
         with conn.cursor() as cur:
             # 1. Website SIEM active open CRITICAL incidents (app_incidents)
             app_details_map = {}
-            try:
-                cur.execute("""
-                    SELECT application_id, client_ip, event_type, url_path, node, status_code, event_time
-                    FROM app_events
-                    WHERE LOWER(COALESCE(severity, '')) = 'critical'
-                      AND LOWER(COALESCE(status, 'open')) IN ('open', 'investigating', 'active', '')
-                    ORDER BY event_time DESC
-                    LIMIT %s;
-                """, (cap * 2,))
-                for ev in (cur.fetchall() or []):
-                    k = (ev.get("application_id"), str(ev.get("client_ip") or "").strip())
-                    if k not in app_details_map:
-                        app_details_map[k] = ev
-            except Exception:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-
+            raw_app_inc_rows = []
             try:
                 app_pid_sql, app_pid_params = _build_pid_filter("a.project_id", project_id)
                 cur.execute(f"""
@@ -8464,23 +8569,50 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
                     ORDER BY COALESCE(ai.last_event_at, ai.first_event_at) DESC
                     LIMIT %s;
                 """, tuple(app_pid_params + [cap]))
-                for row in (cur.fetchall() or []):
-                    rec = dict(row)
-                    det = app_details_map.get((rec.get("application_id"), str(rec.get("client_ip") or "").strip())) or {}
-                    rec["source_category"] = "web"
-                    rec["alert_type"] = det.get("event_type") or "WEB_CRITICAL_INCIDENT"
-                    rec["url_path"] = det.get("url_path") or ""
-                    rec["node"] = det.get("node") or ""
-                    rec["status_code"] = det.get("status_code")
-                    rec["event_time"] = rec.get("last_event_at") or rec.get("first_event_at")
-                    rec["first_seen"] = rec.get("first_event_at")
-                    rec["occurrences"] = rec.get("events_count") or 1
-                    web_items.append(rec)
+                raw_app_inc_rows = cur.fetchall() or []
             except Exception:
                 try:
                     conn.rollback()
                 except Exception:
                     pass
+
+            if raw_app_inc_rows:
+                app_ids_needed = list({int(r.get("application_id")) for r in raw_app_inc_rows if r.get("application_id") is not None})
+                if app_ids_needed:
+                    try:
+                        placeholders = ",".join(["%s"] * len(app_ids_needed))
+                        cur.execute(f"""
+                            SELECT application_id, client_ip, event_type, url_path, node, status_code, event_time
+                            FROM app_events
+                            WHERE application_id IN ({placeholders})
+                              AND severity = 'critical'
+                              AND event_time >= NOW() - INTERVAL '7 days'
+                              AND (status IS NULL OR status IN ('open', 'investigating', 'active', ''))
+                            ORDER BY event_time DESC
+                            LIMIT %s;
+                        """, tuple(app_ids_needed + [cap * 2]))
+                        for ev in (cur.fetchall() or []):
+                            k = (ev.get("application_id"), str(ev.get("client_ip") or "").strip())
+                            if k not in app_details_map:
+                                app_details_map[k] = ev
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+
+            for row in raw_app_inc_rows:
+                rec = dict(row)
+                det = app_details_map.get((rec.get("application_id"), str(rec.get("client_ip") or "").strip())) or {}
+                rec["source_category"] = "web"
+                rec["alert_type"] = det.get("event_type") or "WEB_CRITICAL_INCIDENT"
+                rec["url_path"] = det.get("url_path") or ""
+                rec["node"] = det.get("node") or ""
+                rec["status_code"] = det.get("status_code")
+                rec["event_time"] = rec.get("last_event_at") or rec.get("first_event_at")
+                rec["first_seen"] = rec.get("first_event_at")
+                rec["occurrences"] = rec.get("events_count") or 1
+                web_items.append(rec)
 
             # 2. Server SIEM active open CRITICAL incidents
             srv_pid_sql, srv_pid_params = _build_pid_filter("s.project_id", project_id)
@@ -9305,6 +9437,7 @@ def push_log_entries(config_id=None, server_id=None, lines=None):
                 # Redundant DDL and full-table UPDATEs have been removed for high-throughput ingestion.
                 # Inbound logs are already classified via classify_log_entry.
 
+                db_inserted_lines = 0
                 for line in lines:
                     # Support both plain strings and structured dicts from the agent
                     if isinstance(line, dict) and 'line' in line:
@@ -9341,9 +9474,6 @@ def push_log_entries(config_id=None, server_id=None, lines=None):
                                     hostname=srv_host
                                 )
                                 saved += 1
-                                try:
-                                    cur.execute("UPDATE servers SET last_seen = NOW(), status = 'online' WHERE id = %s;", (server_id,))
-                                except Exception: pass
                                 continue
                         
                             if s3_archiver.is_repetitive_app_warning(line_str, row_source, row_log_type):
@@ -9356,9 +9486,6 @@ def push_log_entries(config_id=None, server_id=None, lines=None):
                                     hostname=srv_host
                                 )
                                 saved += 1
-                                try:
-                                    cur.execute("UPDATE servers SET last_seen = NOW(), status = 'online' WHERE id = %s;", (server_id,))
-                                except Exception: pass
                                 continue
                         except Exception as s3_filter_err:
                             logger.debug(f"Direct S3 filter error: {s3_filter_err}")
@@ -9367,15 +9494,17 @@ def push_log_entries(config_id=None, server_id=None, lines=None):
                         VALUES (%s, %s, %s, %s, %s, %s, NOW());
                     """, (config_id, server_id, level, row_source, row_log_type, line_str))
                     saved += 1
+                    db_inserted_lines += 1
 
-                    # Touch server status on log push
-                    if server_id:
-                        try:
-                            cur.execute("UPDATE servers SET last_seen = NOW(), status = 'online' WHERE id = %s;", (server_id,))
-                        except Exception: pass
+                # Touch server status ONCE per batch instead of locking server row on every log line
+                if server_id and saved > 0:
+                    try:
+                        cur.execute("UPDATE servers SET last_seen = NOW(), status = 'online' WHERE id = %s;", (server_id,))
+                    except Exception:
+                        pass
 
-                # Bulk evict logs beyond the 500-line hot cap per file directly into the S3 eviction queue
-                if server_id:
+                # Bulk evict logs beyond the 500-line hot cap per file only when DB rows were inserted
+                if server_id and db_inserted_lines > 0:
                     try:
                         cur.execute("""
                             WITH ranked AS (
@@ -12153,6 +12282,79 @@ def record_audit_event_ingested(server_id: int, audit_serial: any, audit_epoch: 
         return False
     finally:
         conn.close()
+
+
+def filter_and_mark_audit_events_ingested(server_id: int, raw_audit: list) -> list:
+    """Batch-deduplicate and record audit_ingestion_log keys in one DB connection."""
+    if not server_id or not raw_audit:
+        return list(raw_audit or [])
+    keyed = []
+    out = []
+    for ae in raw_audit:
+        s_num = ae.get("serial")
+        e_num = ae.get("epoch")
+        if s_num and e_num:
+            keyed.append((str(s_num), str(e_num), ae))
+        else:
+            out.append(ae)
+    if not keyed:
+        return out
+
+    conn = get_db_connection()
+    if not conn:
+        return list(raw_audit)
+    try:
+        serials = list({k[0] for k in keyed})
+        existing_keys = set()
+        with conn.cursor() as cur:
+            placeholders = ",".join(["%s"] * len(serials))
+            try:
+                cur.execute(
+                    f"SELECT audit_serial, audit_epoch FROM audit_ingestion_log WHERE server_id = %s AND audit_serial IN ({placeholders});",
+                    tuple([server_id] + serials),
+                )
+                for row in (cur.fetchall() or []):
+                    rs = row.get("audit_serial") if isinstance(row, dict) else row[0]
+                    re_ = row.get("audit_epoch") if isinstance(row, dict) else row[1]
+                    existing_keys.add((str(rs), str(re_)))
+            except Exception:
+                try:
+                    if hasattr(conn, "rollback"): conn.rollback()
+                except Exception:
+                    pass
+
+            seen_batch = set()
+            for s_str, e_str, ae in keyed:
+                k = (s_str, e_str)
+                if k in existing_keys or k in seen_batch:
+                    continue
+                seen_batch.add(k)
+                out.append(ae)
+                try:
+                    cur.execute(
+                        "INSERT INTO audit_ingestion_log (server_id, audit_serial, audit_epoch, ingested_at) VALUES (%s, %s, %s, CURRENT_TIMESTAMP) ON CONFLICT (server_id, audit_serial, audit_epoch) DO NOTHING;",
+                        (server_id, s_str, e_str),
+                    )
+                except Exception:
+                    try:
+                        if hasattr(conn, "rollback"): conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        cur.execute(
+                            "INSERT OR IGNORE INTO audit_ingestion_log (server_id, audit_serial, audit_epoch, ingested_at) VALUES (%s, %s, %s, CURRENT_TIMESTAMP);",
+                            (server_id, s_str, e_str),
+                        )
+                    except Exception:
+                        pass
+            if hasattr(conn, "commit"):
+                conn.commit()
+    except Exception as e:
+        logger.debug(f"filter_and_mark_audit_events_ingested error: {e}")
+        return list(raw_audit)
+    finally:
+        conn.close()
+    return out
 
 def record_raw_audit_events(server_id_or_events, events: list = None) -> int:
     """Bulk insert raw audit records for forensic replay and 90-day retention.

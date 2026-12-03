@@ -190,8 +190,10 @@ def init_app_siem_schema(conn):
                 CREATE INDEX IF NOT EXISTS idx_app_events_session ON app_events (application_id, session_hash, event_time DESC);
                 CREATE INDEX IF NOT EXISTS idx_app_events_type ON app_events (application_id, event_type, event_time DESC);
                 CREATE INDEX IF NOT EXISTS idx_app_events_sev ON app_events (application_id, severity, event_time DESC);
+                CREATE INDEX IF NOT EXISTS idx_app_events_comp_time ON app_events (component_id, event_time DESC);
                 CREATE INDEX IF NOT EXISTS idx_app_events_dedup ON app_events (dedup_key);
                 CREATE INDEX IF NOT EXISTS idx_app_events_status ON app_events (application_id, status);
+                CREATE INDEX IF NOT EXISTS idx_app_incidents_app_stat ON app_incidents (application_id, status, severity);
             """)
             conn.commit()
         except Exception:
@@ -728,27 +730,30 @@ def get_applications(conn, project_id=None, status_filter=None):
                 ) as high_incidents,
                 0 as open_security_events,
                 0 as critical_security_events,
-                (
-                    SELECT COALESCE(ROUND(COUNT(*)::numeric / 5.0, 0), 0)
-                    FROM app_events ev
-                    WHERE ev.application_id = a.id AND ev.event_time >= NOW() - INTERVAL '5 minutes'
-                ) as events_per_min
+                COALESCE(ROUND(ev_stats.ev_cnt::numeric / 5.0, 0), 0) as events_per_min
             FROM applications a
             LEFT JOIN projects p ON a.project_id = p.id
             LEFT JOIN application_components c ON a.id = c.application_id AND c.enabled = TRUE
+            LEFT JOIN (
+                SELECT application_id, COUNT(*) AS ev_cnt
+                FROM app_events
+                WHERE event_time >= NOW() - INTERVAL '5 minutes'
+                GROUP BY application_id
+            ) ev_stats ON ev_stats.application_id = a.id
             WHERE {" AND ".join(where_clauses)}
-            GROUP BY a.id, p.name
+            GROUP BY a.id, p.name, ev_stats.ev_cnt
             ORDER BY a.name ASC;
         """
         try:
-            try:
-                cur.execute("SET LOCAL statement_timeout = '4000ms';")
-            except Exception:
-                pass
             cur.execute(sql, tuple(params))
             rows = cur.fetchall()
         except Exception as ex_fetch:
             logger.warning(f"Fast get_applications fallback triggered: {ex_fetch}")
+            try:
+                if hasattr(conn, "rollback"):
+                    conn.rollback()
+            except Exception:
+                pass
             try:
                 cur.execute(f"SELECT a.*, p.name as project_name FROM applications a LEFT JOIN projects p ON a.project_id = p.id WHERE {' AND '.join(where_clauses)} ORDER BY a.name ASC;", tuple(params))
                 rows = cur.fetchall()
@@ -879,10 +884,9 @@ def get_application_by_id(conn, app_id: int):
                        FROM app_events ev
                        WHERE ev.application_id = a.id AND ev.event_time >= NOW() - INTERVAL '5 minutes'
                    ) as events_per_min,
-                   (
-                       SELECT MAX(event_time)
-                       FROM app_events ev2
-                       WHERE ev2.application_id = a.id
+                   COALESCE(
+                       (SELECT MAX(c2.last_event_at) FROM application_components c2 WHERE c2.application_id = a.id),
+                       (SELECT MAX(ev2.event_time) FROM app_events ev2 WHERE ev2.application_id = a.id AND ev2.event_time >= NOW() - INTERVAL '7 days')
                    ) as last_event_at
             FROM applications a
             LEFT JOIN projects p ON a.project_id = p.id
@@ -902,10 +906,9 @@ def get_application_by_id(conn, app_id: int):
 
         cur.execute("""
             SELECT c.*, s.hostname as linked_server_hostname, s.ip as linked_server_ip,
-                   (
-                       SELECT MAX(event_time)
-                       FROM app_events ev
-                       WHERE ev.component_id = c.id
+                   COALESCE(
+                       c.last_event_at,
+                       (SELECT MAX(event_time) FROM app_events ev WHERE ev.component_id = c.id AND ev.event_time >= NOW() - INTERVAL '7 days')
                    ) as component_last_event_at
             FROM application_components c
             LEFT JOIN servers s ON c.linked_server_id = s.id
