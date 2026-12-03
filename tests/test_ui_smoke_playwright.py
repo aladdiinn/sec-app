@@ -378,6 +378,24 @@ class TestPlaywrightUISmoke(unittest.TestCase):
             page.wait_for_function("() => document.body && document.body.innerText.trim().length > 20", timeout=8000)
             self._assert_clean_page(ctx, page, errs, s500, route)
 
+    def test_06_project_view_lands_on_assets_and_users_show_username(self):
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+
+        # 1. Selecting a project from Project View (/projects/select) navigates to Total Assets (/assets)
+        page.goto(f"{self.base_url}/projects/select", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => document.querySelectorAll('.card[id^=\"proj-\"]').length >= 1", timeout=8000)
+        page.locator(".card[id^='proj-']").first.click()
+        page.wait_for_url(lambda u: "/assets" in u, wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => document.body.innerText.includes('smoke-srv-01')", timeout=10000)
+
+        # 2. User Management directory displays @username alongside full_name and email
+        page.goto(f"{self.base_url}/user-management", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function(
+            f"() => document.body.innerText.includes('@{self.smoke_user}') && document.body.innerText.includes('UI Smoke Admin')",
+            timeout=10000,
+        )
+        self._assert_clean_page(ctx, page, errs, s500, "/projects/select -> /assets & /user-management")
+
 
 if __name__ == "__main__":
     unittest.main()

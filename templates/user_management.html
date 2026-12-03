@@ -96,8 +96,8 @@
         </div>
 
         <div style="display:flex; gap:10px; align-items:center">
-            <input type="text" id="search-filter" placeholder="Search user, email, role or group..."
-                   style="padding:6px 12px; width:220px; font-size:11px" onkeyup="filterTable()">
+            <input type="text" id="search-filter" placeholder="Search name, username, email, role or group..."
+                   style="padding:6px 12px; width:240px; font-size:11px" onkeyup="filterTable()">
             <button class="btn btn-glass" onclick="openCreateUserModal()">+ ADD USER</button>
             <button class="btn btn-primary" onclick="startGroupWizard()">⚡ CREATE GROUP (5-STEP)</button>
         </div>
@@ -110,7 +110,7 @@
         <table class="data-table" id="users-table">
             <thead>
                 <tr>
-                    <th>USER / EMAIL</th>
+                    <th>USER / USERNAME / EMAIL</th>
                     <th>ROLE</th>
                     <th>STATUS</th>
                     <th>ASSIGNED GROUPS</th>
@@ -281,11 +281,21 @@ if (!projectTags) {
 }
 
 
+                const esc = typeof escapeHtml === 'function'
+                    ? escapeHtml
+                    : (v) => String(v || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+                const safeFullName = esc(u.full_name || u.username || 'N/A');
+                const safeUsername = esc(u.username || 'N/A');
+                const safeEmail = esc(u.email || u.username || 'N/A');
+
                 return `
                     <tr>
                         <td>
-                            <div style="font-weight:600">${u.full_name || u.username}</div>
-                            <div class="mono" style="font-size:10px; color:var(--text3)">${u.email || u.username}</div>
+                            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap">
+                                <span style="font-weight:600">${safeFullName}</span>
+                                <span class="mono" title="Username" style="font-size:10px; color:var(--cyan); background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.25); padding:1px 6px; border-radius:4px">@${safeUsername}</span>
+                            </div>
+                            <div class="mono" style="font-size:10px; color:var(--text3); margin-top:2px">${safeEmail}</div>
                         </td>
                         <td><span class="badge ${roleBadgeClass}">${roleLabel}</span></td>
                         <td><span class="badge ${u.is_active ? 'badge-success' : 'badge-critical'}">${u.is_active ? 'ACTIVE' : 'DISABLED'}</span></td>

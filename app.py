@@ -1261,6 +1261,29 @@ def get_public_base_url(request: Request) -> str:
 
     return f"{scheme}://{host}"
 
+def get_authorized_project_ids(request: Request):
+    """Return None for admins (all projects visible), or allowed project ID list for scoped users."""
+    user = get_session_user(request)
+    if not user:
+        return []
+    if is_admin_user(request):
+        return None
+    uid = user.get("id")
+    return db.get_user_allowed_project_ids(uid) if uid else []
+
+def is_project_authorized(request: Request, project_id: int) -> bool:
+    """Return True if the authenticated user may access project_id."""
+    user = get_session_user(request)
+    if not user:
+        return False
+    allowed = get_authorized_project_ids(request)
+    if allowed is None:
+        return True
+    try:
+        return int(project_id) in allowed
+    except Exception:
+        return False
+
 def get_effective_project_id(request: Request):
     if not is_admin_user(request):
         uid = request.session.get("user_id")
@@ -1289,16 +1312,34 @@ def render_template(request: Request, name: str, context: dict = None):
     is_admin = is_admin_user(request)
     if user:
         request.session["user_role"] = user.get("role", "normal")
-    
-    # Check if project_id query parameter is present in URL (e.g. /dashboard?project_id=2)
+
+    allowed_pids = None
+    if user and not is_admin:
+        uid = user.get("id")
+        allowed_pids = db.get_user_allowed_project_ids(uid) if uid else []
+
+    # Check if project_id query parameter is present in URL (e.g. /assets?project_id=2)
     pid_param = request.query_params.get("project_id")
     if pid_param:
         try:
-            request.session["project_id"] = int(pid_param)
+            cand_pid = int(pid_param)
+            if allowed_pids is None or cand_pid in allowed_pids:
+                request.session["project_id"] = cand_pid
         except Exception:
             pass
 
     proj_id = request.session.get("project_id")
+    if proj_id is not None and allowed_pids is not None:
+        try:
+            if int(proj_id) not in allowed_pids:
+                if hasattr(request.session, "pop"):
+                    request.session.pop("project_id", None)
+                proj_id = None
+        except Exception:
+            if hasattr(request.session, "pop"):
+                request.session.pop("project_id", None)
+            proj_id = None
+
     current_project = None
     if proj_id:
         try:
@@ -1886,7 +1927,8 @@ async def view_projects_select(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
-    projects = db.get_projects()
+    allowed_pids = get_authorized_project_ids(request)
+    projects = db.get_projects(allowed_project_ids=allowed_pids)
     return render_template(request, "project_select.html", {"projects": projects})
 
 @app.get("/projects", response_class=HTMLResponse)
@@ -1894,7 +1936,8 @@ async def projects_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
-    projects = db.get_projects()
+    allowed_pids = get_authorized_project_ids(request)
+    projects = db.get_projects(allowed_project_ids=allowed_pids)
     return render_template(request, "projects.html", {"projects": projects})
 
 @app.get("/projects/{project_id}", response_class=HTMLResponse)
@@ -1902,8 +1945,10 @@ async def project_detail_page(request: Request, project_id: int):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
+    if not is_project_authorized(request, project_id):
+        return RedirectResponse(url="/assets?error=access_denied", status_code=302)
     request.session["project_id"] = project_id
-    return RedirectResponse(url=f"/dashboard?project_id={project_id}", status_code=302)
+    return RedirectResponse(url=f"/assets?project_id={project_id}", status_code=302)
 
 @app.get("/approvals", response_class=HTMLResponse)
 async def approvals_page(request: Request):
@@ -6704,12 +6749,16 @@ def api_get_notifications():
 
 @app.post("/api/projects/select/{project_id}")
 async def api_select_project(project_id: int, request: Request):
+    if not get_session_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "message": "Unauthorized"})
+    if not is_project_authorized(request, project_id):
+        return JSONResponse(status_code=403, content={"ok": False, "message": "Access Denied: You are not authorized to access this project."})
     request.session["project_id"] = project_id
     project = db.get_project_by_id(project_id)
     pname = project.get("name") if project else f"Project #{project_id}"
     uname = request.session.get('username', 'system') if hasattr(request, 'session') else 'system'
     db.log_audit(uname, 'SELECT_PROJECT', 'project', project_id, f"Switched session to project '{pname}'")
-    return {"ok": True, "redirect": "/dashboard", "project_id": project_id, "project_name": pname}
+    return {"ok": True, "redirect": "/assets", "project_id": project_id, "project_name": pname}
 
 @app.post("/api/projects/exit")
 async def api_exit_project(request: Request):
@@ -6721,12 +6770,18 @@ async def api_exit_project(request: Request):
 
 @app.get("/api/projects")
 async def api_get_projects(request: Request):
-    pid = get_effective_project_id(request)
-    return db.get_projects(allowed_project_ids=pid)
+    if not get_session_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "message": "Unauthorized"})
+    allowed_pids = get_authorized_project_ids(request)
+    return db.get_projects(allowed_project_ids=allowed_pids)
 
 @app.get("/api/projects/{project_id}/summary")
 @app.get("/api/projects/{project_id}/counts")
-async def api_get_project_summary(project_id: int):
+async def api_get_project_summary(project_id: int, request: Request):
+    if not get_session_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "message": "Unauthorized"})
+    if not is_project_authorized(request, project_id):
+        return JSONResponse(status_code=403, content={"ok": False, "message": "Access Denied: You are not authorized to access this project."})
     counts = db.get_project_member_counts(project_id)
     return {"ok": True, **counts}
 
@@ -6799,14 +6854,22 @@ async def api_create_project(request: Request):
         conn.close()
 
 @app.get("/api/projects/{project_id}/assets")
-async def api_get_project_assets(project_id: int):
+async def api_get_project_assets(project_id: int, request: Request):
+    if not get_session_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "message": "Unauthorized"})
+    if not is_admin_user(request):
+        return JSONResponse(status_code=403, content={"ok": False, "message": "Access Denied: Super Admin privileges required."})
     all_servers = db.get_servers()
     for s in all_servers:
         s["assigned"] = (s.get("project_id") == project_id)
     return {"servers": all_servers}
 
 @app.get("/api/projects/{project_id}/members")
-async def api_get_project_members(project_id: int):
+async def api_get_project_members(project_id: int, request: Request):
+    if not get_session_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "message": "Unauthorized"})
+    if not is_admin_user(request):
+        return JSONResponse(status_code=403, content={"ok": False, "message": "Access Denied: Super Admin privileges required."})
     all_servers = db.get_servers()
     projects = db.get_projects()
     proj_map = {p["id"]: p.get("name") for p in projects}
