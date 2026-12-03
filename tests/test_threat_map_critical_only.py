@@ -15,6 +15,29 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import app as app_module
 import database as db
+import geoip_service
+
+
+class _CiStubMMDBReader:
+    """Fallback offline MaxMind reader stub used only when data/GeoLite2-City.mmdb is absent (e.g. CI)."""
+    _RECORDS = {
+        "157.50.206.39": ("India", "IN", "Karnataka", "Bengaluru", 12.9753, 77.591),
+        "202.83.19.201": ("India", "IN", "Karnataka", "Bengaluru", 12.9753, 77.591),
+        "210.89.54.74": ("India", "IN", "Karnataka", "Bengaluru", 12.9753, 77.591),
+        "122.176.10.5": ("India", "IN", "Delhi", "New Delhi", 28.6139, 77.209),
+    }
+
+    def get(self, ip):
+        rec = self._RECORDS.get(str(ip or "").strip())
+        if not rec:
+            return None
+        country, iso, region, city, lat, lon = rec
+        return {
+            "country": {"names": {"en": country}, "iso_code": iso},
+            "subdivisions": [{"names": {"en": region}}],
+            "city": {"names": {"en": city}},
+            "location": {"latitude": lat, "longitude": lon},
+        }
 
 
 def _run_async(coro):
@@ -55,6 +78,10 @@ class _RowConn:
 
 class TestThreatMapCriticalOnly(unittest.TestCase):
     def setUp(self):
+        self._orig_mmdb_reader = geoip_service._MMDB_READER
+        if geoip_service._get_mmdb_reader() is None:
+            geoip_service._MMDB_READER = _CiStubMMDBReader()
+            geoip_service._GEOIP_CACHE.clear()
         self.td = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.td.name, "threat_map.db")
         c = sqlite3.connect(self.db_path)
@@ -132,6 +159,9 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
         c.close()
 
     def tearDown(self):
+        if geoip_service._MMDB_READER is not self._orig_mmdb_reader:
+            geoip_service._MMDB_READER = self._orig_mmdb_reader
+            geoip_service._GEOIP_CACHE.clear()
         self.td.cleanup()
 
     def test_threat_map_returns_only_active_open_critical_alerts_with_details_and_project_scope(self):

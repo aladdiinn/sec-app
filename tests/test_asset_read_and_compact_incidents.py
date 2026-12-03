@@ -508,6 +508,8 @@ class TestAssetAlertsFilterAndCardUI(unittest.TestCase):
         import app as app_module
 
         def _run_coro_sync(coro):
+            if not (hasattr(coro, "send") and callable(coro.send)):
+                return coro
             try:
                 while True:
                     coro.send(None)

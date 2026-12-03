@@ -1,6 +1,6 @@
 import os, sys, time, json, socket, subprocess, glob, re, hashlib, gzip, threading, random, platform, zipfile, tarfile, hmac, ssl, traceback
 import urllib.request, urllib.error
-from datetime import datetime
+from datetime import datetime, timezone
 
 AGENT_VERSION = "2.2.0"
 APP_BRAND = "BSMART SOC"
@@ -321,6 +321,7 @@ class HeartbeatThread(threading.Thread):
                 "machine_id": mid,
                 "hostname": get_node_name(),
                 "server_ip": get_node_ip(),
+                "public_ip": get_public_ip(),
                 "cpu_percent": cpu,
                 "memory_percent": mem,
                 "disk_percent": disk,
@@ -636,6 +637,49 @@ def report_task_result(result_item):
 def get_hostname():
     try: return socket.gethostname()
     except: return TARGET_NAME
+
+
+_PUBLIC_IP_CACHE = {"ip": "", "ts": 0.0}
+
+
+def get_public_ip():
+    now_ts = time.time()
+    if _PUBLIC_IP_CACHE["ip"] and (now_ts - _PUBLIC_IP_CACHE["ts"] < 1800):
+        return _PUBLIC_IP_CACHE["ip"]
+    if _PUBLIC_IP_CACHE["ts"] > 0 and (now_ts - _PUBLIC_IP_CACHE["ts"] < 300):
+        return _PUBLIC_IP_CACHE["ip"]
+    _PUBLIC_IP_CACHE["ts"] = now_ts
+
+    def _probe():
+        for url in ("https://checkip.amazonaws.com", "https://api.ipify.org", "http://checkip.amazonaws.com"):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "BSmartAgent/2.2"})
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    val = r.read().decode("utf-8", errors="ignore").strip()
+                    if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", val) and not val.startswith(("127.", "10.", "192.168.")):
+                        _PUBLIC_IP_CACHE["ip"] = val
+                        return
+            except Exception:
+                continue
+
+    threading.Thread(target=_probe, daemon=True).start()
+    return _PUBLIC_IP_CACHE["ip"]
+
+
+def get_active_sessions():
+    sessions = []
+    try:
+        out = subprocess.check_output(["who", "-u"], stderr=subprocess.DEVNULL, timeout=2).decode("utf-8", errors="ignore")
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and "(" in parts[-1]:
+                sip = parts[-1].strip("()")
+                if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", sip):
+                    sessions.append({"user": parts[0], "tty": parts[1], "ip": sip})
+    except Exception:
+        pass
+    return sessions[:20]
+
 
 def get_machine_id():
     for p in ["/etc/machine-id", "/var/lib/dbus/machine-id", "/etc/hostid"]:
@@ -1859,11 +1903,15 @@ def _execute_full_scan(trigger_type="scheduled", custom_paths=None, exclusions=N
     cache_hits = 0
     skipped_size_count = 0
     data_hashed_bytes = 0
+    scan_start_mono = time.time()
+    scan_started_utc = datetime.now(timezone.utc).isoformat()
 
     if checkpoint and isinstance(checkpoint, dict):
         start_segment_idx = checkpoint.get("segment_index", 0)
         total_scanned = checkpoint.get("total_scanned", 0)
         cache_hits = checkpoint.get("cache_hits", 0)
+        if checkpoint.get("started_at"):
+            scan_started_utc = checkpoint.get("started_at")
         print(f"[{APP_BRAND} Agent] Resuming scan from checkpoint at segment {start_segment_idx}.", flush=True)
 
     EXCLUDE_DIR_NAMES = {
@@ -1875,7 +1923,7 @@ def _execute_full_scan(trigger_type="scheduled", custom_paths=None, exclusions=N
             if seg_idx < start_segment_idx:
                 continue
 
-            if trigger_type in ("scheduled", "twice_monthly"):
+            if trigger_type in ("scheduled", "monthly", "twice_monthly"):
                 cur_hour = datetime.now().hour
                 if cur_hour >= 6:
                     print(f"[{APP_BRAND} Agent] Scheduled window ended (past 06:00). Pausing scan, resumes 03:00.", flush=True)
@@ -1883,6 +1931,7 @@ def _execute_full_scan(trigger_type="scheduled", custom_paths=None, exclusions=N
                         "segment_index": seg_idx,
                         "total_scanned": total_scanned,
                         "cache_hits": cache_hits,
+                        "started_at": scan_started_utc,
                         "status": "paused"
                     })
                     return
@@ -1952,12 +2001,14 @@ def _execute_full_scan(trigger_type="scheduled", custom_paths=None, exclusions=N
                                     detected_threats.append(m)
 
                     c_entry = cache.get(fpath)
+                    hashed_from_disk = False
                     if c_entry and c_entry.get("ino") == st.st_ino and c_entry.get("size") == st.st_size and c_entry.get("mtime") == st.st_mtime:
                         h_sha256 = c_entry.get("sha256")
                         h_md5 = c_entry.get("md5", "")
                         has_eicar = c_entry.get("has_eicar", False)
                         cache_hits += 1
                     else:
+                        hashed_from_disk = True
                         h_sha256, h_md5, has_eicar, skip_reason = hash_file_stream(fpath, st)
                         if skip_reason:
                             if "size" in skip_reason:
@@ -1996,16 +2047,21 @@ def _execute_full_scan(trigger_type="scheduled", custom_paths=None, exclusions=N
                         _save_scan_checkpoint({
                             "segment_index": seg_idx,
                             "total_scanned": total_scanned,
-                            "cache_hits": cache_hits
+                            "cache_hits": cache_hits,
+                            "started_at": scan_started_utc
                         })
                         _save_scan_cache(cache)
 
-                    time.sleep(0.005)
+                    if hashed_from_disk:
+                        time.sleep(0.002)
+                    elif total_scanned % 100 == 0:
+                        time.sleep(0.001)
 
             _save_scan_checkpoint({
                 "segment_index": seg_idx + 1,
                 "total_scanned": total_scanned,
-                "cache_hits": cache_hits
+                "cache_hits": cache_hits,
+                "started_at": scan_started_utc
             })
             _save_scan_cache(cache)
             time.sleep(0.05)
@@ -2023,6 +2079,8 @@ def _execute_full_scan(trigger_type="scheduled", custom_paths=None, exclusions=N
             "agent_token": tok,
             "agent_version": AGENT_VERSION,
             "trigger_type": trigger_type,
+            "started_at": scan_started_utc,
+            "duration_seconds": round(max(0.0, time.time() - scan_start_mono), 2),
             "scanned_paths": target_paths,
             "total_files_scanned": total_scanned,
             "cache_hits": cache_hits,
@@ -3016,13 +3074,13 @@ def main():
                     daily_inventory_done_date = today_str
                     threading.Thread(target=collect_and_send_inventory, kwargs={"force_full": False}, daemon=True).start()
 
-            # Scheduled zero-impact malware scan twice a month (1st and 15th at 03:00 AM local time)
+            # Scheduled zero-impact malware scan once a month (1st of month at 03:00 AM local time)
             if today_str != daily_malware_scan_done_date:
                 chk = _load_scan_checkpoint()
                 is_paused = chk and chk.get("status") == "paused"
-                if (now_dt.day in (1, 15) or is_paused) and 3 <= now_dt.hour < 6:
+                if (now_dt.day == 1 or is_paused) and 3 <= now_dt.hour < 6:
                     daily_malware_scan_done_date = today_str
-                    threading.Thread(target=run_malware_scan, kwargs={"trigger_type": "twice_monthly"}, daemon=True).start()
+                    threading.Thread(target=run_malware_scan, kwargs={"trigger_type": "monthly"}, daemon=True).start()
 
             sid = check_assigned_server_id()
             cur_ip = get_node_ip()
@@ -3073,6 +3131,8 @@ def main():
                 "token": tok,
                 "agent_version": AGENT_VERSION,
                 "server_ip": cur_ip,
+                "public_ip": get_public_ip(),
+                "active_sessions": get_active_sessions(),
                 "hostname": cur_host,
                 "system_hostname": get_hostname(),
                 "machine_id": get_machine_id(),
