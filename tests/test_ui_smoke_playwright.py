@@ -423,6 +423,24 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         )
         self._assert_clean_page(ctx, page, errs, s500, "/projects/select -> /assets & /user-management & /threat-map")
 
+    def test_07_malware_monthly_schedule_and_log_monitor_paused_by_default(self):
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+
+        # 1. Malware Defense displays Once-a-Month (1st at 03:00 AM) schedule
+        page.goto(f"{self.base_url}/malware", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function(
+            "() => document.body && document.body.textContent.includes('Once a Month (1st at 03:00 AM)')",
+            timeout=10000,
+        )
+
+        # 2. Log Monitor defaults to PAUSED live streaming so auto-polling does not consume resources unnecessarily
+        page.goto(f"{self.base_url}/log-monitor", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function(
+            "() => { const b = document.getElementById('btn-toggle-auto'); return b && !b.classList.contains('active') && b.textContent.includes('PAUSED'); }",
+            timeout=10000,
+        )
+        self._assert_clean_page(ctx, page, errs, s500, "/malware & /log-monitor")
+
 
 if __name__ == "__main__":
     unittest.main()
