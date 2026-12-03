@@ -220,17 +220,25 @@ def _get_mmdb_reader():
         except ImportError:
             maxminddb_mod = None
 
+        loaded = None
         for path in DEFAULT_MMDB_PATHS:
             if path and os.path.isfile(path) and os.path.getsize(path) > 1000000:
                 try:
                     _MMDB_READER = maxminddb_mod.open_database(path) if maxminddb_mod else _PurePythonMMDBReader(path)
                     _MMDB_LOADED_PATH = path
+                    loaded = _MMDB_READER
                     print(f"[GEOIP] Successfully loaded offline GeoLite2 database: {path}")
-                    return _MMDB_READER
+                    break
                 except Exception as e:
                     print(f"[WARN] Failed to open GeoIP database at {path}: {e}")
 
-        return None
+    if loaded is not None:
+        # Clear any pre-MMDB heuristic fallback entries once offline GeoLite2 database loads
+        with _CACHE_LOCK:
+            _GEOIP_CACHE.clear()
+        return loaded
+
+    return None
 
 def _heuristic_fallback_location(ip: str) -> Dict[str, Any]:
     """

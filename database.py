@@ -1295,6 +1295,7 @@ def init_db():
 
             # Optimal composite indices to prevent "backward sequence scan" during ORDER BY id DESC LIMIT 100
             cur.execute("CREATE INDEX IF NOT EXISTS idx_pushed_logs_srv_id_desc ON pushed_logs (server_id, id DESC);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_pushed_logs_srv_src_id ON pushed_logs (server_id, source, id DESC);")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_pushed_logs_cfg_id_desc ON pushed_logs (config_id, id DESC);")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_pushed_logs_created_at ON pushed_logs (created_at);")
 
@@ -3345,6 +3346,8 @@ _NON_HUMAN_USERNAMES = frozenset({
 _SERVERS_PUBLIC_IP_COL_CACHE = {}
 _ACTOR_PUBLIC_IP_CACHE = {}
 _ACTOR_IP_CACHE_LOCK = threading.Lock()
+_PUSHED_LOGS_EVICT_TS = {}
+_PUSHED_LOGS_EVICT_LOCK = threading.Lock()
 
 
 def is_public_ip_literal(ip_str: str) -> bool:
@@ -3440,13 +3443,15 @@ def resolve_actor_recent_public_ip(actor: str, server_id: int = None, _memo: dic
         return None
     try:
         with conn.cursor() as cur:
+            is_sqlite = hasattr(cur, "cursor") and isinstance(cur.cursor, sqlite3.Cursor)
+            since_7d = "datetime('now', '-7 days')" if is_sqlite else "NOW() - INTERVAL '7 days'"
             # 1. Recent public SSH/OS logins for this user (prefer matching server, then global)
             try:
-                cur.execute("""
+                cur.execute(f"""
                     SELECT server_id, ip_address
                     FROM login_history
                     WHERE (username = %s OR LOWER(username) = LOWER(%s))
-                      AND timestamp >= NOW() - INTERVAL '24 hours'
+                      AND timestamp >= {since_7d}
                     ORDER BY CASE WHEN server_id = %s THEN 0 ELSE 1 END, timestamp DESC
                     LIMIT 20;
                 """, (clean_actor, clean_actor, server_id or -1))
@@ -3464,13 +3469,13 @@ def resolve_actor_recent_public_ip(actor: str, server_id: int = None, _memo: dic
             # 2. Recent Website SIEM public client IP seen for this same authenticated user (via X-Forwarded-For)
             if not resolved_ip:
                 try:
-                    cur.execute("""
+                    cur.execute(f"""
                         SELECT client_ip
                         FROM app_events
                         WHERE user_name IS NOT NULL
                           AND (user_name = %s OR LOWER(user_name) = LOWER(%s))
                           AND client_ip IS NOT NULL
-                          AND event_time >= NOW() - INTERVAL '24 hours'
+                          AND event_time >= {since_7d}
                         ORDER BY event_time DESC
                         LIMIT 20;
                     """, (clean_actor, clean_actor))
@@ -3488,11 +3493,11 @@ def resolve_actor_recent_public_ip(actor: str, server_id: int = None, _memo: dic
             # 3. Recent SOC dashboard web authentication for this username (via X-Forwarded-For)
             if not resolved_ip:
                 try:
-                    cur.execute("""
+                    cur.execute(f"""
                         SELECT details
                         FROM audit_logs
                         WHERE action IN ('LOGIN_SUCCESS', 'LOGIN_FAILED')
-                          AND created_at >= NOW() - INTERVAL '24 hours'
+                          AND created_at >= {since_7d}
                           AND target IS NOT NULL
                           AND (target = %s OR LOWER(target) = LOWER(%s))
                         ORDER BY created_at DESC
@@ -3513,6 +3518,114 @@ def resolve_actor_recent_public_ip(actor: str, server_id: int = None, _memo: dic
                         pass
     except Exception:
         pass
+    finally:
+        conn.close()
+
+    if _memo is not None:
+        _memo[cache_key] = resolved_ip
+    if use_ttl_cache:
+        with _ACTOR_IP_CACHE_LOCK:
+            if len(_ACTOR_PUBLIC_IP_CACHE) > 5000:
+                _ACTOR_PUBLIC_IP_CACHE.clear()
+            _ACTOR_PUBLIC_IP_CACHE[cache_key] = (now_ts, resolved_ip)
+    return resolved_ip
+
+
+def resolve_project_subnet_public_ip(
+    server_id: int = None,
+    project_id: int = None,
+    private_ip: str = "",
+    _memo: dict = None,
+) -> Optional[str]:
+    """Infer WAN public IP from a sibling server sharing the same project_id and /24 private subnet."""
+    clean_priv = str(private_ip or "").strip()
+    prefix_24 = ""
+    if clean_priv:
+        try:
+            ip_obj = ipaddress.ip_address(clean_priv)
+            if ip_obj.version == 4 and ip_obj.is_private and not ip_obj.is_loopback:
+                parts = str(ip_obj).split(".")
+                if len(parts) == 4:
+                    prefix_24 = f"{parts[0]}.{parts[1]}.{parts[2]}."
+        except ValueError:
+            prefix_24 = ""
+
+    if not prefix_24 and not server_id:
+        return None
+
+    cache_key = ("subnet_pub", int(project_id or 0), prefix_24 or f"srv:{int(server_id or 0)}")
+    if _memo is not None and cache_key in _memo:
+        return _memo[cache_key]
+
+    use_ttl_cache = (os.getenv("TESTING") != "1")
+    now_ts = time.time()
+    if use_ttl_cache:
+        with _ACTOR_IP_CACHE_LOCK:
+            cached = _ACTOR_PUBLIC_IP_CACHE.get(cache_key)
+            if cached and (now_ts - cached[0] < 60.0):
+                if _memo is not None:
+                    _memo[cache_key] = cached[1]
+                return cached[1]
+
+    resolved_ip = None
+    conn = get_db_connection()
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            pub_expr = _servers_public_ip_select_expr(cur, "s")
+            if pub_expr.startswith("NULL"):
+                return None
+
+            pid_val = project_id
+            # If caller didn't supply project_id or private /24 prefix, look up the server row first
+            if server_id and (pid_val is None or not prefix_24):
+                cur.execute(
+                    f"SELECT s.project_id, COALESCE(s.ip_address, s.ip) AS sip, {pub_expr} FROM servers s WHERE s.id = %s LIMIT 1;",
+                    (int(server_id),),
+                )
+                srow = cur.fetchone()
+                if srow:
+                    own_pub = (srow.get("server_public_ip") if isinstance(srow, dict) else srow[2]) or ""
+                    if is_public_ip_literal(own_pub):
+                        resolved_ip = own_pub.strip()
+                    if pid_val is None:
+                        pid_val = srow.get("project_id") if isinstance(srow, dict) else srow[0]
+                    if not prefix_24:
+                        sip = str((srow.get("sip") if isinstance(srow, dict) else srow[1]) or "").strip()
+                        try:
+                            sip_obj = ipaddress.ip_address(sip)
+                            if sip_obj.version == 4 and sip_obj.is_private and not sip_obj.is_loopback:
+                                sparts = str(sip_obj).split(".")
+                                if len(sparts) == 4:
+                                    prefix_24 = f"{sparts[0]}.{sparts[1]}.{sparts[2]}."
+                        except ValueError:
+                            pass
+
+            if not resolved_ip and prefix_24:
+                like_pat = prefix_24 + "%"
+                pid_cond = "s.project_id = %s" if pid_val is not None else "s.project_id IS NULL"
+                params = ([int(pid_val)] if pid_val is not None else []) + [like_pat, like_pat]
+                cur.execute(f"""
+                    SELECT s.public_ip
+                    FROM servers s
+                    WHERE {pid_cond}
+                      AND s.public_ip IS NOT NULL
+                      AND s.public_ip != ''
+                      AND (COALESCE(s.ip_address, '') LIKE %s OR COALESCE(s.ip, '') LIKE %s)
+                    ORDER BY s.id DESC
+                    LIMIT 10;
+                """, tuple(params))
+                for r in (cur.fetchall() or []):
+                    cand = (r.get("public_ip") if isinstance(r, dict) else r[0]) or ""
+                    if is_public_ip_literal(cand):
+                        resolved_ip = cand.strip()
+                        break
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
     finally:
         conn.close()
 
@@ -9503,38 +9616,90 @@ def push_log_entries(config_id=None, server_id=None, lines=None):
                     except Exception:
                         pass
 
-                # Bulk evict logs beyond the 500-line hot cap per file only when DB rows were inserted
-                if server_id and db_inserted_lines > 0:
-                    try:
-                        cur.execute("""
-                            WITH ranked AS (
-                                SELECT id, 
-                                    ROW_NUMBER() OVER(PARTITION BY source ORDER BY id DESC) as rn
-                                FROM pushed_logs
-                                WHERE server_id = %s
-                            )
-                            INSERT INTO logs_eviction_queue (id, config_id, server_id, log_level, source, log_type, message, created_at)
-                            SELECT p.id, p.config_id, p.server_id, p.log_level, p.source, p.log_type, p.message, p.created_at
-                            FROM pushed_logs p
-                            JOIN ranked r ON p.id = r.id
-                            WHERE r.rn > 500;
-                        """, (server_id,))
-                        
-                        cur.execute("""
-                            WITH ranked AS (
-                                SELECT id, 
-                                    ROW_NUMBER() OVER(PARTITION BY source ORDER BY id DESC) as rn
-                                FROM pushed_logs
-                                WHERE server_id = %s
-                            )
-                            DELETE FROM pushed_logs
-                            WHERE id IN (SELECT id FROM ranked WHERE rn > 500);
-                        """, (server_id,))
-                    except Exception as evict_e:
-                        logger.error(f"Error evicting logs to queue: {evict_e}")
-                        
+                # Commit inserts and server heartbeat BEFORE any hot-cap eviction
                 if hasattr(conn, 'commit'):
                     conn.commit()
+
+                # Bulk evict logs beyond the 500-line hot cap per file only when DB rows were inserted,
+                # throttled per server (120s cooldown in production) and serialized with a PG xact advisory lock.
+                if server_id and db_inserted_lines > 0:
+                    should_check_evict = (os.getenv("TESTING") == "1")
+                    if not should_check_evict:
+                        now_ev = time.time()
+                        with _PUSHED_LOGS_EVICT_LOCK:
+                            if len(_PUSHED_LOGS_EVICT_TS) > 5000:
+                                _PUSHED_LOGS_EVICT_TS.clear()
+                            if now_ev - _PUSHED_LOGS_EVICT_TS.get(server_id, 0.0) >= 120.0:
+                                _PUSHED_LOGS_EVICT_TS[server_id] = now_ev
+                                should_check_evict = True
+                    if should_check_evict:
+                        try:
+                            is_sqlite = hasattr(cur, "cursor") and isinstance(cur.cursor, sqlite3.Cursor)
+                            evict_lock_ok = True
+                            if not is_sqlite:
+                                cur.execute("SELECT pg_try_advisory_xact_lock(%s);", (700000 + int(server_id),))
+                                evict_lock_ok = bool((cur.fetchone() or [False])[0])
+
+                            if evict_lock_ok:
+                                cur.execute("SELECT COUNT(*) AS cnt FROM pushed_logs WHERE server_id = %s;", (server_id,))
+                                cnt_row = cur.fetchone()
+                                total_srv_logs = int((cnt_row.get("cnt") if isinstance(cnt_row, dict) else cnt_row[0]) or 0) if cnt_row else 0
+                                if total_srv_logs > 500:
+                                    if is_sqlite:
+                                        cur.execute("""
+                                            WITH ranked AS (
+                                                SELECT id,
+                                                       ROW_NUMBER() OVER(PARTITION BY source ORDER BY id DESC) AS rn
+                                                FROM pushed_logs
+                                                WHERE server_id = %s
+                                            )
+                                            INSERT OR IGNORE INTO logs_eviction_queue (id, config_id, server_id, log_level, source, log_type, message, created_at)
+                                            SELECT p.id, p.config_id, p.server_id, p.log_level, p.source, p.log_type, p.message, p.created_at
+                                            FROM pushed_logs p
+                                            JOIN ranked r ON p.id = r.id
+                                            WHERE r.rn > 500;
+                                        """, (server_id,))
+                                        cur.execute("""
+                                            WITH ranked AS (
+                                                SELECT id,
+                                                       ROW_NUMBER() OVER(PARTITION BY source ORDER BY id DESC) AS rn
+                                                FROM pushed_logs
+                                                WHERE server_id = %s
+                                            )
+                                            DELETE FROM pushed_logs
+                                            WHERE id IN (SELECT id FROM ranked WHERE rn > 500);
+                                        """, (server_id,))
+                                    else:
+                                        cur.execute("""
+                                            WITH ranked AS (
+                                                SELECT id,
+                                                       ROW_NUMBER() OVER(PARTITION BY source ORDER BY id DESC) AS rn
+                                                FROM pushed_logs
+                                                WHERE server_id = %s
+                                            ),
+                                            evict_ids AS (
+                                                SELECT id FROM ranked WHERE rn > 500 LIMIT 2000
+                                            ),
+                                            deleted AS (
+                                                DELETE FROM pushed_logs p
+                                                USING evict_ids e
+                                                WHERE p.id = e.id
+                                                RETURNING p.id, p.config_id, p.server_id, p.log_level, p.source, p.log_type, p.message, p.created_at
+                                            )
+                                            INSERT INTO logs_eviction_queue (id, config_id, server_id, log_level, source, log_type, message, created_at)
+                                            SELECT id, config_id, server_id, log_level, source, log_type, message, created_at
+                                            FROM deleted
+                                            ON CONFLICT (id) DO NOTHING;
+                                        """, (server_id,))
+                                    if hasattr(conn, 'commit'):
+                                        conn.commit()
+                        except Exception as evict_e:
+                            logger.error(f"Error evicting logs to queue: {evict_e}")
+                            if hasattr(conn, 'rollback'):
+                                try:
+                                    conn.rollback()
+                                except Exception:
+                                    pass
     except Exception as e:
         logger.error(f"Error in push_log_entries: {e}")
     finally:

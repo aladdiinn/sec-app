@@ -524,45 +524,90 @@ except Exception:
 
 def run_database_retention_loop():
     """Background worker to automatically drop expired daily app_events partitions, purge routine events, and enforce storage limits for 200+ servers and 100+ app nodes."""
-    time.sleep(45)
-    logger.info("[STORAGE-RETENTION] Automated Database Storage & Partition Retention Worker initialized.")
+    if os.environ.get("TESTING"):
+        return
+    __lock_conn = db.get_db_connection()
+    if not __lock_conn:
+        return
+    try:
+        __cur = __lock_conn.cursor()
+        is_sqlite = "sqlite" in type(getattr(__cur, "cursor", __cur)).__module__
+        if not is_sqlite:
+            __cur.execute("SELECT pg_try_advisory_lock(1005);")
+            if not (__cur.fetchone() or [False])[0]:
+                __cur.close()
+                __lock_conn.close()
+                return
+        __cur.close()
+    except Exception:
+        try:
+            __lock_conn.close()
+        except Exception:
+            pass
+        return
+
+    time.sleep(60)
+    logger.info("[STORAGE-RETENTION] Automated Database Storage & Partition Retention Worker initialized (Leader lock held).")
     while True:
         try:
             conn = db.get_db_connection()
             if conn:
                 try:
                     import app_siem_db
-                    
+
                     # 1. Automatically prune routine INFO events (2xx/3xx) from active partitions & compact tables
-                    app_siem_db.auto_prune_and_compact_app_events(conn)
+                    app_siem_db.auto_prune_and_compact_app_events(conn, batch_size=2000, max_batches=8)
 
                     # 2. Purge expired daily partitions (default 7 days rolling retention for raw events in PostgreSQL)
                     ret_days = int(os.getenv("APP_EVENTS_RETENTION_DAYS", "7"))
                     dropped = app_siem_db.purge_expired_app_events_partitions(conn, retention_days=ret_days)
                     if dropped:
                         logger.info(f"[STORAGE-RETENTION] Auto-dropped {len(dropped)} expired partition(s): {dropped}")
-                    
-                    # 3. Cleanup older auxiliary metrics & logs (90 days / 3 months policy)
+
+                    # 3. Cleanup older auxiliary metrics & logs (90 days / 3 months policy) — isolated steps
                     with conn.cursor() as cur:
-                        cur.execute("DELETE FROM network_traffic_history WHERE recorded_at < NOW() - INTERVAL '90 days';")
-                        cur.execute("DELETE FROM commands WHERE executed_at < NOW() - INTERVAL '90 days';")
-                        cur.execute("DELETE FROM login_history WHERE login_time < NOW() - INTERVAL '90 days';")
-                        cur.execute("""
-                            DELETE FROM logs_eviction_queue 
-                            WHERE id NOT IN (
-                                SELECT id FROM logs_eviction_queue ORDER BY id DESC LIMIT 25000
-                            );
-                        """)
-                    conn.commit()
+                        for clean_sql in (
+                            "DELETE FROM network_traffic_history WHERE recorded_at < NOW() - INTERVAL '90 days';",
+                            "DELETE FROM commands WHERE executed_at < NOW() - INTERVAL '90 days';",
+                            "DELETE FROM login_history WHERE timestamp < NOW() - INTERVAL '90 days';",
+                        ):
+                            try:
+                                cur.execute(clean_sql)
+                                conn.commit()
+                            except Exception:
+                                try:
+                                    conn.rollback()
+                                except Exception:
+                                    pass
+
+                        try:
+                            cur.execute("SELECT COUNT(*) FROM logs_eviction_queue;")
+                            q_cnt_row = cur.fetchone()
+                            q_cnt = int((q_cnt_row.get("count") if isinstance(q_cnt_row, dict) else q_cnt_row[0]) or 0) if q_cnt_row else 0
+                            if q_cnt > 25000:
+                                cur.execute("""
+                                    DELETE FROM logs_eviction_queue
+                                    WHERE id < (
+                                        SELECT id FROM logs_eviction_queue ORDER BY id DESC OFFSET 25000 LIMIT 1
+                                    );
+                                """)
+                                conn.commit()
+                        except Exception:
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
                 except Exception as inner_e:
                     logger.warning(f"[STORAGE-RETENTION] Retention cycle note: {inner_e}")
-                    try: conn.rollback()
-                    except Exception: pass
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                 finally:
                     conn.close()
         except Exception as e:
             logger.error(f"[STORAGE-RETENTION] Error in retention loop: {e}")
-        
+
         # Automatically run every 30 minutes (1800s) to keep database compact without manual intervention
         time.sleep(1800)
 
@@ -701,33 +746,55 @@ def ensure_app_siem_schema_columns():
                 conn.rollback()
 
             try:
-                # Startup optimization: Purge historical routine noise, static 404s, and benign JSP pageContext bug events
-                cur.execute(r"""
-                    DELETE FROM app_events
-                    WHERE (
-                        severity = 'info'
-                        AND (user_name IS NULL OR user_name IN ('-', 'Anonymous', 'null', 'None'))
-                        AND (status_code IS NULL OR status_code < 400)
-                        AND event_type IN ('HTTP_ACCESS', 'HTTP_REQUEST')
-                    ) OR (
-                        severity = 'info'
-                        AND url_path ~* '\.(png|jpe?g|gif|svg|ico|css|js|woff2?|ttf|eot|map|webp)($|\?)'
-                    ) OR (
-                        url_path ILIKE '%pageContext.request.contextPath%'
-                        AND event_type IN ('SSTI_PROBE', 'SSTI_EXPLOIT', 'HTTP_ACCESS', 'HTTP_REQUEST')
-                    );
+                # Startup optimization: Acquire advisory lock (1004) so only 1 of 4 workers executes bounded cleanup
+                is_sqlite = "sqlite" in type(getattr(cur, "cursor", cur)).__module__
+                run_boot_cleanup = True
+                if not is_sqlite:
+                    cur.execute("SELECT pg_try_advisory_lock(1004);")
+                    run_boot_cleanup = bool((cur.fetchone() or [False])[0])
+                if run_boot_cleanup:
+                    try:
+                        cur.execute(r"""
+                            DELETE FROM app_events
+                            WHERE (id, event_time) IN (
+                                SELECT id, event_time
+                                FROM app_events
+                                WHERE event_time >= NOW() - INTERVAL '7 days'
+                                  AND (
+                                    (
+                                        severity = 'info'
+                                        AND (user_name IS NULL OR user_name IN ('-', 'Anonymous', 'null', 'None'))
+                                        AND (status_code IS NULL OR status_code < 400)
+                                        AND event_type IN ('HTTP_ACCESS', 'HTTP_REQUEST')
+                                    ) OR (
+                                        severity = 'info'
+                                        AND url_path ~* '\.(png|jpe?g|gif|svg|ico|css|js|woff2?|ttf|eot|map|webp)($|\?)'
+                                    ) OR (
+                                        url_path ILIKE '%pageContext.request.contextPath%'
+                                        AND event_type IN ('SSTI_PROBE', 'SSTI_EXPLOIT', 'HTTP_ACCESS', 'HTTP_REQUEST')
+                                    )
+                                  )
+                                LIMIT 5000
+                            );
 
-                    DELETE FROM app_incident_events 
-                    WHERE step_summary ILIKE '%pageContext.request.contextPath%';
+                            DELETE FROM app_incident_events
+                            WHERE step_summary ILIKE '%pageContext.request.contextPath%';
 
-                    DELETE FROM app_incidents 
-                    WHERE (title ILIKE '%Expression Language%' 
-                       OR title ILIKE '%Template Injection%')
-                      AND NOT EXISTS (
-                          SELECT 1 FROM app_incident_events e WHERE e.incident_id = app_incidents.id
-                      );
-                """)
-                conn.commit()
+                            DELETE FROM app_incidents
+                            WHERE (title ILIKE '%Expression Language%'
+                               OR title ILIKE '%Template Injection%')
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM app_incident_events e WHERE e.incident_id = app_incidents.id
+                              );
+                        """)
+                        conn.commit()
+                    finally:
+                        if not is_sqlite:
+                            try:
+                                cur.execute("SELECT pg_advisory_unlock(1004);")
+                                conn.commit()
+                            except Exception:
+                                pass
             except Exception:
                 conn.rollback()
             try:
@@ -744,6 +811,10 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing Database schema...")
     db.init_db()
     ensure_app_siem_schema_columns()
+    try:
+        _get_soc_egress_public_ip()
+    except Exception:
+        pass
     
     # --- AWS SES Startup Diagnostics ---
     try:
@@ -960,9 +1031,10 @@ def _persist_agent_public_ip(request: Request, server_id: Optional[int], body_da
     peer = request.client.host if (request and getattr(request, "client", None)) else ""
     srv_ip = str(body_data.get("server_ip") or "").strip()
     hname = str(body_data.get("hostname") or body_data.get("target_name") or "").lower()
+    docker_bridge_prefixes = tuple(f"172.{octet}." for octet in range(17, 32))
     if (
         peer in ("127.0.0.1", "::1")
-        or str(peer).startswith(("172.17.", "172.18."))
+        or str(peer).startswith(docker_bridge_prefixes)
         or "soc-server" in hname
         or "ubuntu-dev" in hname
         or srv_ip == "192.168.10.201"
@@ -2262,6 +2334,7 @@ def _extract_critical_alert_origin_context(
     server_public_ip: str = "",
     actor: str = "",
     server_id: Optional[int] = None,
+    project_id: Optional[int] = None,
     _actor_memo: Optional[dict] = None,
 ) -> dict:
     """Resolve public/private origin IPs and attribution source (never fabricating fake GeoIP for offline LAN)."""
@@ -2349,6 +2422,28 @@ def _extract_critical_alert_origin_context(
         except ValueError:
             pass
 
+    # Fallback: infer gateway WAN public IP from sibling servers in the same project & /24 LAN
+    if not first_valid_public and (server_id or project_id):
+        try:
+            subnet_pub = db.resolve_project_subnet_public_ip(
+                server_id=server_id,
+                project_id=project_id,
+                private_ip=first_valid_private or str(fallback_ip or "").strip(),
+                _memo=_actor_memo,
+            )
+        except TypeError:
+            subnet_pub = None
+        if subnet_pub and _is_public_ip_literal(subnet_pub):
+            first_valid_public = subnet_pub
+            public_source = "project_subnet_wan"
+
+    # Last-resort cached SOC host WAN IP for the central soc-server itself (192.168.10.201)
+    if not first_valid_public and str(fallback_ip or "").strip() == "192.168.10.201":
+        soc_pub = _get_soc_egress_public_ip()
+        if soc_pub and _is_public_ip_literal(soc_pub):
+            first_valid_public = soc_pub
+            public_source = "soc_host_wan"
+
     if first_valid_public:
         priv = first_valid_private if (first_valid_private and first_valid_private != first_valid_public) else ""
         return {
@@ -2387,6 +2482,7 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
     enriched_items = []
     affected_targets = set()
     origin_counts = {}
+    external_origin_counts = {}
     external_origins = 0
     req_actor_memo = {}
 
@@ -2429,6 +2525,7 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
             server_public_ip=row.get("server_public_ip") or "",
             actor=actor_name,
             server_id=row.get("server_id"),
+            project_id=row.get("project_id"),
             _actor_memo=req_actor_memo,
         )
         origin_ip = ip_ctx["ip"]
@@ -2470,6 +2567,7 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
             external_origins += 1
             origin_label = city if city not in ("External Origin", "External Client") else origin_ip
             origin_counts[origin_label] = origin_counts.get(origin_label, 0) + 1
+            external_origin_counts[origin_label] = external_origin_counts.get(origin_label, 0) + 1
         else:
             origin_counts[f"Internal ({origin_ip})"] = origin_counts.get(f"Internal ({origin_ip})", 0) + 1
 
@@ -2539,7 +2637,12 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
             "type": "threat",
         })
 
-    top_origin = max(origin_counts.items(), key=lambda kv: kv[1])[0] if origin_counts else "None"
+    if external_origin_counts:
+        top_origin = max(external_origin_counts.items(), key=lambda kv: kv[1])[0]
+    elif origin_counts:
+        top_origin = max(origin_counts.items(), key=lambda kv: kv[1])[0]
+    else:
+        top_origin = "None"
     web_count = sum(1 for it in enriched_items if it["source_category"] == "web")
     asset_count = len(enriched_items) - web_count
     return {
@@ -6430,13 +6533,55 @@ def api_malware_findings(request: Request, project_id: Optional[str] = None, ser
     findings = db.get_malware_findings(project_id=eff_pid, server_id=server_id, status=status, limit=limit)
     return {"findings": findings}
 
+def _close_linked_malware_incidents(server_ids_paths: list, uname: str):
+    """Best-effort closure of open CRITICAL Malware Detected incidents linked to closed findings."""
+    if not server_ids_paths:
+        return
+    conn = db.get_db_connection()
+    if not conn:
+        return
+    try:
+        with conn.cursor() as cur:
+            for srv_id, f_path, sha_h in server_ids_paths:
+                if not srv_id:
+                    continue
+                clauses = []
+                params = [int(srv_id), "%malware%"]
+                if f_path:
+                    clauses.append("description LIKE %s")
+                    params.append(f"%{f_path}%")
+                if sha_h:
+                    clauses.append("description LIKE %s")
+                    params.append(f"%{sha_h}%")
+                if not clauses:
+                    continue
+                try:
+                    cur.execute(
+                        f"UPDATE incidents SET status = 'closed', is_read = TRUE, updated_at = CURRENT_TIMESTAMP "
+                        f"WHERE server_id = %s AND status IN ('open', 'investigating', 'active') "
+                        f"AND LOWER(title) LIKE %s AND ({' OR '.join(clauses)});",
+                        tuple(params),
+                    )
+                except Exception:
+                    try:
+                        if hasattr(conn, "rollback"): conn.rollback()
+                    except Exception:
+                        pass
+            if hasattr(conn, "commit"):
+                conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
 @app.post("/api/malware/action")
 async def api_malware_action(request: Request, payload: Optional[dict] = None):
     """
-    Handles threat remediation: quarantine, delete, or whitelist.
+    Handles threat remediation: quarantine, delete, whitelist, or close/resolve.
     Enforces strict role-based access control:
     - Quarantine & Delete: Super Admin and Admin only (operator & normal user forbidden -> 403).
-    - Whitelist: Super Admin, Admin, and Operator allowed (normal user forbidden -> 403).
+    - Whitelist & Close: Super Admin, Admin, and Operator allowed (normal user forbidden -> 403).
     - Unauthenticated calls -> 401.
     """
     user = get_session_user(request)
@@ -6453,16 +6598,16 @@ async def api_malware_action(request: Request, payload: Optional[dict] = None):
 
     finding_id = data.get("finding_id")
     action = data.get("action", "").lower().strip()
-    if not finding_id or action not in ("quarantine", "delete", "whitelist"):
-        return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid finding_id or action (must be quarantine, delete, or whitelist)"})
+    if not finding_id or action not in ("quarantine", "delete", "whitelist", "close", "resolve"):
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid finding_id or action (must be quarantine, delete, whitelist, or close)"})
 
     # Quarantine and Delete are strictly Super Admin / Admin only
     if action in ("quarantine", "delete"):
         if not is_pure_admin(request):
             return JSONResponse(status_code=403, content={"status": "error", "message": "Administrator privileges required: quarantine and delete are restricted to Super Admins and Admins"})
-    elif action == "whitelist":
+    elif action in ("whitelist", "close", "resolve"):
         if not is_admin_user(request):
-            return JSONResponse(status_code=403, content={"status": "error", "message": "Admin or Operator privileges required to whitelist findings"})
+            return JSONResponse(status_code=403, content={"status": "error", "message": "Admin or Operator privileges required to remediate or close findings"})
 
     # Delete requires double confirmation in UI (confirmation === 'DELETE' or confirmed True)
     if action == "delete":
@@ -6499,10 +6644,20 @@ async def api_malware_action(request: Request, payload: Optional[dict] = None):
 
     if action == "whitelist":
         db.update_file_scan_result_status(finding_id, "whitelisted", username=uname, remediation_action="whitelist", details="Hash marked as benign")
+        _close_linked_malware_incidents([(srv_id, f_path, sha256_hash)], uname)
         try:
             db.log_audit(uname, "MALWARE_FINDING_WHITELISTED", "file", str(finding_id), f"Finding {finding_id} ({f_path}) whitelisted by {uname}")
         except Exception: pass
         return {"status": "success", "message": f"File {f_path} marked as whitelisted."}
+
+    if action in ("close", "resolve"):
+        close_note = (data.get("details") or data.get("note") or f"Closed by {uname}").strip()
+        db.update_file_scan_result_status(finding_id, "resolved", username=uname, remediation_action="close", details=close_note)
+        _close_linked_malware_incidents([(srv_id, f_path, sha256_hash)], uname)
+        try:
+            db.log_audit(uname, "MALWARE_FINDING_CLOSED", "file", str(finding_id), f"Finding {finding_id} ({f_path}) closed by {uname}")
+        except Exception: pass
+        return {"status": "success", "message": f"Finding for {f_path} closed."}
 
     # Cryptographically sign task with HMAC-SHA256 using AGENT_TOKEN
     nonce = secrets.token_hex(16)
@@ -6545,6 +6700,84 @@ async def api_malware_action(request: Request, payload: Optional[dict] = None):
         "status": "success",
         "message": f"Remediation action '{action}' cryptographically signed and queued for target agent."
     }
+
+
+@app.post("/api/malware/findings/bulk-close")
+async def api_malware_findings_bulk_close(request: Request, payload: Optional[dict] = None):
+    """Bulk close/resolve selected malware findings (Admin/Operator only)."""
+    user = get_session_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"status": "error", "message": "Authentication required"})
+    if not is_admin_user(request):
+        return JSONResponse(status_code=403, content={"status": "error", "message": "Admin or Operator privileges required to close findings"})
+
+    if payload is not None:
+        data = payload
+    else:
+        try:
+            data = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid JSON body"})
+
+    raw_ids = data.get("finding_ids") or []
+    finding_ids = []
+    for fid in raw_ids:
+        try:
+            finding_ids.append(int(fid))
+        except (ValueError, TypeError):
+            continue
+    if not finding_ids:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "No valid finding_ids supplied"})
+
+    uname = user.get("username", "admin") if isinstance(user, dict) else "admin"
+    note = (data.get("note") or f"Bulk closed by {uname}").strip()
+
+    def _run_bulk_close():
+        conn = db.get_db_connection()
+        if not conn:
+            return 0, []
+        linked_rows = []
+        closed_cnt = 0
+        try:
+            with conn.cursor() as cur:
+                placeholders = ",".join(["%s"] * len(finding_ids))
+                cur.execute(
+                    f"SELECT id, server_id, file_path, sha256 FROM file_scan_results WHERE id IN ({placeholders});",
+                    tuple(finding_ids),
+                )
+                rows = cur.fetchall() or []
+                for r in rows:
+                    sid_r = r.get("server_id") if isinstance(r, dict) else r[1]
+                    fp_r = r.get("file_path") if isinstance(r, dict) else r[2]
+                    sh_r = r.get("sha256") if isinstance(r, dict) else r[3]
+                    linked_rows.append((sid_r, fp_r, sh_r))
+
+                try:
+                    cur.execute(
+                        f"UPDATE file_scan_results SET status = 'resolved', resolved_at = CURRENT_TIMESTAMP, resolved_by = %s, remediation_action = 'close', remediation_details = %s WHERE id IN ({placeholders});",
+                        tuple([uname, note] + finding_ids),
+                    )
+                except Exception:
+                    cur.execute(
+                        f"UPDATE file_scan_results SET status = 'resolved' WHERE id IN ({placeholders});",
+                        tuple(finding_ids),
+                    )
+                closed_cnt = cur.rowcount if hasattr(cur, "rowcount") and cur.rowcount >= 0 else len(rows)
+                if hasattr(conn, "commit"):
+                    conn.commit()
+        except Exception as e:
+            logger.error(f"Error in bulk close malware findings: {e}")
+        finally:
+            conn.close()
+        _close_linked_malware_incidents(linked_rows, uname)
+        try:
+            db.log_audit(uname, "MALWARE_FINDINGS_BULK_CLOSED", "file", ",".join(str(x) for x in finding_ids[:20]), f"Closed {closed_cnt} malware finding(s) by {uname}")
+        except Exception:
+            pass
+        return closed_cnt, linked_rows
+
+    closed_cnt, _ = await _run_sync_off_loop(_run_bulk_close)
+    return {"status": "success", "closed_count": closed_cnt, "message": f"Closed {closed_cnt} malware finding(s)."}
 
 @app.get("/api/malware/paths")
 def api_get_malware_paths(request: Request, server_id: Optional[int] = None, project_id: Optional[int] = None):

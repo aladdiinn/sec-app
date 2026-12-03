@@ -516,19 +516,20 @@ def purge_expired_app_events_partitions(conn, retention_days=90):
     return dropped
 
 
-def auto_prune_and_compact_app_events(conn, batch_size=5000):
+def auto_prune_and_compact_app_events(conn, batch_size=2000, max_batches=8):
     """
     Safely purges routine INFO access lines (HTTP 2xx/3xx, DB_LOG)
-    from active app_events partitions in non-blocking batches.
-    Runs strictly in the background retention thread.
+    from active app_events partitions in bounded non-blocking batches.
+    Runs strictly in the background retention leader thread.
     """
-    if not conn: return 0
+    if not conn:
+        return 0
     deleted_count = 0
     try:
         import time
         with conn.cursor() as cur:
-            # 1. Non-blocking batch deletion of routine INFO logs
-            while True:
+            # 1. Bounded batch deletion of routine INFO logs (prevents sustained CPU spikes)
+            for _ in range(max_batches):
                 cur.execute("""
                     DELETE FROM app_events
                     WHERE (id, event_time) IN (
@@ -545,26 +546,33 @@ def auto_prune_and_compact_app_events(conn, batch_size=5000):
                 deleted_count += cnt
                 if cnt < batch_size:
                     break
-                time.sleep(0.05)
+                time.sleep(0.25)
 
-            # 2. Keep pushed_logs capped to recent records (90 days / 3 months)
+            # 2. Keep pushed_logs capped to recent records (90 days / 3 months) in bounded chunks
             try:
-                cur.execute("DELETE FROM pushed_logs WHERE created_at < NOW() - INTERVAL '90 days';")
+                cur.execute("""
+                    DELETE FROM pushed_logs
+                    WHERE id IN (
+                        SELECT id FROM pushed_logs
+                        WHERE created_at < NOW() - INTERVAL '90 days'
+                        LIMIT 5000
+                    );
+                """)
                 conn.commit()
-            except Exception: pass
-
-            # 3. Truncate stale eviction queue
-            try:
-                cur.execute("TRUNCATE TABLE logs_eviction_queue;")
-                conn.commit()
-            except Exception: pass
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
 
         if deleted_count > 0:
             logger.info(f"[STORAGE-RETENTION] Automated cleanup freed {deleted_count} routine event rows.")
     except Exception as e:
         logger.error(f"[STORAGE-RETENTION] Error in auto_prune_and_compact_app_events: {e}")
-        try: conn.rollback()
-        except Exception: pass
+        try:
+            conn.rollback()
+        except Exception:
+            pass
     return deleted_count
 
 def delete_old_app_events(conn, retention_days=90, batch_size=5000):
