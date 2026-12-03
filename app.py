@@ -524,7 +524,7 @@ except Exception:
 
 def run_database_retention_loop():
     """Background worker to automatically drop expired daily app_events partitions, purge routine events, and enforce storage limits for 200+ servers and 100+ app nodes."""
-    if os.environ.get("TESTING"):
+    if str(os.environ.get("TESTING") or "").strip().lower() in ("1", "true", "yes", "on"):
         return
     __lock_conn = db.get_db_connection()
     if not __lock_conn:
@@ -1000,7 +1000,10 @@ def _refresh_soc_egress_public_ip_bg():
 def _get_soc_egress_public_ip() -> Optional[str]:
     """Return non-blocking cached SOC server WAN public IP (disabled in TESTING)."""
     global _SOC_EGRESS_CHECK_TS
-    if os.environ.get("TESTING") or os.environ.get("SKIP_PUBLIC_IP_LOOKUP"):
+    if (
+        str(os.environ.get("TESTING") or "").strip().lower() in ("1", "true", "yes", "on")
+        or str(os.environ.get("SKIP_PUBLIC_IP_LOOKUP") or "").strip().lower() in ("1", "true", "yes", "on")
+    ):
         return None
     now = time.time()
     with _SOC_EGRESS_LOCK:
