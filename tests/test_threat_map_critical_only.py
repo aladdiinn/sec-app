@@ -246,6 +246,47 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
             res = _run_async(app_module.api_get_geoip(req))
         self.assertEqual(res.status_code, 401)
 
+    def test_threat_map_skips_non_human_roles_and_memoizes_actor_lookups(self):
+        c = sqlite3.connect(self.db_path)
+        for idx in range(5):
+            c.execute(
+                "INSERT INTO alerts (id, server_id, alert_type, severity, title, message, status, is_resolved, created_at) VALUES (?, ?, 'CRON', 'critical', ?, ?, 'open', 0, datetime('now'));",
+                (500 + idx, 11, f"Cron Persistence Attempt — vishwas.s #{idx}", "Repeated alert by vishwas.s from 192.168.150.11"),
+            )
+            c.execute(
+                "INSERT INTO incidents (id, server_id, title, severity, description, status, assigned_to, created_at, updated_at) VALUES (?, ?, ?, 'critical', ?, 'open', 'SOC L2 Analyst', datetime('now'), datetime('now'));",
+                (600 + idx, 11, f"SOC Role Assigned Incident #{idx}", "Host alert without human user"),
+            )
+        c.commit()
+        c.close()
+
+        req = Request({
+            "type": "http", "method": "GET", "path": "/api/dashboard/threat-map",
+            "query_string": b"", "headers": [], "client": ("127.0.0.1", 50000),
+            "session": {"user_id": 10, "project_id": 2},
+        })
+        scoped_user = {"id": 10, "username": "jvvnl_op", "role": "normal", "is_admin": False}
+        call_actors = []
+        orig_resolver = db.resolve_actor_recent_public_ip
+
+        def spy_resolver(actor, server_id=None, _memo=None):
+            res = orig_resolver(actor, server_id=server_id, _memo=_memo)
+            if str(actor).strip().lower() in db._NON_HUMAN_USERNAMES:
+                return res
+            call_actors.append((str(actor).strip().lower(), server_id, _memo is not None))
+            return res
+
+        with patch.object(db, "get_db_connection", side_effect=lambda: _RowConn(self.db_path)), \
+             patch.object(app_module, "get_session_user", return_value=scoped_user), \
+             patch.object(app_module, "is_admin_user", return_value=False), \
+             patch.object(db, "get_user_allowed_project_ids", return_value=[2]), \
+             patch.object(db, "resolve_actor_recent_public_ip", side_effect=spy_resolver):
+            res = _run_async(app_module.api_get_geoip(req))
+
+        self.assertGreaterEqual(len(res["items"]), 5)
+        self.assertTrue(all(has_memo for _, _, has_memo in call_actors))
+        self.assertNotIn("soc l2 analyst", [a for a, _, _ in call_actors])
+
 
 if __name__ == "__main__":
     unittest.main()

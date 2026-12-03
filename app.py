@@ -462,6 +462,15 @@ from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response, Depends, Form, HTTPException, status, Query, Body
 from fastapi.concurrency import run_in_threadpool
+
+
+async def _run_sync_off_loop(fn, *args, **kwargs):
+    """Run blocking sync DB work in FastAPI threadpool when executing inside a live asyncio event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return fn(*args, **kwargs)
+    return await run_in_threadpool(fn, *args, **kwargs)
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, PlainTextResponse, StreamingResponse
 import io, csv
 from fastapi.staticfiles import StaticFiles
@@ -1267,13 +1276,20 @@ async def favicon():
 
 # Authentication Helpers
 def get_session_user(request: Request):
-    """Retrieve logged in user from session or return None. No environment bypasses."""
+    """Retrieve logged in user from session or return None (memoized per request)."""
     session = getattr(request, "session", None)
     if not isinstance(session, dict) and not hasattr(session, "get"):
         return None
     user_id = session.get("user_id")
     if not user_id:
         return None
+
+    req_state = getattr(request, "state", None)
+    if req_state is not None:
+        cached = getattr(req_state, "_cached_session_user_entry", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == user_id:
+            return cached[1]
+
     conn = db.get_db_connection()
     if not conn:
         return None
@@ -1288,6 +1304,11 @@ def get_session_user(request: Request):
                 if u.get("is_admin") and role not in ("superuser", "admin"):
                     role = "admin"
                 u["role"] = role
+            if req_state is not None:
+                try:
+                    req_state._cached_session_user_entry = (user_id, u)
+                except Exception:
+                    pass
             return u
     except Exception as e:
         logger.error(f"Error fetching session user: {e}")
@@ -1867,7 +1888,7 @@ def dashboard_page(request: Request):
 @app.get("/servers", response_class=HTMLResponse)
 @app.get("/server", response_class=HTMLResponse)
 @app.get("/assets", response_class=HTMLResponse)
-async def servers_page(request: Request):
+def servers_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -1880,7 +1901,7 @@ async def servers_page(request: Request):
 
 @app.get("/apps", response_class=HTMLResponse)
 @app.get("/applications", response_class=HTMLResponse)
-async def apps_page(request: Request):
+def apps_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -1897,7 +1918,7 @@ def add_services_page(request: Request):
 
 @app.get("/server/{server_id}", response_class=HTMLResponse)
 @app.get("/servers/{server_id}", response_class=HTMLResponse)
-async def server_detail_page(request: Request, server_id: int):
+def server_detail_page(request: Request, server_id: int):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -1914,7 +1935,7 @@ async def server_detail_page(request: Request, server_id: int):
 
 @app.get("/server/{server_id}/active-users", response_class=HTMLResponse)
 @app.get("/servers/{server_id}/active-users", response_class=HTMLResponse)
-async def server_active_users_page(request: Request, server_id: int):
+def server_active_users_page(request: Request, server_id: int):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -1925,7 +1946,7 @@ async def server_active_users_page(request: Request, server_id: int):
 
 @app.get("/server/{server_id}/tracking", response_class=HTMLResponse)
 @app.get("/servers/{server_id}/tracking", response_class=HTMLResponse)
-async def server_tracking_page(request: Request, server_id: int):
+def server_tracking_page(request: Request, server_id: int):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -1939,7 +1960,7 @@ async def server_tracking_page(request: Request, server_id: int):
 
 @app.get("/server/{server_id}/logins", response_class=HTMLResponse)
 @app.get("/servers/{server_id}/logins", response_class=HTMLResponse)
-async def server_logins_page(request: Request, server_id: int):
+def server_logins_page(request: Request, server_id: int):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -1951,7 +1972,7 @@ async def server_logins_page(request: Request, server_id: int):
 
 @app.get("/server/{server_id}/sudos", response_class=HTMLResponse)
 @app.get("/servers/{server_id}/sudos", response_class=HTMLResponse)
-async def server_sudos_page(request: Request, server_id: int):
+def server_sudos_page(request: Request, server_id: int):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -1970,7 +1991,7 @@ async def server_sudos_page(request: Request, server_id: int):
 
 @app.get("/server/{server_id}/commands", response_class=HTMLResponse)
 @app.get("/servers/{server_id}/commands", response_class=HTMLResponse)
-async def server_commands_page(request: Request, server_id: int):
+def server_commands_page(request: Request, server_id: int):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -1988,7 +2009,7 @@ async def server_commands_page(request: Request, server_id: int):
 
 @app.get("/server/{server_id}/security", response_class=HTMLResponse)
 @app.get("/servers/{server_id}/security", response_class=HTMLResponse)
-async def server_security_page(request: Request, server_id: int):
+def server_security_page(request: Request, server_id: int):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -1999,7 +2020,7 @@ async def server_security_page(request: Request, server_id: int):
 
 @app.get("/server/{server_id}/crons", response_class=HTMLResponse)
 @app.get("/servers/{server_id}/crons", response_class=HTMLResponse)
-async def server_crons_page(request: Request, server_id: int):
+def server_crons_page(request: Request, server_id: int):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2010,7 +2031,7 @@ async def server_crons_page(request: Request, server_id: int):
 
 @app.get("/server/{server_id}/users", response_class=HTMLResponse)
 @app.get("/servers/{server_id}/users", response_class=HTMLResponse)
-async def server_users_subpage(request: Request, server_id: int):
+def server_users_subpage(request: Request, server_id: int):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2021,7 +2042,7 @@ async def server_users_subpage(request: Request, server_id: int):
 
 @app.get("/alerts", response_class=HTMLResponse)
 @app.get("/incidents", response_class=HTMLResponse)
-async def alerts_page(request: Request):
+def alerts_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2029,7 +2050,7 @@ async def alerts_page(request: Request):
     return render_template(request, "alerts.html", {"alerts": alerts, "ALERT": "ALERT"})
 
 @app.get("/projects/select", response_class=HTMLResponse)
-async def view_projects_select(request: Request):
+def view_projects_select(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2038,7 +2059,7 @@ async def view_projects_select(request: Request):
     return render_template(request, "project_select.html", {"projects": projects})
 
 @app.get("/projects", response_class=HTMLResponse)
-async def projects_page(request: Request):
+def projects_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2047,7 +2068,7 @@ async def projects_page(request: Request):
     return render_template(request, "projects.html", {"projects": projects})
 
 @app.get("/projects/{project_id}", response_class=HTMLResponse)
-async def project_detail_page(request: Request, project_id: int):
+def project_detail_page(request: Request, project_id: int):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2057,7 +2078,7 @@ async def project_detail_page(request: Request, project_id: int):
     return RedirectResponse(url=f"/assets?project_id={project_id}", status_code=302)
 
 @app.get("/approvals", response_class=HTMLResponse)
-async def approvals_page(request: Request):
+def approvals_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2074,7 +2095,7 @@ async def approvals_page(request: Request):
 
 @app.get("/users", response_class=HTMLResponse)
 @app.get("/user-management", response_class=HTMLResponse)
-async def users_page(request: Request):
+def users_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2085,7 +2106,7 @@ async def users_page(request: Request):
 
 
 @app.get("/threat-intel", response_class=HTMLResponse)
-async def threat_intel_page(request: Request):
+def threat_intel_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2093,7 +2114,7 @@ async def threat_intel_page(request: Request):
 
 @app.get("/malware", response_class=HTMLResponse)
 @app.get("/malware-defense", response_class=HTMLResponse)
-async def malware_defense_page(request: Request):
+def malware_defense_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2103,7 +2124,7 @@ async def malware_defense_page(request: Request):
     })
 
 @app.get("/settings", response_class=HTMLResponse)
-async def settings_page(request: Request):
+def settings_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2114,14 +2135,14 @@ async def settings_page(request: Request):
     })
 
 @app.get("/system-health", response_class=HTMLResponse)
-async def system_health_page(request: Request):
+def system_health_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
     return render_template(request, "system_health.html")
 
 @app.get("/maintenance", response_class=HTMLResponse)
-async def maintenance_page(request: Request):
+def maintenance_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2129,14 +2150,14 @@ async def maintenance_page(request: Request):
 
 @app.get("/detection", response_class=HTMLResponse)
 @app.get("/rules", response_class=HTMLResponse)
-async def rules_page(request: Request):
+def rules_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
     return render_template(request, "rules.html", {"rules": RULES_DB})
 
 @app.get("/threat-map", response_class=HTMLResponse)
-async def threat_map_page(request: Request):
+def threat_map_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2144,28 +2165,28 @@ async def threat_map_page(request: Request):
 
 @app.get("/activity", response_class=HTMLResponse)
 @app.get("/events", response_class=HTMLResponse)
-async def events_page(request: Request):
+def events_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
     return render_template(request, "events.html")
 
 @app.get("/search", response_class=HTMLResponse)
-async def search_page(request: Request):
+def search_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
     return render_template(request, "search.html")
 
 @app.get("/playbooks", response_class=HTMLResponse)
-async def playbooks_page(request: Request):
+def playbooks_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
     return render_template(request, "playbooks.html", {"playbooks": PLAYBOOKS_DB})
 
 @app.get("/reports", response_class=HTMLResponse)
-async def reports_page(request: Request):
+def reports_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2173,21 +2194,21 @@ async def reports_page(request: Request):
 
 @app.get("/audit-log", response_class=HTMLResponse)
 @app.get("/audit_log", response_class=HTMLResponse)
-async def audit_log_page(request: Request):
+def audit_log_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
     return render_template(request, "audit_log.html")
 
 @app.get("/scanner", response_class=HTMLResponse)
-async def scanner_page(request: Request):
+def scanner_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
     return render_template(request, "scanner.html")
 
 @app.get("/vulnerabilities", response_class=HTMLResponse)
-async def vulnerabilities_page(request: Request):
+def vulnerabilities_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -2217,7 +2238,7 @@ def api_get_servers(request: Request):
 
 @app.get("/api/counts")
 @app.get("/api/servers/stats")
-async def api_get_counts(request: Request):
+def api_get_counts(request: Request):
     counts = db.get_server_counts(project_id=get_effective_project_id(request))
     total = counts.get("total", 0)
     secure = counts.get("secure", 0)
@@ -2241,6 +2262,7 @@ def _extract_critical_alert_origin_context(
     server_public_ip: str = "",
     actor: str = "",
     server_id: Optional[int] = None,
+    _actor_memo: Optional[dict] = None,
 ) -> dict:
     """Resolve public/private origin IPs and attribution source (never fabricating fake GeoIP for offline LAN)."""
     import ipaddress
@@ -2311,7 +2333,10 @@ def _extract_critical_alert_origin_context(
 
     # If still only private IP (or none), check recent correlated human actor public IP (VPN/Web X-Forwarded-For)
     if (not first_valid_public or public_source == "asset_public_ip") and actor:
-        actor_pub = db.resolve_actor_recent_public_ip(actor, server_id=server_id)
+        try:
+            actor_pub = db.resolve_actor_recent_public_ip(actor, server_id=server_id, _memo=_actor_memo)
+        except TypeError:
+            actor_pub = db.resolve_actor_recent_public_ip(actor, server_id=server_id)
         if actor_pub and _is_public_ip_literal(actor_pub):
             first_valid_public = actor_pub
             public_source = "actor_session_correlation"
@@ -2363,6 +2388,7 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
     affected_targets = set()
     origin_counts = {}
     external_origins = 0
+    req_actor_memo = {}
 
     for idx, row in enumerate(raw_items):
         src_cat = row.get("source_category") or "server_alert"
@@ -2403,6 +2429,7 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
             server_public_ip=row.get("server_public_ip") or "",
             actor=actor_name,
             server_id=row.get("server_id"),
+            _actor_memo=req_actor_memo,
         )
         origin_ip = ip_ctx["ip"]
         private_ip = ip_ctx.get("private_ip") or ""
@@ -2530,13 +2557,13 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
 
 @app.get("/api/dashboard/geoip")
 @app.get("/api/dashboard/threat-map")
-async def api_get_geoip(request: Request):
+def api_get_geoip(request: Request):
     if not get_session_user(request):
         return JSONResponse(status_code=401, content={"ok": False, "message": "Unauthorized"})
     return _build_critical_threat_map_payload(request)
 
 @app.get("/api/events")
-async def api_get_events(server_id: Optional[int] = None, limit: int = 100):
+def api_get_events(server_id: Optional[int] = None, limit: int = 100):
     if server_id:
         items = db.get_server_events(server_id, limit)
     else:
@@ -2554,11 +2581,11 @@ async def api_get_events(server_id: Optional[int] = None, limit: int = 100):
     return {"items": items, "total": len(items)}
 
 @app.get("/api/dashboard/brute-force")
-async def api_get_brute_force():
+def api_get_brute_force():
     return []
 
 @app.get("/api/servers/maintenance")
-async def api_get_servers_maintenance(request: Request):
+def api_get_servers_maintenance(request: Request):
     pid = get_effective_project_id(request); servers = db.get_servers(project_id=pid)
     now = datetime.now(timezone.utc)
     res = []
@@ -2581,7 +2608,7 @@ async def api_get_servers_maintenance(request: Request):
     return res
 
 @app.get("/api/system/health")
-async def api_get_system_health(request: Request):
+def api_get_system_health(request: Request):
     pid = get_effective_project_id(request); servers = db.get_servers(project_id=pid)
     nodes = []
     for s in servers:
@@ -5406,17 +5433,7 @@ def authenticate_agent_request(request: Request, body_data: dict = None) -> tupl
 
     return server_id, None
 
-@app.post("/api/agent/heartbeat")
-async def api_agent_heartbeat(request: Request):
-    """
-    Dedicated endpoint for lightweight agent heartbeats (CPU, RAM, Disk, Degraded Collector errors).
-    Completely isolated from heavy log ingestion and malware scans.
-    """
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
-
+def _handle_agent_heartbeat_sync(request: Request, data: dict):
     server_id, err_msg = authenticate_agent_request(request, data)
     if not server_id:
         return JSONResponse(status_code=401, content={"ok": False, "error": err_msg or "Unauthorized agent heartbeat"})
@@ -5436,6 +5453,19 @@ async def api_agent_heartbeat(request: Request):
     })
 
 
+@app.post("/api/agent/heartbeat")
+async def api_agent_heartbeat(request: Request):
+    """
+    Dedicated endpoint for lightweight agent heartbeats (CPU, RAM, Disk, Degraded Collector errors).
+    Completely isolated from heavy log ingestion and malware scans.
+    """
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    return await _run_sync_off_loop(_handle_agent_heartbeat_sync, request, data)
+
+
 @app.post("/api/agent/push")
 @app.post("/api/events")
 @app.post("/api/agent/event")
@@ -5444,6 +5474,10 @@ async def api_agent_push(request: Request):
         data = await request.json()
     except Exception:
         data = {}
+    return await _run_sync_off_loop(_handle_agent_push_sync, request, data)
+
+
+def _handle_agent_push_sync(request: Request, data: dict):
     
     agent_version = data.get("agent_version", version.AGENT_VERSION)
     if not agent_version or "{" in str(agent_version) or "version" in str(agent_version):
@@ -5534,18 +5568,21 @@ async def api_agent_push(request: Request):
         except Exception as ex_disc:
             logger.debug(f"Auto-config discovered paths error: {ex_disc}")
 
-    # Phase 2: Ingestion Idempotency & Raw Forensic Store
+    # Phase 2: Ingestion Idempotency & Raw Forensic Store (batched single-connection lookup/insert)
     raw_audit = data.get("audit_events", [])
     if server_id and raw_audit:
-        deduped_audit = []
-        for ae in raw_audit:
-            s_num = ae.get("serial")
-            e_num = ae.get("epoch")
-            if s_num and e_num:
-                if db.is_audit_event_ingested(server_id, s_num, e_num):
-                    continue
-                db.record_audit_event_ingested(server_id, s_num, e_num)
-            deduped_audit.append(ae)
+        if hasattr(db, "filter_and_mark_audit_events_ingested"):
+            deduped_audit = db.filter_and_mark_audit_events_ingested(server_id, raw_audit)
+        else:
+            deduped_audit = []
+            for ae in raw_audit:
+                s_num = ae.get("serial")
+                e_num = ae.get("epoch")
+                if s_num and e_num:
+                    if db.is_audit_event_ingested(server_id, s_num, e_num):
+                        continue
+                    db.record_audit_event_ingested(server_id, s_num, e_num)
+                deduped_audit.append(ae)
         data["audit_events"] = deduped_audit
         if deduped_audit:
             try:
@@ -5730,15 +5767,7 @@ async def api_agent_status_update(request: Request):
         logger.error(f"Error in api_agent_status_update: {e}")
         return {"ok": False, "error": str(e)}
 
-@app.post("/api/agent/inventory")
-async def api_agent_inventory(request: Request):
-    """
-    Ingest agent package inventory and standalone software.
-    Decompresses gzip payloads if present and extracts packages cleanly.
-    """
-    raw_body = await request.body()
-    encoding = request.headers.get("content-encoding", "").lower()
-    
+def _handle_agent_inventory_sync(request: Request, raw_body: bytes, encoding: str):
     # Robust decompression: check gzip magic bytes (\x1f\x8b) first
     if raw_body.startswith(b"\x1f\x8b"):
         try:
@@ -5748,9 +5777,7 @@ async def api_agent_inventory(request: Request):
             logger.error(f"Error decompressing inventory gzip magic bytes: {e}")
             return JSONResponse(status_code=400, content={"error": "Failed to decompress gzip body"})
     elif "gzip" in encoding:
-        # Header present, but might already have been decompressed by reverse proxy
         try:
-            # Check if already valid JSON
             json.loads(raw_body.decode("utf-8", errors="ignore"))
         except Exception:
             try:
@@ -5770,13 +5797,11 @@ async def api_agent_inventory(request: Request):
     client_ip = request.client.host if request.client else None
     server_ip = (data.get("server_ip") or "").strip()
 
-    # Step 4: Reject unknown or unapproved agents with HTTP 401
     if not server_id:
         client_or_srv_ip = client_ip or server_ip or "127.0.0.1"
         db.log_audit("system", "REJECTED_UNKNOWN_AGENT", "server", None, f"Inventory rejected for unknown server (IP: {client_or_srv_ip}, Machine ID: {machine_id})", ip_address=client_or_srv_ip, machine_id=machine_id)
         return JSONResponse(status_code=401, content={"error": "Unauthorized", "detail": err_msg or f"Server not recognized or unapproved from {client_or_srv_ip}"})
 
-    # Ensure server has machine_id saved if present
     if machine_id:
         try:
             conn = db.get_db_connection()
@@ -5786,11 +5811,9 @@ async def api_agent_inventory(request: Request):
                 conn.close()
         except: pass
 
-    # Ingest inventory atomically into database
     res = db.record_server_inventory(server_id, data)
     if res.get("status") == "success":
         try:
-            # Touch agent_version to 1.6 on successful inventory ingest
             conn = db.get_db_connection()
             if conn:
                 try:
@@ -5802,6 +5825,17 @@ async def api_agent_inventory(request: Request):
             threading.Thread(target=vuln_matcher.scan_server_vulnerabilities, args=(server_id,), daemon=True).start()
         except: pass
     return res
+
+
+@app.post("/api/agent/inventory")
+async def api_agent_inventory(request: Request):
+    """
+    Ingest agent package inventory and standalone software.
+    Decompresses gzip payloads if present and extracts packages cleanly.
+    """
+    raw_body = await request.body()
+    encoding = request.headers.get("content-encoding", "").lower()
+    return await _run_sync_off_loop(_handle_agent_inventory_sync, request, raw_body, encoding)
 
 
 @app.post("/api/servers/{server_id}/scan-now")
@@ -5849,6 +5883,10 @@ async def api_agent_file_scan_report(request: Request, payload: Optional[dict] =
             data = await request.json()
         except Exception:
             data = {}
+    return await _run_sync_off_loop(_handle_file_scan_report_sync, request, data)
+
+
+def _handle_file_scan_report_sync(request: Request, data: dict):
 
     server_id, err_msg = authenticate_agent_request(request, data)
     if not server_id:
@@ -11311,12 +11349,12 @@ async def api_agent_status(request: Request):
     return Response(content=json.dumps({"status":status,"node_type":node_type,"server_id":None,"server_ip":appr.get("ip_address") or client_ip,"token":agent_token}, separators=(',', ':')), media_type="application/json")
 
 @app.get("/api/approvals")
-async def api_get_approvals(request: Request):
+def api_get_approvals(request: Request):
     status = request.query_params.get("status")
     return db.get_approvals(status=status)
 
 @app.get("/api/approvals/count")
-async def api_get_approvals_count():
+def api_get_approvals_count():
     pending = db.get_approvals(status="pending")
     return {"count": len(pending)}
 
@@ -11346,7 +11384,7 @@ async def api_reject_request(app_id: int, request: Request):
 
 # Incidents
 @app.get("/api/incidents")
-async def api_get_incidents(
+def api_get_incidents(
     request: Request,
     status: Optional[str] = "open",
     severity: Optional[str] = None,
@@ -12372,7 +12410,7 @@ if __name__ == "__main__":
 # ── LOG MONITOR / LOG ANALYZER ENDPOINTS ──────────────────────────────────────
 @app.get("/log-monitor", response_class=HTMLResponse)
 @app.get("/log_monitor", response_class=HTMLResponse)
-async def view_log_monitor_page(request: Request):
+def view_log_monitor_page(request: Request):
     user = get_session_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
@@ -13302,7 +13340,7 @@ async def api_server_log_files(server_id: int):
 
 
 @app.get("/api/detections/summary")
-async def api_detections_summary(request: Request):
+def api_detections_summary(request: Request):
     """Summary counts of active alerts categorized by SIEM use cases."""
     pid = get_effective_project_id(request)
     conn = db.get_db_connection()
@@ -13368,9 +13406,7 @@ async def api_detections_summary(request: Request):
 
 _apps_cache = {}
 
-@app.get("/api/apps")
-@app.get("/api/applications")
-async def api_get_apps(request: Request, status: Optional[str] = None):
+def _get_apps_sync(request: Request, status: Optional[str] = None):
     user = get_session_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
@@ -13384,9 +13420,15 @@ async def api_get_apps(request: Request, status: Optional[str] = None):
     if entry and (now - entry[0] < 5.0):
         return entry[1]
 
-    apps = await run_in_threadpool(db.get_applications, project_id=pid, status_filter=status)
+    apps = db.get_applications(project_id=pid, status_filter=status)
     _apps_cache[cache_key] = (now, apps)
     return apps
+
+
+@app.get("/api/apps")
+@app.get("/api/applications")
+async def api_get_apps(request: Request, status: Optional[str] = None):
+    return await _run_sync_off_loop(_get_apps_sync, request, status)
 
 @app.post("/api/apps")
 def api_create_app(request: Request, payload: dict = Body(...)):
