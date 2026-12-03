@@ -5959,6 +5959,33 @@ async def api_agent_file_scan_report(request: Request, payload: Optional[dict] =
             finally:
                 conn.close()
     else:
+        real_started_at = None
+        raw_started = data.get("started_at")
+        if raw_started:
+            try:
+                real_started_at = datetime.fromisoformat(str(raw_started).replace("Z", "+00:00"))
+            except Exception:
+                real_started_at = None
+        if real_started_at is None and data.get("duration_seconds"):
+            try:
+                dur_s = max(1.0, min(86400.0, float(data.get("duration_seconds"))))
+                real_started_at = datetime.now(timezone.utc) - timedelta(seconds=dur_s)
+            except Exception:
+                real_started_at = None
+        if real_started_at is None and server_id:
+            q_conn = db.get_db_connection()
+            if q_conn:
+                try:
+                    with q_conn.cursor() as q_cur:
+                        q_cur.execute("SELECT started_at FROM malware_scan_queue WHERE server_id = %s LIMIT 1;", (server_id,))
+                        qr = q_cur.fetchone()
+                        if qr:
+                            real_started_at = qr.get("started_at") if isinstance(qr, dict) else qr[0]
+                except Exception:
+                    pass
+                finally:
+                    q_conn.close()
+
         scan_id = db.record_file_scan(
             server_id=server_id,
             project_id=project_id,
@@ -5966,10 +5993,16 @@ async def api_agent_file_scan_report(request: Request, payload: Optional[dict] =
             scanned_paths=scanned_paths,
             status=scan_status,
             total_files_scanned=total_scanned,
-            threats_found=len(detected_threats)
+            threats_found=len(detected_threats),
+            started_at=real_started_at,
         )
         if scan_id:
             db.complete_file_scan(scan_id, status=scan_status, total_files_scanned=total_scanned, threats_found=len(detected_threats))
+
+    try:
+        db.release_malware_scan_slot(server_id)
+    except Exception:
+        pass
 
     if detected_threats and scan_id:
         db.record_file_scan_results(scan_id, server_id, detected_threats)

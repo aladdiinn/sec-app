@@ -1220,7 +1220,19 @@ def init_db():
                 ("file_scan_results", "remediation_action", "VARCHAR(32)"),
                 ("file_scan_results", "remediation_details", "TEXT"),
                 ("servers", "degraded_collectors", "JSONB DEFAULT '{}'"),
-                ("pushed_logs", "source", "VARCHAR(512)")
+                ("pushed_logs", "source", "VARCHAR(512)"),
+                ("malware_scan_queue", "window_start_hour", "INT DEFAULT 3"),
+                ("malware_scan_queue", "window_end_hour", "INT DEFAULT 6"),
+                ("malware_scan_queue", "stagger_offset_sec", "INT DEFAULT 0"),
+                ("malware_scan_queue", "estimated_start_at", "TIMESTAMP WITH TIME ZONE"),
+                ("malware_scan_queue", "queue_position", "INT DEFAULT 0"),
+                ("malware_scan_queue", "scan_type", "VARCHAR(32) DEFAULT 'full'"),
+                ("malware_scan_queue", "lease_expires_at", "TIMESTAMP WITH TIME ZONE"),
+                ("malware_scan_queue", "last_heartbeat_at", "TIMESTAMP WITH TIME ZONE"),
+                ("malware_scan_queue", "progress_json", "TEXT DEFAULT '{}'"),
+                ("malware_scan_queue", "error_message", "TEXT"),
+                ("malware_scan_queue", "started_at", "TIMESTAMP WITH TIME ZONE"),
+                ("malware_scan_queue", "completed_at", "TIMESTAMP WITH TIME ZONE")
             ]:
                 try:
                     cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type};")
@@ -5958,9 +5970,10 @@ def execute_merge_servers(keep_id: int, merge_ids: list, admin_user: str = "admi
             return True
     finally: conn.close()
 
-def record_file_scan(server_id, project_id=None, trigger_type='scheduled', scanned_paths=None, status='in_progress', total_files_scanned=0, threats_found=0):
+def record_file_scan(server_id, project_id=None, trigger_type='scheduled', scanned_paths=None, status='in_progress', total_files_scanned=0, threats_found=0, started_at=None):
     """
     Records the start of a file integrity / malware scan with permanent host/IP snapshot. Returns new scan_id.
+    Uses explicit started_at timestamp when supplied so completed scans reflect true duration.
     """
     conn = get_db_connection()
     if not conn: return None
@@ -5978,23 +5991,42 @@ def record_file_scan(server_id, project_id=None, trigger_type='scheduled', scann
                     mid = sr.get("machine_id")
 
             try:
-                cur.execute("""
-                    INSERT INTO file_scans (
-                        server_id, project_id, trigger_type, status, total_files_scanned, threats_found, scanned_paths, started_at,
-                        server_name, server_hostname, server_ip, machine_id
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s)
-                    RETURNING id;
-                """, (server_id, project_id, trigger_type, status, total_files_scanned, threats_found, paths_json, srv_name, srv_host, srv_ip, mid))
+                if started_at is not None:
+                    cur.execute("""
+                        INSERT INTO file_scans (
+                            server_id, project_id, trigger_type, status, total_files_scanned, threats_found, scanned_paths, started_at,
+                            server_name, server_hostname, server_ip, machine_id
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING id;
+                    """, (server_id, project_id, trigger_type, status, total_files_scanned, threats_found, paths_json, started_at, srv_name, srv_host, srv_ip, mid))
+                else:
+                    cur.execute("""
+                        INSERT INTO file_scans (
+                            server_id, project_id, trigger_type, status, total_files_scanned, threats_found, scanned_paths, started_at,
+                            server_name, server_hostname, server_ip, machine_id
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s)
+                        RETURNING id;
+                    """, (server_id, project_id, trigger_type, status, total_files_scanned, threats_found, paths_json, srv_name, srv_host, srv_ip, mid))
             except Exception:
                 if hasattr(conn, 'rollback'): conn.rollback()
-                cur.execute("""
-                    INSERT INTO file_scans (
-                        server_id, project_id, trigger_type, status, total_files_scanned, threats_found, scanned_paths, started_at
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-                    RETURNING id;
-                """, (server_id, project_id, trigger_type, status, total_files_scanned, threats_found, paths_json))
+                if started_at is not None:
+                    cur.execute("""
+                        INSERT INTO file_scans (
+                            server_id, project_id, trigger_type, status, total_files_scanned, threats_found, scanned_paths, started_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING id;
+                    """, (server_id, project_id, trigger_type, status, total_files_scanned, threats_found, paths_json, started_at))
+                else:
+                    cur.execute("""
+                        INSERT INTO file_scans (
+                            server_id, project_id, trigger_type, status, total_files_scanned, threats_found, scanned_paths, started_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                        RETURNING id;
+                    """, (server_id, project_id, trigger_type, status, total_files_scanned, threats_found, paths_json))
             row = cur.fetchone()
             scan_id = row['id'] if isinstance(row, dict) else (row[0] if row else None)
             if hasattr(conn, 'commit'): conn.commit()
@@ -6154,7 +6186,7 @@ def reconcile_resolved_findings(server_id, scan_id, current_threat_paths):
     finally:
         conn.close()
 
-def request_malware_scan_slot(server_id: int, max_concurrency: int = 5):
+def request_malware_scan_slot(server_id: int, max_concurrency: int = 25):
     """
     Implements concurrency queue with 10-minute lease expiry.
     If active running scans < max_concurrency, grants slot.
@@ -6191,38 +6223,48 @@ def request_malware_scan_slot(server_id: int, max_concurrency: int = 5):
                     return {"status": "granted", "lease_seconds": 600}
 
             # 3. Count active running scans
-            cur.execute("SELECT COUNT(*) FROM malware_scan_queue WHERE status = 'running';")
+            cur.execute("SELECT COUNT(*) AS cnt FROM malware_scan_queue WHERE status = 'running';")
             r_cnt = cur.fetchone()
-            active_running = int(r_cnt[0] if not isinstance(r_cnt, dict) else r_cnt['count'])
+            active_running = int((r_cnt.get("cnt", r_cnt.get("count", 0)) if isinstance(r_cnt, dict) else r_cnt[0]) or 0)
 
             if active_running < max_concurrency:
-                cur.execute("""
-                    INSERT INTO malware_scan_queue (
-                        server_id, status, scheduled_at, started_at, last_heartbeat_at, lease_expires_at
-                    ) VALUES (%s, 'running', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '10 minutes')
-                    ON CONFLICT (server_id) DO UPDATE SET
-                        status = 'running',
-                        started_at = CURRENT_TIMESTAMP,
-                        last_heartbeat_at = CURRENT_TIMESTAMP,
-                        lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '10 minutes';
-                """, (server_id,))
+                if existing:
+                    cur.execute("""
+                        UPDATE malware_scan_queue
+                        SET status = 'running',
+                            started_at = CURRENT_TIMESTAMP,
+                            last_heartbeat_at = CURRENT_TIMESTAMP,
+                            lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '10 minutes'
+                        WHERE server_id = %s;
+                    """, (server_id,))
+                else:
+                    cur.execute("""
+                        INSERT INTO malware_scan_queue (
+                            server_id, status, scheduled_at, started_at, last_heartbeat_at, lease_expires_at
+                        ) VALUES (%s, 'running', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '10 minutes');
+                    """, (server_id,))
                 if hasattr(conn, "commit"): conn.commit()
                 return {"status": "granted", "lease_seconds": 600}
             else:
-                cur.execute("SELECT COUNT(*) FROM malware_scan_queue WHERE status = 'queued';")
+                cur.execute("SELECT COUNT(*) AS cnt FROM malware_scan_queue WHERE status = 'queued';")
                 q_r = cur.fetchone()
-                q_len = int(q_r[0] if not isinstance(q_r, dict) else q_r['count'])
+                q_len = int((q_r.get("cnt", q_r.get("count", 0)) if isinstance(q_r, dict) else q_r[0]) or 0)
                 pos = q_len + 1
-                cur.execute("""
-                    INSERT INTO malware_scan_queue (
-                        server_id, status, scheduled_at, queue_position, last_heartbeat_at, lease_expires_at
-                    ) VALUES (%s, 'queued', CURRENT_TIMESTAMP, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '5 minutes')
-                    ON CONFLICT (server_id) DO UPDATE SET
-                        status = 'queued',
-                        queue_position = %s,
-                        last_heartbeat_at = CURRENT_TIMESTAMP,
-                        lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '5 minutes';
-                """, (server_id, pos, pos))
+                if existing:
+                    cur.execute("""
+                        UPDATE malware_scan_queue
+                        SET status = 'queued',
+                            queue_position = %s,
+                            last_heartbeat_at = CURRENT_TIMESTAMP,
+                            lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '5 minutes'
+                        WHERE server_id = %s;
+                    """, (pos, server_id))
+                else:
+                    cur.execute("""
+                        INSERT INTO malware_scan_queue (
+                            server_id, status, scheduled_at, queue_position, last_heartbeat_at, lease_expires_at
+                        ) VALUES (%s, 'queued', CURRENT_TIMESTAMP, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '5 minutes');
+                    """, (server_id, pos))
                 if hasattr(conn, "commit"): conn.commit()
                 return {"status": "queued", "queue_position": pos, "retry_after": 15}
     except Exception as e:
@@ -6258,10 +6300,10 @@ def release_malware_scan_slot(server_id: int):
     try:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM malware_scan_queue WHERE server_id = %s;", (server_id,))
-            cur.execute("SELECT COUNT(*) FROM malware_scan_queue WHERE status = 'running';")
+            cur.execute("SELECT COUNT(*) AS cnt FROM malware_scan_queue WHERE status = 'running';")
             r_cnt = cur.fetchone()
-            active_running = int(r_cnt[0] if not isinstance(r_cnt, dict) else r_cnt['count'])
-            if active_running < 5:
+            active_running = int((r_cnt.get("cnt", r_cnt.get("count", 0)) if isinstance(r_cnt, dict) else r_cnt[0]) or 0)
+            if active_running < 25:
                 cur.execute("""
                     SELECT server_id FROM malware_scan_queue
                     WHERE status = 'queued'
@@ -6930,9 +6972,9 @@ def import_threat_intel_feed(feed_name, version_str, hashes_list, default_severi
 
 def get_next_run_schedule(server_id=None, project_id=None):
     """
-    Computes schedule for twice-monthly full malware scans (1st and 15th at 03:00 local time).
+    Computes schedule for once-monthly full malware scans (1st of every month at 03:00 local time).
     Determines whether currently inside execution window (03:00-06:00), estimated start time,
-    and deterministic stagger offset to scale to 200+ agents without thundering herds.
+    and deterministic stagger offset to scale across 200+ agents without thundering herds.
     """
     import hashlib
     now = datetime.now()
@@ -6940,16 +6982,10 @@ def get_next_run_schedule(server_id=None, project_id=None):
     m = now.month
 
     c1 = datetime(y, m, 1, 3, 0, 0)
-    c2 = datetime(y, m, 15, 3, 0, 0)
+    c1_end = datetime(y, m, 1, 6, 0, 0)
 
-    if now < c1:
+    if now < c1_end:
         target = c1
-    elif c1 <= now < datetime(y, m, 1, 6, 0, 0):
-        target = c1
-    elif datetime(y, m, 1, 6, 0, 0) <= now < c2:
-        target = c2
-    elif c2 <= now < datetime(y, m, 15, 6, 0, 0):
-        target = c2
     else:
         nm = 1 if m == 12 else m + 1
         ny = y + 1 if m == 12 else y
@@ -6964,15 +7000,15 @@ def get_next_run_schedule(server_id=None, project_id=None):
     estimated_start = window_start + timedelta(seconds=stagger_offset)
 
     return {
-        "schedule_type": "twice_monthly",
-        "days": [1, 15],
+        "schedule_type": "monthly",
+        "days": [1],
         "scheduled_time": "03:00",
         "window_start": window_start.strftime("%Y-%m-%d %H:%M:%S"),
         "window_end": window_end.strftime("%Y-%m-%d %H:%M:%S"),
         "is_in_window": is_in_window,
         "stagger_offset_sec": stagger_offset,
         "estimated_start": estimated_start.strftime("%Y-%m-%d %H:%M:%S"),
-        "concurrency_cap": 5
+        "concurrency_cap": 25
     }
 
 def get_active_running_scans_count():
@@ -7116,7 +7152,7 @@ def get_malware_report_data(project_id=None, server_id=None, year=None, month=No
             exclusions = cur.fetchall() or []
 
         total_scans = len(scans)
-        scheduled_scans = sum(1 for s in scans if (s.get('trigger_type') if isinstance(s, dict) else s[3]) in ('scheduled', 'twice_monthly'))
+        scheduled_scans = sum(1 for s in scans if (s.get('trigger_type') if isinstance(s, dict) else s[3]) in ('scheduled', 'monthly', 'twice_monthly'))
         manual_scans = total_scans - scheduled_scans
         total_files = sum(int(s.get('total_files_scanned', 0) if isinstance(s, dict) else (s[5] or 0)) for s in scans)
         total_cache_hits = sum(int(s.get('cache_hits', 0) if isinstance(s, dict) else (s[8] or 0)) for s in scans)

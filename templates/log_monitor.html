@@ -569,8 +569,8 @@
                 <option value="500">500 lines</option>
             </select>
 
-            <button class="btn-ctrl btn-stream active" id="btn-toggle-auto" onclick="toggleAutoRefresh()" title="Toggle Real-time Stream">
-                ▶️ LIVE STREAMING
+            <button class="btn-ctrl btn-stream" id="btn-toggle-auto" onclick="toggleAutoRefresh()" title="Toggle Real-time Stream (Paused by default to save resources)">
+                ⏸️ STREAM PAUSED (Click to Resume)
             </button>
             <button class="btn-ctrl" onclick="fetchLogsNow()" title="Fetch Latest Logs">
                 🔄 REFRESH
@@ -792,7 +792,7 @@ let currentServiceType = '';
 let activePresetKey = '';
 let allLogLines = [];
 let autoRefreshTimer = null;
-let isAutoRefresh = true;
+let isAutoRefresh = false;
 let currentNodeMode = 'existing';
 
 // --- Virtualization state ---
@@ -802,9 +802,11 @@ let virt_visibleBuffer = 8;
 let virt_scrollListener = null;
 
 function initLogMonitor() {
+    if (window.__logMonInitialized) return;
+    window.__logMonInitialized = true;
     try {
+        updateStreamButtonState();
         fetchLogsNow();
-        startAutoRefresh();
         initVirtualScroll();
     } catch (e) {
         console.error("Init Error:", e);
