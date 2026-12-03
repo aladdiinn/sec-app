@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% set active = 'threat-map' %}
 {% block page_title %}THREAT MAP{% endblock %}
-{% block page_sub %}Geographical Threat Intelligence & Origin Tracking{% endblock %}
+{% block page_sub %}Active Open Critical Alerts — Geographical Origin & Live Incident Inspector{% endblock %}
 
 {% block extra_css %}
 <style>
@@ -9,17 +9,20 @@
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     gap: 16px;
-    margin-bottom: 20px;
+    margin-bottom: 18px;
+}
+@media (max-width: 960px) {
+    .threat-stats-bar { grid-template-columns: repeat(2, 1fr); }
 }
 .threat-stat-box {
     background: #0f172a;
     border: 1px solid rgba(255,255,255,0.08);
     border-radius: 8px;
-    padding: 16px;
+    padding: 14px 16px;
     text-align: center;
 }
 .threat-stat-val {
-    font-size: 26px;
+    font-size: 24px;
     font-weight: 800;
     margin-bottom: 4px;
 }
@@ -32,16 +35,16 @@
 }
 .map-workspace {
     display: grid;
-    grid-template-columns: 2fr 1fr;
-    gap: 20px;
-    min-height: 580px;
+    grid-template-columns: 1.85fr 1fr;
+    gap: 18px;
+    margin-bottom: 18px;
 }
-@media (max-width: 1024px) {
+@media (max-width: 1080px) {
     .map-workspace { grid-template-columns: 1fr; }
 }
 #threat-map-canvas {
     width: 100%;
-    height: 580px;
+    height: 490px;
     border-radius: 10px;
     background: #090d16;
     border: 1px solid rgba(255,255,255,0.08);
@@ -56,44 +59,120 @@
     border-radius: 10px;
     display: flex;
     flex-direction: column;
-    height: 580px;
+    height: 490px;
     overflow: hidden;
 }
 .threat-feed-header {
-    padding: 14px 18px;
+    padding: 12px 16px;
     border-bottom: 1px solid rgba(255,255,255,0.08);
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
+}
+.threat-feed-search {
+    padding: 8px 14px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+}
+.threat-feed-search input {
+    width: 100%;
+    background: rgba(15,23,42,0.8);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 6px;
+    padding: 7px 10px;
+    color: #e2e8f0;
+    font-size: 11.5px;
+    outline: none;
+}
+.threat-feed-search input:focus {
+    border-color: var(--red);
 }
 .threat-feed-list {
     flex: 1;
     overflow-y: auto;
-    padding: 8px 0;
+    padding: 4px 0;
 }
 .threat-feed-item {
-    padding: 10px 16px;
-    border-bottom: 1px solid rgba(255,255,255,0.04);
+    padding: 10px 14px;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+    border-left: 3px solid transparent;
     display: flex;
-    align-items: center;
-    gap: 12px;
-    transition: background 0.15s;
+    align-items: flex-start;
+    gap: 10px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
     font-size: 11.5px;
 }
 .threat-feed-item:hover {
-    background: rgba(255,255,255,0.03);
+    background: rgba(239,68,68,0.08);
+}
+.threat-feed-item.active {
+    background: rgba(239,68,68,0.14);
+    border-left-color: #ef4444;
 }
 .threat-feed-flag {
-    font-size: 20px;
-    line-height: 1;
+    font-size: 18px;
+    line-height: 1.1;
+    margin-top: 2px;
 }
-.pulse-threat-critical {
-    animation: pulse-red 2s infinite;
+.alert-detail-card {
+    background: #0f172a;
+    border: 1px solid rgba(239,68,68,0.3);
+    border-radius: 10px;
+    padding: 18px 20px;
+    transition: border-color 0.2s;
 }
-@keyframes pulse-red {
-    0% { r: 6; fill-opacity: 0.9; }
-    50% { r: 12; fill-opacity: 0.3; }
-    100% { r: 6; fill-opacity: 0.9; }
+.alert-detail-empty {
+    border-color: rgba(255,255,255,0.08);
+    color: #94a3b8;
+    text-align: center;
+    padding: 22px;
+    font-size: 12.5px;
+}
+.alert-detail-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 14px;
+}
+@media (max-width: 1024px) {
+    .alert-detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+    .alert-detail-grid { grid-template-columns: 1fr; }
+}
+.alert-meta-box {
+    background: rgba(15,23,42,0.75);
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 7px;
+    padding: 10px 12px;
+}
+.alert-meta-label {
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #64748b;
+    letter-spacing: 0.7px;
+    text-transform: uppercase;
+    margin-bottom: 4px;
+}
+.alert-meta-val {
+    font-size: 12px;
+    font-weight: 600;
+    color: #f8fafc;
+    overflow-wrap: anywhere;
+}
+.alert-payload-box {
+    margin-top: 12px;
+    background: rgba(2,6,23,0.75);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 7px;
+    padding: 12px 14px;
+    font-family: var(--font-mono, monospace);
+    font-size: 11.5px;
+    color: #fca5a5;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 </style>
 {% endblock %}
@@ -103,18 +182,18 @@
     <div class="threat-stats-bar">
         <div class="threat-stat-box">
             <div class="threat-stat-val" id="stat-threat-points" style="color:var(--red)">0</div>
-            <div class="threat-stat-label">ACTIVE THREAT ORIGINS</div>
+            <div class="threat-stat-label">OPEN CRITICAL ALERTS</div>
         </div>
         <div class="threat-stat-box">
-            <div class="threat-stat-val" id="stat-server-points" style="color:var(--cyan)">0</div>
-            <div class="threat-stat-label">PROTECTED NODES</div>
+            <div class="threat-stat-val" id="stat-affected-targets" style="color:var(--cyan)">0</div>
+            <div class="threat-stat-label">AFFECTED TARGETS</div>
         </div>
         <div class="threat-stat-box">
-            <div class="threat-stat-val" id="stat-top-city" style="color:var(--amber); font-size:18px; line-height:32px">Detecting...</div>
-            <div class="threat-stat-label">TOP ORIGIN CITY</div>
+            <div class="threat-stat-val" id="stat-top-city" style="color:var(--amber); font-size:16px; line-height:30px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">Scanning...</div>
+            <div class="threat-stat-label">TOP CRITICAL ORIGIN</div>
         </div>
         <div class="threat-stat-box">
-            <div class="threat-stat-val" style="color:var(--green); font-size:18px; line-height:32px">OFFLINE ACTIVE</div>
+            <div class="threat-stat-val" style="color:var(--green); font-size:16px; line-height:30px">OFFLINE ACTIVE</div>
             <div class="threat-stat-label">GEOIP RESOLUTION ENGINE</div>
         </div>
     </div>
@@ -123,23 +202,38 @@
         <!-- Interactive Leaflet Map Canvas -->
         <div style="position:relative">
             <div id="threat-map-canvas"></div>
-            <div style="position:absolute; bottom:14px; left:14px; z-index:1000; background:rgba(15,23,42,0.9); border:1px solid rgba(255,255,255,0.12); border-radius:6px; padding:8px 12px; font-size:11px; display:flex; gap:16px; backdrop-filter:blur(6px)">
-                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:var(--cyan); display:inline-block"></span> Monitored Infrastructure</div>
-                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:var(--red); display:inline-block"></span> Attack / Threat Origin</div>
-                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:var(--amber); display:inline-block"></span> Suspicious Probe</div>
+            <button type="button" onclick="resetThreatMapView()" title="Reset zoom to fit active critical alerts"
+                style="position:absolute; top:12px; right:12px; z-index:1000; background:rgba(15,23,42,0.92); border:1px solid rgba(56,189,248,0.45); color:#38bdf8; border-radius:6px; padding:6px 12px; font-size:11px; font-weight:700; cursor:pointer; backdrop-filter:blur(6px)">
+                ↻ Fit All Alerts
+            </button>
+            <div style="position:absolute; bottom:12px; left:12px; z-index:1000; background:rgba(15,23,42,0.92); border:1px solid rgba(255,255,255,0.12); border-radius:6px; padding:7px 12px; font-size:11px; display:flex; gap:14px; flex-wrap:wrap; backdrop-filter:blur(6px)">
+                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:#ef4444; display:inline-block"></span> Critical (External Origin)</div>
+                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:#f59e0b; display:inline-block"></span> Critical (Internal / Host Origin)</div>
+                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:#38bdf8; display:inline-block"></span> Selected Alert</div>
             </div>
         </div>
 
-        <!-- Live Threat Feed Sidebar -->
+        <!-- Live Threat & Origin Feed (Active Open Critical Alerts Only) -->
         <div class="threat-feed-card">
             <div class="threat-feed-header">
-                <div style="font-weight:700; font-size:12px; color:#f8fafc; letter-spacing:0.5px">LIVE THREAT & ORIGIN FEED</div>
-                <span id="feed-live-indicator" style="font-size:10px; font-weight:700; color:var(--green)">● LIVE</span>
+                <div style="display:flex; align-items:center; gap:8px; min-width:0">
+                    <span style="font-weight:700; font-size:12px; color:#f8fafc; letter-spacing:0.5px">LIVE THREAT & ORIGIN FEED</span>
+                    <span style="font-size:9px; font-weight:800; background:rgba(239,68,68,0.2); color:#f87171; border:1px solid rgba(239,68,68,0.4); padding:2px 6px; border-radius:4px">CRITICAL • OPEN</span>
+                </div>
+                <span id="feed-live-indicator" style="font-size:10px; font-weight:700; color:var(--green); flex-shrink:0">● LIVE</span>
+            </div>
+            <div class="threat-feed-search">
+                <input type="text" id="threat-feed-filter" placeholder="Filter critical alerts by IP, title, host..." oninput="applyFeedFilter()">
             </div>
             <div class="threat-feed-list" id="threat-feed-container">
-                <div style="padding:40px 20px; text-align:center; color:var(--text3); font-size:12px">Loading threat origin telemetry...</div>
+                <div style="padding:40px 20px; text-align:center; color:var(--text3); font-size:12px">Loading active open critical alerts...</div>
             </div>
         </div>
+    </div>
+
+    <!-- Dedicated Selected Critical Alert Inspector -->
+    <div id="critical-alert-detail-panel" class="alert-detail-card alert-detail-empty">
+        Click any active <strong>CRITICAL</strong> alert marker on the map or row in <strong>LIVE THREAT &amp; ORIGIN FEED</strong> to zoom to its location and inspect alert details.
     </div>
 </div>
 {% endblock %}
@@ -148,136 +242,326 @@
 <script>
 let threatMap = null;
 let threatMarkersLayer = null;
+let allCriticalAlerts = [];
+let filteredCriticalAlerts = [];
+let markerByKey = {};
+let selectedAlertKey = null;
+let lastPayloadSignature = '';
+let initialBoundsApplied = false;
+
+function escapeHtml(str) {
+    if (!str && str !== 0) return '';
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 
 function initThreatMap() {
     if (threatMap) return;
-
     const mapEl = document.getElementById('threat-map-canvas');
-    if (!mapEl || typeof L === 'undefined') return;
+    if (!mapEl || typeof L === 'undefined') {
+        if (mapEl && !mapEl.dataset.fallbackShown) {
+            mapEl.dataset.fallbackShown = '1';
+            mapEl.innerHTML = '<div style="height:100%;display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:12px;padding:20px;text-align:center">Map tile library unavailable offline — click any CRITICAL alert in the feed to inspect details.</div>';
+        }
+        return;
+    }
 
-    // Center on India [22.0, 78.9] with zoom 5
     threatMap = L.map('threat-map-canvas', {
         zoomControl: true,
         attributionControl: false
     }).setView([22.5, 78.9], 5);
 
-    // OpenStreetMap dark cyber tile layer (100% free, no API key required, zero watermarks)
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 19,
         subdomains: ['a', 'b', 'c']
     }).addTo(threatMap);
 
     threatMarkersLayer = L.layerGroup().addTo(threatMap);
-    loadThreatMapData();
 }
 
 async function loadThreatMapData() {
     try {
         const res = await fetch('/api/dashboard/geoip');
-        const points = await res.json();
-        renderMapPoints(points);
+        if (!res.ok) return;
+        const data = await res.json();
+        const items = Array.isArray(data) ? data : (data.items || []);
+        const summary = Array.isArray(data) ? null : (data.summary || null);
+
+        const sig = JSON.stringify(items.map(i => [i.key, i.occurrences, i.last_seen, i.status]));
+        if (sig === lastPayloadSignature) return;
+        lastPayloadSignature = sig;
+
+        allCriticalAlerts = items;
+        updateStatsBar(items, summary);
+        applyFeedFilter(false);
+        renderMapMarkers(items);
+
+        if (!initialBoundsApplied && items.length > 0) {
+            initialBoundsApplied = true;
+            fitMapToCriticalAlerts(items);
+        }
+
+        if (selectedAlertKey) {
+            const stillOpen = items.find(i => i.key === selectedAlertKey);
+            if (stillOpen) {
+                renderSelectedAlertDetails(stillOpen);
+                updateMarkerStyles();
+            } else {
+                selectedAlertKey = null;
+                renderEmptyAlertDetail();
+            }
+        } else if (items.length === 0) {
+            renderEmptyAlertDetail();
+        }
     } catch (e) {
-        console.warn('Error loading geoip data:', e);
+        console.warn('Error loading critical threat map data:', e);
     }
 }
 
-function renderMapPoints(points) {
-    if (!threatMap || !threatMarkersLayer || !Array.isArray(points)) return;
+function updateStatsBar(items, summary) {
+    const totalCritical = summary ? summary.total_critical : items.length;
+    const affectedTargets = summary
+        ? summary.affected_targets
+        : new Set(items.map(i => `${i.source_category}:${i.target_id || i.target_name}`)).size;
+    const topOrigin = summary
+        ? summary.top_origin
+        : (items[0] ? (items[0].city || items[0].ip) : 'None');
 
+    const elThreats = document.getElementById('stat-threat-points');
+    if (elThreats) elThreats.innerText = totalCritical;
+
+    const elTargets = document.getElementById('stat-affected-targets');
+    if (elTargets) elTargets.innerText = affectedTargets;
+
+    const elCity = document.getElementById('stat-top-city');
+    if (elCity) elCity.innerText = topOrigin || 'None';
+}
+
+function renderMapMarkers(items) {
+    if (!threatMap || !threatMarkersLayer) return;
     threatMarkersLayer.clearLayers();
+    markerByKey = {};
 
-    let threatCount = 0;
-    let serverCount = 0;
-    const cityCounts = {};
-    const feedItems = [];
-
-    points.forEach(pt => {
-        if (!pt.lat || !pt.lon) return;
-
-        const isServer = pt.type === 'server';
-        if (isServer) serverCount++;
-        else threatCount++;
-
-        const city = pt.city || 'Unknown';
-        cityCounts[city] = (cityCounts[city] || 0) + 1;
-
-        let color = '#38bdf8'; // cyan for server
-        let radius = 7;
-        if (!isServer) {
-            color = pt.severity === 'critical' ? '#ef4444' : '#f59e0b';
-            radius = pt.severity === 'critical' ? 9 : 7;
-        }
-
+    items.forEach(pt => {
+        if (pt.lat === null || pt.lat === undefined || pt.lon === null || pt.lon === undefined) return;
+        const isSelected = (pt.key === selectedAlertKey);
+        const baseColor = pt.is_internal_origin ? '#f59e0b' : '#ef4444';
         const marker = L.circleMarker([pt.lat, pt.lon], {
-            radius: radius,
-            color: color,
-            fillColor: color,
-            fillOpacity: 0.7,
-            weight: 2
+            radius: isSelected ? 12 : 8,
+            color: isSelected ? '#38bdf8' : baseColor,
+            fillColor: isSelected ? '#38bdf8' : baseColor,
+            fillOpacity: isSelected ? 0.9 : 0.75,
+            weight: isSelected ? 3 : 2
         });
 
-        const flag = pt.flag || '🌐';
-        const popupContent = `
-            <div style="font-family:sans-serif; font-size:12px; color:#0f172a; min-width:160px">
-                <div style="font-weight:700; margin-bottom:4px; font-size:13px">${flag} ${escapeHtml(city)}, ${escapeHtml(pt.country || '')}</div>
-                <div>IP: <b style="font-family:monospace">${escapeHtml(pt.ip)}</b></div>
-                <div>Role: <b>${isServer ? 'Protected Server' : (pt.severity || 'Threat').toUpperCase()}</b></div>
+        const popupHtml = `
+            <div style="font-family:sans-serif; font-size:12px; color:#0f172a; min-width:190px; max-width:260px">
+                <div style="font-weight:800; color:#dc2626; font-size:10px; margin-bottom:2px">CRITICAL • ${escapeHtml(pt.source_label)}</div>
+                <div style="font-weight:700; margin-bottom:4px; font-size:12.5px">${escapeHtml(pt.title)}</div>
+                <div>${pt.flag || '🌐'} <b>${escapeHtml(pt.city || 'Unknown')}</b>, ${escapeHtml(pt.country || '')}</div>
+                <div>Origin IP: <b style="font-family:monospace">${escapeHtml(pt.ip)}</b></div>
+                <div>Target: <b>${escapeHtml(pt.target_name)}</b></div>
             </div>
         `;
-
-        marker.bindPopup(popupContent);
+        marker.bindPopup(popupHtml);
+        marker.on('click', () => selectCriticalAlert(pt.key, { scrollFeed: true, zoomToMarker: true }));
         threatMarkersLayer.addLayer(marker);
-
-        feedItems.push(pt);
+        markerByKey[pt.key] = marker;
     });
+}
 
-    // Update Stats Bar
-    const elThreats = document.getElementById('stat-threat-points');
-    if (elThreats) elThreats.innerText = threatCount;
+function updateMarkerStyles() {
+    Object.entries(markerByKey).forEach(([key, marker]) => {
+        const pt = allCriticalAlerts.find(i => i.key === key);
+        if (!pt) return;
+        const isSelected = (key === selectedAlertKey);
+        const baseColor = pt.is_internal_origin ? '#f59e0b' : '#ef4444';
+        marker.setStyle({
+            radius: isSelected ? 12 : 8,
+            color: isSelected ? '#38bdf8' : baseColor,
+            fillColor: isSelected ? '#38bdf8' : baseColor,
+            fillOpacity: isSelected ? 0.9 : 0.75,
+            weight: isSelected ? 3 : 2
+        });
+        if (isSelected) {
+            marker.bringToFront();
+        }
+    });
+}
 
-    const elServers = document.getElementById('stat-server-points');
-    if (elServers) elServers.innerText = serverCount;
+function applyFeedFilter(rehighlight = true) {
+    const q = (document.getElementById('threat-feed-filter')?.value || '').toLowerCase().trim();
+    filteredCriticalAlerts = !q
+        ? allCriticalAlerts
+        : allCriticalAlerts.filter(pt =>
+            (pt.ip || '').toLowerCase().includes(q) ||
+            (pt.title || '').toLowerCase().includes(q) ||
+            (pt.target_name || '').toLowerCase().includes(q) ||
+            (pt.city || '').toLowerCase().includes(q) ||
+            (pt.country || '').toLowerCase().includes(q) ||
+            (pt.message || '').toLowerCase().includes(q)
+        );
+    renderFeedList(filteredCriticalAlerts);
+    if (rehighlight && selectedAlertKey) {
+        updateFeedSelectionUI();
+    }
+}
 
-    const topCity = Object.entries(cityCounts).sort((a,b) => b[1] - a[1])[0];
-    const elCity = document.getElementById('stat-top-city');
-    if (elCity) elCity.innerText = topCity ? `${topCity[0]}` : 'India';
-
-    // Render Feed List
+function renderFeedList(items) {
     const feedEl = document.getElementById('threat-feed-container');
-    if (feedEl) {
-        if (!feedItems.length) {
-            feedEl.innerHTML = '<div style="padding:40px 20px; text-align:center; color:var(--text3); font-size:12px">No recent threat origins recorded.</div>';
-        } else {
-            feedEl.innerHTML = feedItems.map(pt => {
-                const isServer = pt.type === 'server';
-                const flag = pt.flag || '🌐';
-                const color = isServer ? 'var(--cyan)' : (pt.severity === 'critical' ? 'var(--red)' : 'var(--amber)');
-                const label = isServer ? 'PROTECTED NODE' : (pt.severity || 'THREAT').toUpperCase();
+    if (!feedEl) return;
 
-                return `
-                    <div class="threat-feed-item">
-                        <div class="threat-feed-flag">${flag}</div>
-                        <div style="flex:1; min-width:0">
-                            <div style="font-weight:700; color:#f8fafc; font-family:monospace">${escapeHtml(pt.ip)}</div>
-                            <div style="color:var(--text3); font-size:10.5px">${escapeHtml(pt.city || 'Regional')}, ${escapeHtml(pt.country || '')}</div>
-                        </div>
-                        <div style="text-align:right">
-                            <span style="font-size:9.5px; font-weight:800; color:${color}; padding:2px 6px; border-radius:4px; background:rgba(255,255,255,0.05); font-family:monospace">${label}</span>
-                        </div>
+    if (!items.length) {
+        feedEl.innerHTML = '<div style="padding:40px 20px; text-align:center; color:var(--text3); font-size:12px">No active open critical alerts matching current scope.</div>';
+        return;
+    }
+
+    feedEl.innerHTML = items.map(pt => {
+        const isActive = (pt.key === selectedAlertKey);
+        const badgeColor = pt.source_category === 'web' ? '#38bdf8' : '#f87171';
+        return `
+            <div class="threat-feed-item ${isActive ? 'active' : ''}" data-alert-key="${escapeHtml(pt.key)}" onclick="selectCriticalAlert(this.getAttribute('data-alert-key'), { scrollFeed: false, zoomToMarker: true })">
+                <div class="threat-feed-flag">${pt.flag || '🌐'}</div>
+                <div style="flex:1; min-width:0">
+                    <div style="font-weight:700; color:#f8fafc; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">${escapeHtml(pt.title)}</div>
+                    <div style="color:#cbd5e1; font-size:10.5px; font-family:monospace; margin-top:2px">
+                        ${escapeHtml(pt.ip)} <span style="color:#64748b">→</span> ${escapeHtml(pt.target_name)}
                     </div>
-                `;
-            }).join('');
+                    <div style="color:#64748b; font-size:10px; margin-top:2px">
+                        ${escapeHtml(pt.city || 'Unknown')}${pt.last_seen ? ` · ${escapeHtml(pt.last_seen)}` : ''}${pt.occurrences > 1 ? ` · ×${pt.occurrences}` : ''}
+                    </div>
+                </div>
+                <div style="text-align:right; flex-shrink:0; display:flex; flex-direction:column; align-items:flex-end; gap:4px">
+                    <span style="font-size:9px; font-weight:800; color:#ef4444; background:rgba(239,68,68,0.16); padding:2px 6px; border-radius:4px; font-family:monospace">CRITICAL</span>
+                    <span style="font-size:8.5px; font-weight:700; color:${badgeColor}; font-family:monospace">${escapeHtml(pt.source_label)}</span>
+                </div>
+            </div>
+        `;
+    }).join('');
+}
+
+function updateFeedSelectionUI() {
+    document.querySelectorAll('.threat-feed-item').forEach(el => {
+        el.classList.toggle('active', el.getAttribute('data-alert-key') === selectedAlertKey);
+    });
+}
+
+function selectCriticalAlert(alertKey, opts = {}) {
+    const pt = allCriticalAlerts.find(i => i.key === alertKey);
+    if (!pt) return;
+
+    selectedAlertKey = alertKey;
+    updateFeedSelectionUI();
+    updateMarkerStyles();
+    renderSelectedAlertDetails(pt);
+
+    if (opts.scrollFeed) {
+        const el = Array.from(document.querySelectorAll('.threat-feed-item')).find(n => n.getAttribute('data-alert-key') === alertKey);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+
+    if (opts.zoomToMarker !== false && threatMap && pt.lat !== null && pt.lat !== undefined) {
+        threatMap.flyTo([pt.lat, pt.lon], 10, { duration: 0.65 });
+        const marker = markerByKey[alertKey];
+        if (marker) {
+            marker.openPopup();
         }
     }
 }
 
-function escapeHtml(str) {
-    if (!str) return '';
-    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+function fitMapToCriticalAlerts(items) {
+    if (!threatMap || !items || !items.length) {
+        if (threatMap) threatMap.flyTo([22.5, 78.9], 5, { duration: 0.5 });
+        return;
+    }
+    const coords = items.filter(p => p.lat != null && p.lon != null).map(p => [p.lat, p.lon]);
+    if (!coords.length) {
+        threatMap.flyTo([22.5, 78.9], 5, { duration: 0.5 });
+        return;
+    }
+    if (coords.length === 1) {
+        threatMap.setView(coords[0], 7);
+        return;
+    }
+    const bounds = L.latLngBounds(coords);
+    threatMap.fitBounds(bounds, { padding: [36, 36], maxZoom: 8 });
+}
+
+function resetThreatMapView() {
+    fitMapToCriticalAlerts(allCriticalAlerts);
+}
+
+function renderEmptyAlertDetail() {
+    const panel = document.getElementById('critical-alert-detail-panel');
+    if (!panel) return;
+    panel.className = 'alert-detail-card alert-detail-empty';
+    panel.innerHTML = allCriticalAlerts.length
+        ? 'Click any active <strong>CRITICAL</strong> alert marker on the map or row in <strong>LIVE THREAT &amp; ORIGIN FEED</strong> to zoom to its location and inspect alert details.'
+        : 'No active open <strong>CRITICAL</strong> alerts right now. Threat Map displays strictly active critical threats.';
+}
+
+function renderSelectedAlertDetails(pt) {
+    const panel = document.getElementById('critical-alert-detail-panel');
+    if (!panel || !pt) return;
+
+    panel.className = 'alert-detail-card';
+    const geoText = [pt.city, pt.region, pt.country].filter(Boolean).join(', ');
+    const actionLabel = pt.source_category === 'web' ? 'Open Websites SIEM →' : 'Open Alerts Queue →';
+
+    panel.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px">
+            <div>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px">
+                    <span style="font-size:10px; font-weight:800; background:rgba(239,68,68,0.2); color:#f87171; border:1px solid rgba(239,68,68,0.45); padding:2px 8px; border-radius:4px">CRITICAL</span>
+                    <span style="font-size:10px; font-weight:700; background:rgba(56,189,248,0.12); color:#38bdf8; border:1px solid rgba(56,189,248,0.3); padding:2px 8px; border-radius:4px">${escapeHtml(pt.source_label)}</span>
+                    <span style="font-size:10px; font-weight:700; color:#94a3b8; font-family:monospace">${escapeHtml(pt.status)} • ${escapeHtml(pt.alert_type)}</span>
+                </div>
+                <h3 style="margin:0; font-size:16px; font-weight:700; color:#f8fafc">${escapeHtml(pt.title)}</h3>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center">
+                <button type="button" class="btn btn-glass" style="font-size:11px; padding:6px 12px" onclick="resetThreatMapView()">↻ Reset Map Zoom</button>
+                <a href="${escapeHtml(pt.action_url || '/alerts')}" class="btn btn-primary" style="font-size:11px; padding:6px 12px; text-decoration:none">${actionLabel}</a>
+            </div>
+        </div>
+
+        <div class="alert-detail-grid">
+            <div class="alert-meta-box">
+                <div class="alert-meta-label">Origin IP &amp; Geo Location</div>
+                <div class="alert-meta-val" style="font-family:monospace">${pt.flag || '🌐'} ${escapeHtml(pt.ip)}</div>
+                <div style="font-size:11px; color:#94a3b8; margin-top:3px">${escapeHtml(geoText)}${pt.isp ? ` · ${escapeHtml(pt.isp)}` : ''}</div>
+                <div style="font-size:10px; color:#64748b; font-family:monospace; margin-top:2px">${pt.lat}, ${pt.lon}</div>
+            </div>
+
+            <div class="alert-meta-box">
+                <div class="alert-meta-label">Affected Target &amp; Project</div>
+                <div class="alert-meta-val">${escapeHtml(pt.target_name)}</div>
+                <div style="font-size:11px; color:#94a3b8; margin-top:3px">${escapeHtml(pt.target_url || pt.node || '')}</div>
+                <div style="font-size:10px; color:#38bdf8; margin-top:2px">Project: ${escapeHtml(pt.project_name)}</div>
+            </div>
+
+            <div class="alert-meta-box">
+                <div class="alert-meta-label">MITRE ATT&amp;CK / Identity</div>
+                <div class="alert-meta-val">${escapeHtml(pt.mitre || 'Active Critical Detection')}</div>
+                <div style="font-size:11px; color:#94a3b8; margin-top:3px">User / Actor: ${escapeHtml(pt.user_name || 'N/A')}</div>
+            </div>
+
+            <div class="alert-meta-box">
+                <div class="alert-meta-label">Timeline &amp; Occurrences</div>
+                <div class="alert-meta-val">${pt.occurrences || 1} event(s)</div>
+                <div style="font-size:11px; color:#94a3b8; margin-top:3px">Last seen: ${escapeHtml(pt.last_seen || 'N/A')}</div>
+                ${pt.first_seen ? `<div style="font-size:10px; color:#64748b; margin-top:2px">First seen: ${escapeHtml(pt.first_seen)}</div>` : ''}
+            </div>
+        </div>
+
+        <div class="alert-payload-box">
+            <span style="color:#94a3b8; font-weight:700; text-transform:uppercase; font-size:10px; margin-right:6px">Evidence / Payload / Message:</span>
+            ${escapeHtml(pt.message || pt.url_path || pt.title)}
+        </div>
+    `;
 }
 
 document.addEventListener('DOMContentLoaded', () => {
     initThreatMap();
+    loadThreatMapData();
     setInterval(loadThreatMapData, 15000);
 });
 </script>

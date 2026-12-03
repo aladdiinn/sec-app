@@ -394,7 +394,19 @@ class TestPlaywrightUISmoke(unittest.TestCase):
             f"() => document.body.innerText.includes('@{self.smoke_user}') && document.body.innerText.includes('UI Smoke Admin')",
             timeout=10000,
         )
-        self._assert_clean_page(ctx, page, errs, s500, "/projects/select -> /assets & /user-management")
+
+        # 3. Threat Map renders ONLY active open critical alert, zooms on click, and displays detail panel
+        page.goto(f"{self.base_url}/threat-map", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function(
+            "() => document.body.innerText.includes('Smoke Critical Alert') && !document.body.innerText.includes('PROTECTED NODE')",
+            timeout=10000,
+        )
+        page.locator(".threat-feed-item").first.click()
+        page.wait_for_function(
+            "() => { const p = document.getElementById('critical-alert-detail-panel'); return p && p.textContent.includes('Smoke Critical Alert') && p.textContent.includes('Evidence / Payload / Message:'); }",
+            timeout=8000,
+        )
+        self._assert_clean_page(ctx, page, errs, s500, "/projects/select -> /assets & /user-management & /threat-map")
 
 
 if __name__ == "__main__":

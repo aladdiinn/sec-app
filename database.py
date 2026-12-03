@@ -8153,6 +8153,151 @@ def clear_threat(ip: str):
     finally:
         conn.close()
 
+def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
+    """Fetch active/open CRITICAL alerts and incidents across Website SIEM and Server SIEM."""
+    conn = get_db_connection()
+    if not conn:
+        return []
+
+    cap = max(1, min(int(limit or 100), 200))
+    items = []
+    seen_incident_ids = set()
+
+    try:
+        with conn.cursor() as cur:
+            # 1. Website SIEM active open CRITICAL incidents (app_incidents)
+            app_details_map = {}
+            try:
+                cur.execute("""
+                    SELECT application_id, client_ip, event_type, url_path, node, status_code, event_time
+                    FROM app_events
+                    WHERE LOWER(COALESCE(severity, '')) = 'critical'
+                      AND LOWER(COALESCE(status, 'open')) IN ('open', 'investigating', 'active', '')
+                    ORDER BY event_time DESC
+                    LIMIT %s;
+                """, (cap * 2,))
+                for ev in (cur.fetchall() or []):
+                    k = (ev.get("application_id"), str(ev.get("client_ip") or "").strip())
+                    if k not in app_details_map:
+                        app_details_map[k] = ev
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+            try:
+                app_pid_sql, app_pid_params = _build_pid_filter("a.project_id", project_id)
+                cur.execute(f"""
+                    SELECT ai.id, ai.application_id, ai.title, ai.attacker_key, ai.client_ip, ai.user_name,
+                           ai.severity, ai.status, ai.events_count, ai.stages_count, ai.mitre_tactics,
+                           ai.first_event_at, ai.last_event_at,
+                           a.name AS target_name, a.primary_url, a.project_id,
+                           COALESCE(p.name, 'Unassigned') AS project_name
+                    FROM app_incidents ai
+                    JOIN applications a ON a.id = ai.application_id
+                    LEFT JOIN projects p ON p.id = a.project_id
+                    WHERE LOWER(COALESCE(ai.severity, '')) = 'critical'
+                      AND LOWER(COALESCE(ai.status, 'open')) IN ('open', 'investigating', 'active', '')
+                      {app_pid_sql}
+                    ORDER BY COALESCE(ai.last_event_at, ai.first_event_at) DESC
+                    LIMIT %s;
+                """, tuple(app_pid_params + [cap]))
+                for row in (cur.fetchall() or []):
+                    rec = dict(row)
+                    det = app_details_map.get((rec.get("application_id"), str(rec.get("client_ip") or "").strip())) or {}
+                    rec["source_category"] = "web"
+                    rec["alert_type"] = det.get("event_type") or "WEB_CRITICAL_INCIDENT"
+                    rec["url_path"] = det.get("url_path") or ""
+                    rec["node"] = det.get("node") or ""
+                    rec["status_code"] = det.get("status_code")
+                    rec["event_time"] = rec.get("last_event_at") or rec.get("first_event_at")
+                    rec["first_seen"] = rec.get("first_event_at")
+                    rec["occurrences"] = rec.get("events_count") or 1
+                    items.append(rec)
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+            # 2. Server SIEM active open CRITICAL incidents
+            srv_pid_sql, srv_pid_params = _build_pid_filter("s.project_id", project_id)
+            try:
+                cur.execute(f"""
+                    SELECT i.id, i.server_id, i.title, i.severity, i.description, i.status, i.assigned_to,
+                           i.occurrences, i.evidence_data,
+                           COALESCE(i.last_seen, i.updated_at, i.created_at) AS event_time,
+                           COALESCE(i.first_seen, i.created_at) AS first_seen,
+                           COALESCE(s.hostname, s.name) AS target_name,
+                           COALESCE(s.ip_address, s.ip) AS server_ip,
+                           s.project_id,
+                           COALESCE(p.name, 'Unassigned') AS project_name
+                    FROM incidents i
+                    LEFT JOIN servers s ON i.server_id = s.id
+                    LEFT JOIN projects p ON p.id = s.project_id
+                    WHERE LOWER(COALESCE(i.severity, '')) = 'critical'
+                      AND LOWER(COALESCE(i.status, 'open')) IN ('open', 'investigating', 'active', '')
+                      {srv_pid_sql}
+                    ORDER BY COALESCE(i.last_seen, i.updated_at, i.created_at) DESC
+                    LIMIT %s;
+                """, tuple(srv_pid_params + [cap]))
+                for row in (cur.fetchall() or []):
+                    rec = dict(row)
+                    seen_incident_ids.add(rec.get("id"))
+                    rec["source_category"] = "server_incident"
+                    rec["alert_type"] = "HOST_CRITICAL_INCIDENT"
+                    items.append(rec)
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+            # 3. Server SIEM unresolved open CRITICAL alerts (not already covered by an open incident)
+            try:
+                cur.execute(f"""
+                    SELECT a.id, a.server_id, a.case_id, a.alert_type, a.severity, a.title, a.message,
+                           a.status, a.is_resolved, a.mitre_tactic, a.mitre_technique,
+                           a.occurrences, a.evidence_data,
+                           COALESCE(a.last_seen, a.created_at) AS event_time,
+                           COALESCE(a.first_seen, a.created_at) AS first_seen,
+                           COALESCE(s.hostname, s.name) AS target_name,
+                           COALESCE(s.ip_address, s.ip) AS server_ip,
+                           s.project_id,
+                           COALESCE(p.name, 'Unassigned') AS project_name
+                    FROM alerts a
+                    LEFT JOIN servers s ON a.server_id = s.id
+                    LEFT JOIN projects p ON p.id = s.project_id
+                    WHERE LOWER(COALESCE(a.severity, '')) = 'critical'
+                      AND a.is_resolved IS NOT TRUE
+                      AND LOWER(COALESCE(a.status, 'open')) IN ('open', 'investigating', 'active', '')
+                      {srv_pid_sql}
+                    ORDER BY COALESCE(a.last_seen, a.created_at) DESC
+                    LIMIT %s;
+                """, tuple(srv_pid_params + [cap]))
+                for row in (cur.fetchall() or []):
+                    rec = dict(row)
+                    cid = rec.get("case_id")
+                    if cid and cid in seen_incident_ids:
+                        continue
+                    rec["source_category"] = "server_alert"
+                    items.append(rec)
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+        items.sort(key=lambda r: str(r.get("event_time") or ""), reverse=True)
+        return items[:cap]
+    except Exception as e:
+        logger.error(f"Error in get_active_critical_threat_alerts: {e}")
+        return []
+    finally:
+        conn.close()
+
+
 def get_threat_map_points():
     """Return geo-located threat dots from real failed logins, threat intel, and servers in DB, excluding dismissed IPs."""
     conn = get_db_connection()

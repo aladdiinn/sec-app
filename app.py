@@ -2124,69 +2124,186 @@ async def api_get_counts(request: Request):
     counts["maintenance_servers"] = 0
     return counts
 
-@app.get("/api/dashboard/geoip")
-async def api_get_geoip(request: Request):
+_IPV4_EXTRACT_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
+
+def _extract_critical_alert_origin_ip(raw_client_ip: str = "", evidence_data=None, text_blob: str = "", fallback_ip: str = "") -> str:
+    """Resolve highest-signal origin IP (prefer valid non-loopback public IP over internal/fallback server IP)."""
+    import ipaddress
+
+    candidates = []
+    if raw_client_ip and str(raw_client_ip).strip() not in ("", "-", "unknown", "0.0.0.0"):
+        candidates.append(str(raw_client_ip).split(",")[0].strip())
+
+    ev = {}
+    if isinstance(evidence_data, str) and evidence_data.strip().startswith("{"):
+        try:
+            ev = json.loads(evidence_data)
+        except Exception:
+            ev = {}
+    elif isinstance(evidence_data, dict):
+        ev = evidence_data
+
+    if isinstance(ev, dict):
+        mf = ev.get("matched_fields") if isinstance(ev.get("matched_fields"), dict) else {}
+        for k in ("source_ip", "client_ip", "attacker_ip", "rhost", "ip"):
+            val = mf.get(k) or ev.get(k)
+            if val:
+                candidates.append(str(val).split(",")[0].strip())
+
+    if text_blob:
+        candidates.extend(_IPV4_EXTRACT_RE.findall(str(text_blob)))
+
+    if fallback_ip and str(fallback_ip).strip() not in ("", "-", "unknown", "0.0.0.0"):
+        candidates.append(str(fallback_ip).split(",")[0].strip())
+
+    first_valid_private = None
+    for cand in candidates:
+        try:
+            ip_obj = ipaddress.ip_address(cand)
+            if ip_obj.is_unspecified or ip_obj.is_multicast:
+                continue
+            if not (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved):
+                return str(ip_obj)
+            if not first_valid_private and not ip_obj.is_loopback:
+                first_valid_private = str(ip_obj)
+        except ValueError:
+            continue
+
+    return first_valid_private or (str(fallback_ip).strip() or "127.0.0.1")
+
+
+def _build_critical_threat_map_payload(request: Request) -> dict:
+    """Return strictly active, open CRITICAL alerts across Web & Server SIEM with GeoIP and click details."""
+    import math
     pid = get_effective_project_id(request)
-    servers = db.get_servers(project_id=pid)
-    points = []
-    seen_ips = set()
+    raw_items = db.get_active_critical_threat_alerts(project_id=pid, limit=100)
 
-    for s in servers:
-        ip = (s.get("ip") or "").strip()
-        if ip and ip not in seen_ips:
-            seen_ips.add(ip)
-            geo = geoip_service.get_ip_location(ip)
-            lat = geo.get("lat") or 19.0760
-            lon = geo.get("lon") or 72.8777
-            points.append({
-                "ip": ip,
-                "lat": lat,
-                "lon": lon,
-                "city": geo.get("city") or s.get("hostname", "Node"),
-                "country": geo.get("country") or "India",
-                "flag": geo.get("flag", "⚙️"),
-                "severity": s.get("severity", "info"),
-                "type": "server"
-            })
+    coord_counts = {}
+    enriched_items = []
+    affected_targets = set()
+    origin_counts = {}
+    external_origins = 0
 
-    try:
-        conn = db.get_db_connection()
-        if conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT DISTINCT ON (client_ip) client_ip, severity, event_type, node
-                    FROM app_events
-                    WHERE client_ip IS NOT NULL AND client_ip != '' AND client_ip NOT IN ('-', 'unknown')
-                    ORDER BY client_ip, event_time DESC
-                    LIMIT 25;
-                """)
-                rows = cur.fetchall()
-                for r in rows:
-                    c_ip = r["client_ip"]
-                    if c_ip in seen_ips:
-                        continue
-                    seen_ips.add(c_ip)
-                    geo = geoip_service.get_ip_location(c_ip)
-                    lat = geo.get("lat")
-                    lon = geo.get("lon")
-                    if lat is not None and lon is not None:
-                        points.append({
-                            "ip": c_ip,
-                            "lat": lat,
-                            "lon": lon,
-                            "city": geo.get("city") or "Attacker",
-                            "country": geo.get("country") or "Unknown",
-                            "flag": geo.get("flag", "🌐"),
-                            "severity": r.get("severity") or "high",
-                            "type": "threat"
-                        })
-            conn.close()
-    except Exception as e:
-        logger.warning(f"Error querying geoip points: {e}")
+    for idx, row in enumerate(raw_items):
+        src_cat = row.get("source_category") or "server_alert"
+        is_web = (src_cat == "web")
+        text_blob = row.get("message") or row.get("description") or row.get("url_path") or ""
+        origin_ip = _extract_critical_alert_origin_ip(
+            raw_client_ip=row.get("client_ip") or "",
+            evidence_data=row.get("evidence_data"),
+            text_blob=text_blob,
+            fallback_ip=row.get("server_ip") or "",
+        )
 
-    if not points:
-        points.append({"ip": "13.232.88.40", "lat": 19.0760, "lon": 72.8777, "city": "Mumbai", "country": "India", "flag": "🇮🇳", "severity": "info", "type": "server"})
-    return points
+        geo = geoip_service.get_ip_location(origin_ip)
+        is_internal = bool(geo.get("is_private"))
+        base_lat = geo.get("lat")
+        base_lon = geo.get("lon")
+        if base_lat is None or base_lon is None:
+            # Anchor internal-origin critical alerts to national ops center so clicking zooms on map
+            base_lat = 20.5937
+            base_lon = 78.9629
+
+        coord_key = (round(float(base_lat), 4), round(float(base_lon), 4))
+        slot = coord_counts.get(coord_key, 0)
+        coord_counts[coord_key] = slot + 1
+        if slot == 0:
+            lat, lon = float(base_lat), float(base_lon)
+        else:
+            angle = slot * 2.39996
+            radius = 0.015 * math.sqrt(slot)
+            lat = float(base_lat) + radius * math.sin(angle)
+            lon = float(base_lon) + radius * math.cos(angle)
+
+        city = (geo.get("city") or ("Internal Network" if is_internal else "External Origin"))
+        country = (geo.get("country") or ("Internal LAN" if is_internal else "Public Internet"))
+        flag = geo.get("flag") or ("🏢" if is_internal else "🌐")
+        if not is_internal:
+            external_origins += 1
+            origin_counts[city] = origin_counts.get(city, 0) + 1
+        else:
+            origin_counts[f"Internal ({origin_ip})"] = origin_counts.get(f"Internal ({origin_ip})", 0) + 1
+
+        target_name = row.get("target_name") or row.get("server_ip") or row.get("primary_url") or "Unknown Target"
+        target_id = row.get("application_id") if is_web else row.get("server_id")
+        affected_targets.add((src_cat, target_id or target_name))
+
+        mitre_parts = []
+        raw_mitre = row.get("mitre_tactics")
+        if isinstance(raw_mitre, list):
+            mitre_parts = [str(m) for m in raw_mitre if m]
+        elif isinstance(raw_mitre, str) and raw_mitre.strip():
+            try:
+                parsed_m = json.loads(raw_mitre)
+                mitre_parts = [str(m) for m in parsed_m if m] if isinstance(parsed_m, list) else [raw_mitre]
+            except Exception:
+                mitre_parts = [raw_mitre]
+        if row.get("mitre_tactic") or row.get("mitre_technique"):
+            mitre_parts.extend([p for p in (row.get("mitre_tactic"), row.get("mitre_technique")) if p])
+
+        url_path = row.get("url_path") or ""
+        message_detail = text_blob
+        if is_web and url_path and url_path not in message_detail:
+            sc_note = f" (HTTP {row.get('status_code')})" if row.get("status_code") else ""
+            message_detail = f"{url_path}{sc_note}"
+        elif not message_detail:
+            message_detail = row.get("title") or "Active critical security alert"
+
+        rec_id = row.get("id")
+        key = f"{src_cat}:{rec_id}:{idx}"
+
+        enriched_items.append({
+            "key": key,
+            "record_id": rec_id,
+            "source_category": "web" if is_web else "server",
+            "source_label": "Website SIEM" if is_web else "Server SIEM",
+            "severity": "critical",
+            "status": str(row.get("status") or "OPEN").upper(),
+            "title": row.get("title") or "Critical Security Alert",
+            "alert_type": row.get("alert_type") or ("WEB_INCIDENT" if is_web else "HOST_ALERT"),
+            "ip": origin_ip,
+            "is_internal_origin": is_internal,
+            "lat": round(lat, 6),
+            "lon": round(lon, 6),
+            "city": city,
+            "region": geo.get("region") or "",
+            "country": country,
+            "flag": flag,
+            "isp": geo.get("isp") or "",
+            "target_name": target_name,
+            "target_url": row.get("primary_url") if is_web else (row.get("server_ip") or ""),
+            "target_id": target_id,
+            "project_name": row.get("project_name") or "Unassigned",
+            "user_name": row.get("user_name") or row.get("assigned_to") or "",
+            "node": row.get("node") or target_name,
+            "url_path": url_path,
+            "message": message_detail,
+            "mitre": ", ".join(dict.fromkeys(mitre_parts)) or "Active Critical Detection",
+            "occurrences": int(row.get("occurrences") or row.get("events_count") or 1),
+            "first_seen": str(row.get("first_seen") or "")[:19],
+            "last_seen": str(row.get("event_time") or "")[:19],
+            "action_url": "/apps" if is_web else "/alerts",
+            "type": "threat",
+        })
+
+    top_origin = max(origin_counts.items(), key=lambda kv: kv[1])[0] if origin_counts else "None"
+    return {
+        "items": enriched_items,
+        "summary": {
+            "total_critical": len(enriched_items),
+            "external_origins": external_origins,
+            "affected_targets": len(affected_targets),
+            "top_origin": top_origin,
+        },
+    }
+
+
+@app.get("/api/dashboard/geoip")
+@app.get("/api/dashboard/threat-map")
+async def api_get_geoip(request: Request):
+    if not get_session_user(request):
+        return JSONResponse(status_code=401, content={"ok": False, "message": "Unauthorized"})
+    return _build_critical_threat_map_payload(request)
 
 @app.get("/api/events")
 async def api_get_events(server_id: Optional[int] = None, limit: int = 100):
@@ -11378,12 +11495,7 @@ async def api_toggle_app_read_endpoint(id: int, request: Request):
 
 
 
-# Threat map endpoints
-@app.get("/api/dashboard/threat-map")
-@app.get("/api/dashboard/geoip")
-async def api_dashboard_threat_map_endpoint():
-    return db.get_threat_map_points()
-
+# Threat map endpoints (canonical active CRITICAL feed served via api_get_geoip above)
 @app.post("/api/dashboard/threat-map/clear")
 @app.post("/api/threats/clear")
 async def api_clear_threat(request: Request):
