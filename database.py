@@ -9908,12 +9908,12 @@ def push_log_entries(config_id=None, server_id=None, lines=None):
                                 _PUSHED_LOGS_EVICT_TS[server_id] = now_ev
                                 should_check_evict = True
                     if should_check_evict:
+                        is_sqlite = _is_sqlite_cursor(cur)
+                        evict_lock_ok = True
                         try:
-                            is_sqlite = hasattr(cur, "cursor") and isinstance(cur.cursor, sqlite3.Cursor)
-                            evict_lock_ok = True
                             if not is_sqlite:
-                                cur.execute("SELECT pg_try_advisory_xact_lock(%s);", (700000 + int(server_id),))
-                                evict_lock_ok = bool((cur.fetchone() or [False])[0])
+                                cur.execute("SELECT pg_try_advisory_lock(%s);", (700000 + int(server_id),))
+                                evict_lock_ok = bool(_row_first_val(cur.fetchone(), False))
 
                             if evict_lock_ok:
                                 cur.execute("SELECT COUNT(*) AS cnt FROM pushed_logs WHERE server_id = %s;", (server_id,))
@@ -9953,7 +9953,7 @@ def push_log_entries(config_id=None, server_id=None, lines=None):
                                                 WHERE server_id = %s
                                             ),
                                             evict_ids AS (
-                                                SELECT id FROM ranked WHERE rn > 500 LIMIT 2000
+                                                SELECT id FROM ranked WHERE rn > 500 LIMIT 5000
                                             ),
                                             deleted AS (
                                                 DELETE FROM pushed_logs p
@@ -9973,6 +9973,12 @@ def push_log_entries(config_id=None, server_id=None, lines=None):
                             if hasattr(conn, 'rollback'):
                                 try:
                                     conn.rollback()
+                                except Exception:
+                                    pass
+                        finally:
+                            if evict_lock_ok and not is_sqlite:
+                                try:
+                                    cur.execute("SELECT pg_advisory_unlock(%s);", (700000 + int(server_id),))
                                 except Exception:
                                     pass
     except Exception as e:
@@ -12876,7 +12882,7 @@ def filter_and_mark_audit_events_ingested(server_id: int, raw_audit: list) -> li
     return out
 
 def record_raw_audit_events(server_id_or_events, events: list = None) -> int:
-    """Bulk insert raw audit records for forensic replay and 90-day retention.
+    """Bulk insert raw audit records for short-horizon forensic replay and bounded retention.
     Accepts either record_raw_audit_events(events_list) or record_raw_audit_events(server_id, events_list).
     """
     default_sid = None
@@ -12888,11 +12894,53 @@ def record_raw_audit_events(server_id_or_events, events: list = None) -> int:
     if not events_list:
         return 0
     conn = get_db_connection()
-    if not conn: return 0
+    if not conn:
+        return 0
     inserted = 0
+    rows_to_insert = []
+    for ev in events_list:
+        raw_p = ev.get("raw_payload") or ev.get("line")
+        if raw_p is not None:
+            raw_p = str(raw_p)[:1024]
+        rows_to_insert.append((
+            ev.get("server_id") or default_sid,
+            str(ev.get("serial", ""))[:64],
+            str(ev.get("epoch", ""))[:64],
+            ev.get("key"),
+            str(ev.get("auid", ""))[:64],
+            ev.get("login_user") or ev.get("username"),
+            ev.get("effective_user") or ev.get("euid"),
+            ev.get("process") or ev.get("comm"),
+            ev.get("exe"),
+            ev.get("target_path") or ev.get("name"),
+            raw_p,
+        ))
     try:
         with conn.cursor() as cur:
-            for ev in events_list:
+            if not _is_sqlite_cursor(cur):
+                try:
+                    psycopg2.extras.execute_values(
+                        cur,
+                        """
+                        INSERT INTO raw_audit_events (
+                            server_id, audit_serial, audit_epoch, audit_key, auid,
+                            login_user, effective_user, process, exe, target_path, raw_payload
+                        ) VALUES %s;
+                        """,
+                        rows_to_insert,
+                        page_size=500,
+                    )
+                    conn.commit()
+                    return len(rows_to_insert)
+                except Exception as ex_bulk:
+                    logger.debug(f"Bulk raw audit insert fallback: {ex_bulk}")
+                    if hasattr(conn, "rollback"):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+
+            for row_t in rows_to_insert:
                 try:
                     cur.execute("""
                         INSERT INTO raw_audit_events (
@@ -12900,19 +12948,7 @@ def record_raw_audit_events(server_id_or_events, events: list = None) -> int:
                             login_user, effective_user, process, exe, target_path,
                             raw_payload, created_at
                         ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
-                    """, (
-                        ev.get("server_id") or default_sid,
-                        str(ev.get("serial", "")),
-                        str(ev.get("epoch", "")),
-                        ev.get("key"),
-                        str(ev.get("auid", "")),
-                        ev.get("login_user") or ev.get("username"),
-                        ev.get("effective_user") or ev.get("euid"),
-                        ev.get("process") or ev.get("comm"),
-                        ev.get("exe"),
-                        ev.get("target_path") or ev.get("name"),
-                        ev.get("raw_payload") or ev.get("line")
-                    ))
+                    """, row_t)
                     inserted += 1
                 except Exception as ex_single:
                     logger.debug(f"Single raw audit insert error: {ex_single}")
@@ -13074,25 +13110,79 @@ def get_audit_severity_policy(audit_key: str) -> dict:
     finally:
         conn.close()
 
-def prune_expired_audit_data(retention_days: int = 90) -> int:
-    """Prune raw audit events and shadow evaluations older than retention_days (90-day policy)."""
+def _prune_table_in_batches(conn, cur, delete_sql: str, params: tuple, max_batches: int = 25, batch_size: int = 20000) -> int:
+    """Delete aged rows in bounded chunks with per-batch commits to keep locks and DB CPU flat."""
+    total_deleted = 0
+    for _ in range(max_batches):
+        cur.execute(delete_sql, params)
+        deleted = cur.rowcount if hasattr(cur, "rowcount") and cur.rowcount and cur.rowcount > 0 else 0
+        if hasattr(conn, "commit"):
+            conn.commit()
+        total_deleted += deleted
+        if deleted < batch_size:
+            break
+        time.sleep(0.1)
+    return total_deleted
+
+
+def prune_expired_audit_data(retention_days: int = 7, batch_size: int = 20000, max_batches: int = 25) -> int:
+    """Prune raw audit events, shadow evaluations, and ingestion keys older than retention_days in bounded batches."""
     conn = get_db_connection()
-    if not conn: return 0
+    if not conn:
+        return 0
     deleted_total = 0
+    days = max(1, int(retention_days or 7))
     try:
         with conn.cursor() as cur:
-            try:
-                cur.execute("DELETE FROM raw_audit_events WHERE created_at < NOW() - make_interval(days => %s);", (retention_days,))
-                deleted_total += cur.rowcount if hasattr(cur, "rowcount") else 0
-                cur.execute("DELETE FROM shadow_audit_evaluations WHERE evaluated_at < NOW() - make_interval(days => %s);", (retention_days,))
-                cur.execute("DELETE FROM audit_ingestion_log WHERE ingested_at < NOW() - make_interval(days => %s);", (retention_days,))
-                conn.commit()
-            except Exception:
-                pass
+            is_sqlite = _is_sqlite_cursor(cur)
+            if is_sqlite:
+                cutoff_arg = f"-{days} days"
+                specs = [
+                    (
+                        "DELETE FROM raw_audit_events WHERE id IN (SELECT id FROM raw_audit_events WHERE created_at < datetime('now', %s) LIMIT %s);",
+                        (cutoff_arg, batch_size),
+                    ),
+                    (
+                        "DELETE FROM shadow_audit_evaluations WHERE id IN (SELECT id FROM shadow_audit_evaluations WHERE evaluated_at < datetime('now', %s) LIMIT %s);",
+                        (cutoff_arg, batch_size),
+                    ),
+                    (
+                        "DELETE FROM audit_ingestion_log WHERE rowid IN (SELECT rowid FROM audit_ingestion_log WHERE ingested_at < datetime('now', %s) LIMIT %s);",
+                        (cutoff_arg, batch_size),
+                    ),
+                ]
+            else:
+                specs = [
+                    (
+                        "DELETE FROM raw_audit_events WHERE id IN (SELECT id FROM raw_audit_events WHERE created_at < NOW() - make_interval(days => %s) LIMIT %s);",
+                        (days, batch_size),
+                    ),
+                    (
+                        "DELETE FROM shadow_audit_evaluations WHERE id IN (SELECT id FROM shadow_audit_evaluations WHERE evaluated_at < NOW() - make_interval(days => %s) LIMIT %s);",
+                        (days, batch_size),
+                    ),
+                    (
+                        "DELETE FROM audit_ingestion_log WHERE ctid IN (SELECT ctid FROM audit_ingestion_log WHERE ingested_at < NOW() - make_interval(days => %s) LIMIT %s);",
+                        (days, batch_size),
+                    ),
+                ]
+
+            for del_sql, params in specs:
+                try:
+                    deleted_total += _prune_table_in_batches(
+                        conn, cur, del_sql, params, max_batches=max_batches, batch_size=batch_size
+                    )
+                except Exception as ex_tbl:
+                    if hasattr(conn, "rollback"):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    logger.debug(f"prune_expired_audit_data batch notice: {ex_tbl}")
             return deleted_total
     except Exception as e:
         logger.debug(f"prune_expired_audit_data error: {e}")
-        return 0
+        return deleted_total
     finally:
         conn.close()
 

@@ -571,17 +571,24 @@ def auto_prune_and_compact_app_events(conn, batch_size=2000, max_batches=8):
                     break
                 time.sleep(0.25)
 
-            # 2. Keep pushed_logs capped to recent records (90 days / 3 months) in bounded chunks
+            # 2. Keep pushed_logs capped to recent records in bounded chunks (default 14 days)
             try:
-                cur.execute("""
-                    DELETE FROM pushed_logs
-                    WHERE id IN (
-                        SELECT id FROM pushed_logs
-                        WHERE created_at < NOW() - INTERVAL '90 days'
-                        LIMIT 5000
-                    );
-                """)
-                conn.commit()
+                import os
+                pushed_ret_days = max(1, int(os.getenv("PUSHED_LOGS_RETENTION_DAYS", "14")))
+                for _ in range(10):
+                    cur.execute("""
+                        DELETE FROM pushed_logs
+                        WHERE id IN (
+                            SELECT id FROM pushed_logs
+                            WHERE created_at < NOW() - make_interval(days => %s)
+                            LIMIT 10000
+                        );
+                    """, (pushed_ret_days,))
+                    pl_cnt = cur.rowcount if hasattr(cur, 'rowcount') and cur.rowcount else 0
+                    conn.commit()
+                    if pl_cnt < 10000:
+                        break
+                    time.sleep(0.15)
             except Exception:
                 try:
                     conn.rollback()
