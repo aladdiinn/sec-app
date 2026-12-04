@@ -412,5 +412,80 @@ class TestAuditdPipelineAcceptance(unittest.TestCase):
             self.assertFalse(has_alert_insert, "log_alert must NOT insert an alert for a previously alerted CVE with unchanged version")
             self.assertFalse(has_inc_insert, "log_alert must NOT insert a duplicate incident for a closed CVE with unchanged version")
 
+    def test_t17_no_net_debug_spam_and_audit_storage_pruning(self):
+        """Verify _check_network_and_connections avoids NET_DEBUG audit spam and raw audit tables prune cleanly."""
+        import sqlite3
+        import tempfile
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_cur.fetchone.return_value = {
+            "network_rx_bytes": 1000, "network_tx_bytes": 500,
+            "network_rx_avg": 100, "network_tx_avg": 50, "network_samples": 1,
+        }
+        with patch.object(db, "get_db_connection", return_value=mock_conn), \
+             patch.object(app_module, "_is_rule_enabled", return_value=True), \
+             patch.object(db, "log_audit") as mock_log_audit, \
+             patch.object(db, "record_network_traffic"):
+            app_module._check_network_and_connections(99, {"network_rx_bytes": 1200, "network_tx_bytes": 700})
+        net_debug_calls = [c for c in mock_log_audit.call_args_list if len(c[0]) > 1 and c[0][1] == "NET_DEBUG"]
+        self.assertEqual(len(net_debug_calls), 0, "_check_network_and_connections must NOT spam NET_DEBUG rows into audit_logs")
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "audit_prune.db")
+            c = sqlite3.connect(db_path)
+            c.executescript("""
+                CREATE TABLE raw_audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER, audit_serial TEXT, audit_epoch TEXT,
+                    audit_key TEXT, auid TEXT, login_user TEXT, effective_user TEXT, process TEXT, exe TEXT,
+                    target_path TEXT, raw_payload TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE shadow_audit_evaluations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER, evaluated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE audit_ingestion_log (
+                    server_id INTEGER NOT NULL, audit_serial TEXT NOT NULL, audit_epoch TEXT NOT NULL,
+                    ingested_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (server_id, audit_serial, audit_epoch)
+                );
+                INSERT INTO raw_audit_events (server_id, audit_serial, audit_epoch, raw_payload, created_at)
+                VALUES (1, 'old1', '100', 'old-payload', datetime('now', '-10 days')),
+                       (1, 'new1', '101', 'new-payload', datetime('now', '-1 days'));
+                INSERT INTO shadow_audit_evaluations (server_id, evaluated_at)
+                VALUES (1, datetime('now', '-10 days')), (1, datetime('now', '-1 days'));
+                INSERT INTO audit_ingestion_log (server_id, audit_serial, audit_epoch, ingested_at)
+                VALUES (1, 'old1', '100', datetime('now', '-10 days')),
+                       (1, 'new1', '101', datetime('now', '-1 days'));
+            """)
+            c.commit()
+            c.close()
+
+            class _SQLiteWrap:
+                def __init__(self, path):
+                    self._c = sqlite3.connect(path)
+                def cursor(self):
+                    return db.DictRowWrapper(self._c)
+                def commit(self):
+                    return self._c.commit()
+                def rollback(self):
+                    return self._c.rollback()
+                def close(self):
+                    return self._c.close()
+
+            with patch.object(db, "get_db_connection", side_effect=lambda: _SQLiteWrap(db_path)):
+                db.record_raw_audit_events(1, [{"serial": "big1", "epoch": "102", "raw_payload": "X" * 4000}])
+                pruned = db.prune_expired_audit_data(retention_days=7, batch_size=50, max_batches=5)
+
+            self.assertEqual(pruned, 3)
+            c2 = sqlite3.connect(db_path)
+            raw_rows = c2.execute("SELECT audit_serial, LENGTH(raw_payload) FROM raw_audit_events ORDER BY audit_serial;").fetchall()
+            shad_cnt = c2.execute("SELECT COUNT(*) FROM shadow_audit_evaluations;").fetchone()[0]
+            ing_rows = c2.execute("SELECT audit_serial FROM audit_ingestion_log;").fetchall()
+            c2.close()
+            self.assertEqual([r[0] for r in raw_rows], ["big1", "new1"])
+            self.assertLessEqual(raw_rows[0][1], 1024)
+            self.assertEqual(shad_cnt, 1)
+            self.assertEqual([r[0] for r in ing_rows], ["new1"])
+
 if __name__ == '__main__':
     unittest.main()

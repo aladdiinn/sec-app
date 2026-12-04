@@ -555,8 +555,8 @@ def run_database_retention_loop():
                 try:
                     import app_siem_db
 
-                    # 1. Automatically prune routine INFO events (2xx/3xx) from active partitions & compact tables
-                    app_siem_db.auto_prune_and_compact_app_events(conn, batch_size=2000, max_batches=8)
+                    # 1. Automatically prune routine INFO events (2xx/3xx) from active partitions & trim old pushed_logs
+                    app_siem_db.auto_prune_and_compact_app_events(conn, batch_size=3000, max_batches=25)
 
                     # 2. Purge expired daily partitions (default 7 days rolling retention for raw events in PostgreSQL)
                     ret_days = int(os.getenv("APP_EVENTS_RETENTION_DAYS", "7"))
@@ -564,12 +564,23 @@ def run_database_retention_loop():
                     if dropped:
                         logger.info(f"[STORAGE-RETENTION] Auto-dropped {len(dropped)} expired partition(s): {dropped}")
 
-                    # 3. Cleanup older auxiliary metrics & logs (90 days / 3 months policy) — isolated steps
+                    # 3. Prune expired raw_audit_events, audit_ingestion_log & shadow_audit_evaluations (default 7 days)
+                    try:
+                        raw_ret_days = int(os.getenv("RAW_AUDIT_RETENTION_DAYS", "7"))
+                        pruned_audit = db.prune_expired_audit_data(retention_days=raw_ret_days)
+                        if pruned_audit:
+                            logger.info(f"[STORAGE-RETENTION] Pruned {pruned_audit} expired audit telemetry row(s) (> {raw_ret_days}d).")
+                    except Exception as ex_pa:
+                        logger.debug(f"[STORAGE-RETENTION] raw audit prune note: {ex_pa}")
+
+                    # 4. Cleanup older auxiliary metrics, leftover NET_DEBUG audit spam & aged audit_logs
                     with conn.cursor() as cur:
                         for clean_sql in (
                             "DELETE FROM network_traffic_history WHERE recorded_at < NOW() - INTERVAL '90 days';",
                             "DELETE FROM commands WHERE executed_at < NOW() - INTERVAL '90 days';",
                             "DELETE FROM login_history WHERE timestamp < NOW() - INTERVAL '90 days';",
+                            "DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE action = 'NET_DEBUG' LIMIT 25000);",
+                            "DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE timestamp < NOW() - INTERVAL '90 days' LIMIT 25000);",
                         ):
                             try:
                                 cur.execute(clean_sql)
@@ -5112,9 +5123,7 @@ def _check_network_and_connections(server_id, data):
             with conn.cursor() as cur:
                 cur.execute("SELECT network_rx_bytes, network_tx_bytes, network_rx_avg, network_tx_avg, network_samples FROM servers WHERE id = %s;", (server_id,))
                 row = cur.fetchone()
-                
-                # Debug logging to database
-                db.log_audit("system", f"NET_DEBUG", "server", server_id, f"Received rx={rx_bytes}, tx={tx_bytes}. DB row={dict(row) if row else None}")
+                logger.debug(f"[NET_METRICS] server_id={server_id} rx={rx_bytes} tx={tx_bytes}")
 
                 if row:
                     last_rx = row.get("network_rx_bytes") or 0
