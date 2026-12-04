@@ -382,6 +382,72 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
             geoip_service._MMDB_READER = orig_reader
             geoip_service._GEOIP_CACHE.clear()
 
+    def test_production_audit_logs_detail_timestamp_columns_without_details_or_created_at(self):
+        # Simulate exact production PostgreSQL audit_logs columns (detail/ip_address/timestamp, NO details/created_at)
+        prod_audit_db = os.path.join(self.td.name, "prod_audit_only.db")
+        c = sqlite3.connect(prod_audit_db)
+        c.executescript("""
+            CREATE TABLE login_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER, username TEXT, ip_address TEXT,
+                login_type TEXT, success INTEGER, location TEXT, timestamp TEXT
+            );
+            CREATE TABLE app_events (
+                id INTEGER PRIMARY KEY, user_name TEXT, client_ip TEXT, event_time TEXT
+            );
+            CREATE TABLE audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                username TEXT,
+                action TEXT NOT NULL,
+                target TEXT,
+                target_type TEXT,
+                target_id INTEGER,
+                detail TEXT,
+                ip_address TEXT,
+                machine_id TEXT,
+                timestamp TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        c.commit()
+        c.close()
+
+        conn = _RowConn(prod_audit_db)
+        try:
+            ok = db.record_login_audit_event(
+                conn,
+                7,
+                "LOGIN_SUCCESS",
+                "sateesh.j",
+                "Successful authentication from IP 210.89.54.74",
+                ip_address="210.89.54.74",
+            )
+            self.assertTrue(ok)
+        finally:
+            conn.close()
+
+        with patch.object(db, "get_db_connection", side_effect=lambda: _RowConn(prod_audit_db)):
+            resolved = db.resolve_actor_recent_public_ip("sateesh.j")
+        self.assertEqual(resolved, "210.89.54.74")
+
+    def test_fast_init_db_skips_heavy_migrations_without_error(self):
+        fast_db = os.path.join(self.td.name, "fast_init.db")
+        with patch.object(db, "get_db_connection", side_effect=lambda: _RowConn(fast_db)), \
+             patch.object(db, "backfill_historical_audit_attributions") as mock_hist:
+            db.init_db(run_heavy_migrations=False)
+            app_module.ensure_app_siem_schema_columns(run_boot_cleanup=False)
+        mock_hist.assert_not_called()
+
+        c = sqlite3.connect(fast_db)
+        cur = c.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='index';")
+        idx_names = {r[0] for r in cur.fetchall()}
+        cur.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_log_configs_server_id' AND tbl_name='server_log_configs';")
+        srv_cfg_idx = cur.fetchall()
+        c.close()
+        self.assertIn("idx_audit_logs_timestamp", idx_names)
+        self.assertIn("idx_audit_logs_action_timestamp", idx_names)
+        self.assertEqual(len(srv_cfg_idx), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

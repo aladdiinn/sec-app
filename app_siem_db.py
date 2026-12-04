@@ -5,15 +5,60 @@ import psycopg2.extras
 
 logger = logging.getLogger("security_monitor.app_siem_db")
 
-def init_app_siem_schema(conn):
+import re
+
+def _siem_ensure_cols(conn, cur, table_name: str, columns: list, schema_snapshot=None):
+    """Add missing columns only when not already present in schema_snapshot metadata."""
+    tbl_low = table_name.lower()
+    existing_cols = schema_snapshot.get("columns", {}) if isinstance(schema_snapshot, dict) else {}
+    for col, col_type in columns:
+        col_low = col.lower()
+        if schema_snapshot is not None and (tbl_low, col_low) in existing_cols:
+            continue
+        try:
+            cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col} {col_type};")
+            conn.commit()
+            if schema_snapshot is not None:
+                existing_cols[(tbl_low, col_low)] = {}
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
+
+def _siem_ensure_indexes(conn, cur, statements: list, schema_snapshot=None):
+    """Create indexes only when missing from schema_snapshot['indexes']."""
+    existing_idxs = schema_snapshot.get("indexes", set()) if isinstance(schema_snapshot, dict) else None
+    idx_pat = re.compile(r'CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?("?)([A-Za-z_][A-Za-z0-9_]*)\1', re.IGNORECASE)
+    for stmt in statements:
+        m = idx_pat.search(stmt)
+        idx_name = m.group(2).lower() if m else ""
+        if existing_idxs is not None and idx_name and idx_name in existing_idxs:
+            continue
+        try:
+            cur.execute(stmt)
+            conn.commit()
+            if existing_idxs is not None and idx_name:
+                existing_idxs.add(idx_name)
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
+
+def init_app_siem_schema(conn, schema_snapshot=None):
     """
     Additive & Idempotent initialization of Application SIEM tables,
     partitioned app_events table, composite indexes, and helper functions.
-    Safe to run repeatedly.
+    Safe to run repeatedly without acquiring redundant table locks.
     """
     if not conn:
         logger.warning("No database connection provided to init_app_siem_schema.")
         return False
+
+    existing_tables = schema_snapshot.get("tables", set()) if isinstance(schema_snapshot, dict) else None
 
     with conn.cursor() as cur:
         # 1. applications table
@@ -34,7 +79,7 @@ def init_app_siem_schema(conn):
         """)
 
         # Idempotent column check for applications
-        for col, col_type in [
+        _siem_ensure_cols(conn, cur, "applications", [
             ("environment", "VARCHAR(50) DEFAULT 'Production'"),
             ("description", "TEXT"),
             ("status", "VARCHAR(50) DEFAULT 'WAITING'"),
@@ -45,11 +90,7 @@ def init_app_siem_schema(conn):
             ("updated_at", "TIMESTAMPTZ DEFAULT NOW()"),
             ("is_read", "BOOLEAN DEFAULT FALSE"),
             ("read_at", "TIMESTAMPTZ")
-        ]:
-            try:
-                cur.execute(f"ALTER TABLE applications ADD COLUMN IF NOT EXISTS {col} {col_type};")
-            except Exception:
-                pass
+        ], schema_snapshot=schema_snapshot)
 
         # 2. application_components table
         cur.execute("""
@@ -77,7 +118,7 @@ def init_app_siem_schema(conn):
             );
         """)
 
-        for col, col_type in [
+        _siem_ensure_cols(conn, cur, "application_components", [
             ("machine_id", "VARCHAR(128)"),
             ("linked_server_id", "INTEGER REFERENCES servers(id) ON DELETE SET NULL"),
             ("enrollment_token", "VARCHAR(128)"),
@@ -95,57 +136,58 @@ def init_app_siem_schema(conn):
             ("target_db_name", "VARCHAR(100)"),
             ("last_heartbeat", "TIMESTAMPTZ"),
             ("monitored_files", "JSONB DEFAULT '[]'::jsonb")
-        ]:
-            try:
-                cur.execute(f"ALTER TABLE application_components ADD COLUMN IF NOT EXISTS {col} {col_type};")
-            except Exception:
-                pass
+        ], schema_snapshot=schema_snapshot)
 
         # 3. app_events table (Partitioned by Day)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS app_events (
-                id BIGSERIAL,
-                event_time TIMESTAMPTZ NOT NULL,
-                received_time TIMESTAMPTZ DEFAULT NOW(),
-                application_id INTEGER NOT NULL,
-                component_id INTEGER NOT NULL,
-                node VARCHAR(255),
-                source_type VARCHAR(50),
-                event_type VARCHAR(50) NOT NULL,
-                client_ip VARCHAR(100),
-                is_trusted_proxy BOOLEAN DEFAULT FALSE,
-                raw_client_ip VARCHAR(100),
-                user_name VARCHAR(255),
-                user_role VARCHAR(100),
-                session_hash VARCHAR(64),
-                method VARCHAR(16),
-                url_path TEXT,
-                query_masked TEXT,
-                status_code INTEGER,
-                bytes_sent BIGINT,
-                duration_ms INTEGER,
-                user_agent TEXT,
-                db_user VARCHAR(100),
-                db_name VARCHAR(100),
-                db_object TEXT,
-                statement_excerpt TEXT,
-                severity VARCHAR(30) DEFAULT 'info',
-                parse_status VARCHAR(30) DEFAULT 'parsed',
-                dedup_key VARCHAR(128),
-                status VARCHAR(50) DEFAULT 'open',
-                closed_by VARCHAR(100),
-                closed_at TIMESTAMPTZ,
-                closed_note TEXT,
-                raw JSONB,
-                PRIMARY KEY (id, event_time)
-            ) PARTITION BY RANGE (event_time);
-        """)
+        if existing_tables is None or "app_events" not in existing_tables:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS app_events (
+                    id BIGSERIAL,
+                    event_time TIMESTAMPTZ NOT NULL,
+                    received_time TIMESTAMPTZ DEFAULT NOW(),
+                    application_id INTEGER NOT NULL,
+                    component_id INTEGER NOT NULL,
+                    node VARCHAR(255),
+                    source_type VARCHAR(50),
+                    event_type VARCHAR(50) NOT NULL,
+                    client_ip VARCHAR(100),
+                    is_trusted_proxy BOOLEAN DEFAULT FALSE,
+                    raw_client_ip VARCHAR(100),
+                    user_name VARCHAR(255),
+                    user_role VARCHAR(100),
+                    session_hash VARCHAR(64),
+                    method VARCHAR(16),
+                    url_path TEXT,
+                    query_masked TEXT,
+                    status_code INTEGER,
+                    bytes_sent BIGINT,
+                    duration_ms INTEGER,
+                    user_agent TEXT,
+                    db_user VARCHAR(100),
+                    db_name VARCHAR(100),
+                    db_object TEXT,
+                    statement_excerpt TEXT,
+                    severity VARCHAR(30) DEFAULT 'info',
+                    parse_status VARCHAR(30) DEFAULT 'parsed',
+                    dedup_key VARCHAR(128),
+                    status VARCHAR(50) DEFAULT 'open',
+                    closed_by VARCHAR(100),
+                    closed_at TIMESTAMPTZ,
+                    closed_note TEXT,
+                    raw JSONB,
+                    PRIMARY KEY (id, event_time)
+                ) PARTITION BY RANGE (event_time);
+            """)
 
         # Create default partition for events falling outside specific day ranges
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS app_events_default
-            PARTITION OF app_events DEFAULT;
-        """)
+        if existing_tables is None or "app_events_default" not in existing_tables:
+            try:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS app_events_default
+                    PARTITION OF app_events DEFAULT;
+                """)
+            except Exception as e_def:
+                logger.debug(f"Partition default creation note: {e_def}")
 
         # Create rolling daily partitions for 7 days in the past and 30 days ahead
         now_dt = datetime.now(timezone.utc)
@@ -153,17 +195,21 @@ def init_app_siem_schema(conn):
             day_start = (now_dt + timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
             day_end = day_start + timedelta(days=1)
             part_name = f"app_events_y{day_start.strftime('%Y_m%m_d%d')}"
+            if existing_tables is not None and part_name.lower() in existing_tables:
+                continue
             try:
                 cur.execute(f"""
                     CREATE TABLE IF NOT EXISTS {part_name}
                     PARTITION OF app_events
                     FOR VALUES FROM ('{day_start.isoformat()}') TO ('{day_end.isoformat()}');
                 """)
+                if existing_tables is not None:
+                    existing_tables.add(part_name.lower())
             except Exception as e:
                 logger.debug(f"Partition {part_name} creation note: {e}")
 
         # Idempotent column check for app_events (MUST RUN BEFORE INDEX CREATION)
-        for col, col_type in [
+        _siem_ensure_cols(conn, cur, "app_events", [
             ("status", "VARCHAR(50) DEFAULT 'open'"),
             ("closed_by", "VARCHAR(100)"),
             ("closed_at", "TIMESTAMPTZ"),
@@ -174,30 +220,21 @@ def init_app_siem_schema(conn):
             ("verdict_reason", "TEXT"),
             ("verdict_by", "VARCHAR(100)"),
             ("verdict_at", "TIMESTAMPTZ")
-        ]:
-            try:
-                cur.execute(f"ALTER TABLE app_events ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                conn.commit()
-            except Exception:
-                conn.rollback()
+        ], schema_snapshot=schema_snapshot)
 
         # Indexes on partitioned table
-        try:
-            cur.execute("""
-                CREATE INDEX IF NOT EXISTS idx_app_events_app_time ON app_events (application_id, event_time DESC);
-                CREATE INDEX IF NOT EXISTS idx_app_events_ip ON app_events (application_id, client_ip, event_time DESC);
-                CREATE INDEX IF NOT EXISTS idx_app_events_user ON app_events (application_id, user_name, event_time DESC);
-                CREATE INDEX IF NOT EXISTS idx_app_events_session ON app_events (application_id, session_hash, event_time DESC);
-                CREATE INDEX IF NOT EXISTS idx_app_events_type ON app_events (application_id, event_type, event_time DESC);
-                CREATE INDEX IF NOT EXISTS idx_app_events_sev ON app_events (application_id, severity, event_time DESC);
-                CREATE INDEX IF NOT EXISTS idx_app_events_comp_time ON app_events (component_id, event_time DESC);
-                CREATE INDEX IF NOT EXISTS idx_app_events_dedup ON app_events (dedup_key);
-                CREATE INDEX IF NOT EXISTS idx_app_events_status ON app_events (application_id, status);
-                CREATE INDEX IF NOT EXISTS idx_app_incidents_app_stat ON app_incidents (application_id, status, severity);
-            """)
-            conn.commit()
-        except Exception:
-            conn.rollback()
+        _siem_ensure_indexes(conn, cur, [
+            "CREATE INDEX IF NOT EXISTS idx_app_events_app_time ON app_events (application_id, event_time DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_app_events_ip ON app_events (application_id, client_ip, event_time DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_app_events_user ON app_events (application_id, user_name, event_time DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_app_events_session ON app_events (application_id, session_hash, event_time DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_app_events_type ON app_events (application_id, event_type, event_time DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_app_events_sev ON app_events (application_id, severity, event_time DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_app_events_comp_time ON app_events (component_id, event_time DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_app_events_dedup ON app_events (dedup_key);",
+            "CREATE INDEX IF NOT EXISTS idx_app_events_status ON app_events (application_id, status);",
+            "CREATE INDEX IF NOT EXISTS idx_app_incidents_app_stat ON app_incidents (application_id, status, severity);"
+        ], schema_snapshot=schema_snapshot)
 
         # 4. app_rules table
         cur.execute("""
@@ -252,26 +289,17 @@ def init_app_siem_schema(conn):
         except Exception:
             conn.rollback()
 
-        for col, col_type in [
+        _siem_ensure_cols(conn, cur, "app_incidents", [
             ("closed_by", "VARCHAR(100)"),
             ("closed_at", "TIMESTAMPTZ"),
             ("closed_note", "TEXT")
-        ]:
-            try:
-                cur.execute(f"ALTER TABLE app_incidents ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                conn.commit()
-            except Exception:
-                conn.rollback()
+        ], schema_snapshot=schema_snapshot)
 
-        try:
-            cur.execute("""
-                CREATE INDEX IF NOT EXISTS idx_app_incidents_app ON app_incidents (application_id, last_event_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_app_incidents_status ON app_incidents (application_id, status);
-                CREATE INDEX IF NOT EXISTS idx_app_incidents_attacker ON app_incidents (application_id, attacker_key, status);
-            """)
-            conn.commit()
-        except Exception:
-            conn.rollback()
+        _siem_ensure_indexes(conn, cur, [
+            "CREATE INDEX IF NOT EXISTS idx_app_incidents_app ON app_incidents (application_id, last_event_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_app_incidents_status ON app_incidents (application_id, status);",
+            "CREATE INDEX IF NOT EXISTS idx_app_incidents_attacker ON app_incidents (application_id, attacker_key, status);"
+        ], schema_snapshot=schema_snapshot)
 
         try:
             cur.execute("""
@@ -450,16 +478,11 @@ def init_app_siem_schema(conn):
         except Exception:
             conn.rollback()
 
-        for col, col_type in [
+        _siem_ensure_cols(conn, cur, "app_detection_allowlists", [
             ("hit_count", "INTEGER DEFAULT 0"),
             ("last_hit_at", "TIMESTAMPTZ"),
             ("expires_at", "TIMESTAMPTZ"),
-        ]:
-            try:
-                cur.execute(f"ALTER TABLE app_detection_allowlists ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                conn.commit()
-            except Exception:
-                conn.rollback()
+        ], schema_snapshot=schema_snapshot)
     logger.info("Application SIEM database schema initialized successfully.")
     
 

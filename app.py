@@ -657,39 +657,31 @@ def run_s3_archiver_loop():
         except Exception as e:
             logger.error(f"Error in S3 archiver loop: {e}")
 
-def ensure_app_siem_schema_columns():
-    """Additive & Idempotent column migration to ensure status, closed_by, closed_at exist on app_events & app_incidents."""
+def ensure_app_siem_schema_columns(run_boot_cleanup: bool = False):
+    """Additive & Idempotent column migration without acquiring locks when schema already exists."""
     conn = db.get_db_connection()
     if not conn:
         return
     try:
         with conn.cursor() as cur:
-            for col, ctype in [
+            schema_snap = db._get_pg_schema_snapshot(cur)
+            db._ensure_table_columns(conn, cur, "app_events", [
                 ("status", "VARCHAR(50) DEFAULT 'open'"),
                 ("closed_by", "VARCHAR(100)"),
                 ("closed_at", "TIMESTAMPTZ"),
                 ("closed_note", "TEXT")
-            ]:
-                try:
-                    cur.execute(f"ALTER TABLE app_events ADD COLUMN IF NOT EXISTS {col} {ctype};")
-                    conn.commit()
-                except Exception:
-                    conn.rollback()
+            ], schema_snapshot=schema_snap)
 
-            for col, ctype in [
+            db._ensure_table_columns(conn, cur, "app_incidents", [
                 ("closed_by", "VARCHAR(100)"),
                 ("closed_at", "TIMESTAMPTZ"),
                 ("closed_note", "TEXT"),
                 ("alert_dispatched", "BOOLEAN DEFAULT FALSE")
-            ]:
-                try:
-                    cur.execute(f"ALTER TABLE app_incidents ADD COLUMN IF NOT EXISTS {col} {ctype};")
-                    conn.commit()
-                except Exception:
-                    conn.rollback()
+            ], schema_snapshot=schema_snap)
 
-            try:
-                cur.execute("""
+            existing_tables = schema_snap.get("tables") if isinstance(schema_snap, dict) else None
+            if existing_tables is None or "app_suppressions" not in existing_tables:
+                db._exec_ddl_safe(conn, cur, """
                     CREATE TABLE IF NOT EXISTS app_suppressions (
                         id SERIAL PRIMARY KEY,
                         application_id INTEGER REFERENCES applications(id) ON DELETE CASCADE,
@@ -702,13 +694,10 @@ def ensure_app_siem_schema_columns():
                         created_at TIMESTAMPTZ DEFAULT NOW(),
                         CONSTRAINT uq_app_supp_pat UNIQUE (application_id, target_pattern)
                     );
-                """)
-                conn.commit()
-            except Exception:
-                conn.rollback()
+                """, commit=True)
 
-            try:
-                cur.execute("""
+            if existing_tables is None or "app_user_status" not in existing_tables:
+                db._exec_ddl_safe(conn, cur, """
                     CREATE TABLE IF NOT EXISTS app_user_status (
                         id SERIAL PRIMARY KEY,
                         application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
@@ -721,13 +710,10 @@ def ensure_app_siem_schema_columns():
                         updated_at TIMESTAMPTZ DEFAULT NOW(),
                         CONSTRAINT uq_app_user_status UNIQUE (application_id, identifier)
                     );
-                """)
-                conn.commit()
-            except Exception:
-                conn.rollback()
+                """, commit=True)
 
-            try:
-                cur.execute("""
+            if existing_tables is None or "app_incident_events" not in existing_tables:
+                db._exec_ddl_safe(conn, cur, """
                     CREATE TABLE IF NOT EXISTS app_incident_events (
                         id SERIAL PRIMARY KEY,
                         incident_id INTEGER NOT NULL REFERENCES app_incidents(id) ON DELETE CASCADE,
@@ -740,63 +726,10 @@ def ensure_app_siem_schema_columns():
                         raw_event_id BIGINT,
                         created_at TIMESTAMPTZ DEFAULT NOW()
                     );
-                """)
-                conn.commit()
-            except Exception:
-                conn.rollback()
+                """, commit=True)
 
-            try:
-                # Startup optimization: Acquire advisory lock (1004) so only 1 of 4 workers executes bounded cleanup
-                is_sqlite = "sqlite" in type(getattr(cur, "cursor", cur)).__module__
-                run_boot_cleanup = True
-                if not is_sqlite:
-                    cur.execute("SELECT pg_try_advisory_lock(1004);")
-                    run_boot_cleanup = bool((cur.fetchone() or [False])[0])
-                if run_boot_cleanup:
-                    try:
-                        cur.execute(r"""
-                            DELETE FROM app_events
-                            WHERE (id, event_time) IN (
-                                SELECT id, event_time
-                                FROM app_events
-                                WHERE event_time >= NOW() - INTERVAL '7 days'
-                                  AND (
-                                    (
-                                        severity = 'info'
-                                        AND (user_name IS NULL OR user_name IN ('-', 'Anonymous', 'null', 'None'))
-                                        AND (status_code IS NULL OR status_code < 400)
-                                        AND event_type IN ('HTTP_ACCESS', 'HTTP_REQUEST')
-                                    ) OR (
-                                        severity = 'info'
-                                        AND url_path ~* '\.(png|jpe?g|gif|svg|ico|css|js|woff2?|ttf|eot|map|webp)($|\?)'
-                                    ) OR (
-                                        url_path ILIKE '%pageContext.request.contextPath%'
-                                        AND event_type IN ('SSTI_PROBE', 'SSTI_EXPLOIT', 'HTTP_ACCESS', 'HTTP_REQUEST')
-                                    )
-                                  )
-                                LIMIT 5000
-                            );
-
-                            DELETE FROM app_incident_events
-                            WHERE step_summary ILIKE '%pageContext.request.contextPath%';
-
-                            DELETE FROM app_incidents
-                            WHERE (title ILIKE '%Expression Language%'
-                               OR title ILIKE '%Template Injection%')
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM app_incident_events e WHERE e.incident_id = app_incidents.id
-                              );
-                        """)
-                        conn.commit()
-                    finally:
-                        if not is_sqlite:
-                            try:
-                                cur.execute("SELECT pg_advisory_unlock(1004);")
-                                conn.commit()
-                            except Exception:
-                                pass
-            except Exception:
-                conn.rollback()
+            if run_boot_cleanup:
+                run_app_siem_boot_cleanup(conn, cur)
             try:
                 db.seed_default_app_allowlists(conn)
             except Exception as e_al_seed:
@@ -806,23 +739,105 @@ def ensure_app_siem_schema_columns():
     finally:
         conn.close()
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("Initializing Database schema...")
-    db.init_db()
-    ensure_app_siem_schema_columns()
+
+def run_app_siem_boot_cleanup(conn=None, cur=None):
+    """Run bounded app_events/app_incidents cleanup under advisory lock 1004 in one leader worker."""
+    own_conn = False
+    if conn is None:
+        conn = db.get_db_connection()
+        own_conn = True
+    if not conn:
+        return
+    is_sqlite = False
+    run_boot_cleanup = False
+    try:
+        ctx_cur = cur if cur is not None else conn.cursor()
+        is_sqlite = db._is_sqlite_cursor(ctx_cur)
+        run_boot_cleanup = True
+        if not is_sqlite:
+            ctx_cur.execute("SELECT pg_try_advisory_lock(1004);")
+            run_boot_cleanup = bool(db._row_first_val(ctx_cur.fetchone(), False))
+        if run_boot_cleanup:
+            ctx_cur.execute(r"""
+                DELETE FROM app_events
+                WHERE (id, event_time) IN (
+                    SELECT id, event_time
+                    FROM app_events
+                    WHERE event_time >= NOW() - INTERVAL '7 days'
+                      AND (
+                        (
+                            severity = 'info'
+                            AND (user_name IS NULL OR user_name IN ('-', 'Anonymous', 'null', 'None'))
+                            AND (status_code IS NULL OR status_code < 400)
+                            AND event_type IN ('HTTP_ACCESS', 'HTTP_REQUEST')
+                        ) OR (
+                            severity = 'info'
+                            AND url_path ~* '\.(png|jpe?g|gif|svg|ico|css|js|woff2?|ttf|eot|map|webp)($|\?)'
+                        ) OR (
+                            url_path ILIKE '%pageContext.request.contextPath%'
+                            AND event_type IN ('SSTI_PROBE', 'SSTI_EXPLOIT', 'HTTP_ACCESS', 'HTTP_REQUEST')
+                        )
+                      )
+                    LIMIT 5000
+                );
+
+                DELETE FROM app_incident_events
+                WHERE step_summary ILIKE '%pageContext.request.contextPath%';
+
+                DELETE FROM app_incidents
+                WHERE (title ILIKE '%Expression Language%'
+                   OR title ILIKE '%Template Injection%')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM app_incident_events e WHERE e.incident_id = app_incidents.id
+                  );
+            """)
+            if hasattr(conn, "commit"):
+                conn.commit()
+    except Exception:
+        if hasattr(conn, "rollback"):
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if run_boot_cleanup and not is_sqlite:
+            try:
+                with conn.cursor() as cur_un:
+                    cur_un.execute("SELECT pg_advisory_unlock(1004);")
+                    if hasattr(conn, "commit"):
+                        conn.commit()
+            except Exception:
+                pass
+        if own_conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _run_deferred_startup_tasks():
+    """Run network diagnostics and non-critical historical backfills asynchronously after Uvicorn binds."""
     try:
         _get_soc_egress_public_ip()
     except Exception:
         pass
-    
+
+    try:
+        db.run_deferred_startup_migrations()
+    except Exception as ex_def:
+        logger.debug(f"Deferred DB startup migrations note: {ex_def}")
+
+    try:
+        run_app_siem_boot_cleanup()
+    except Exception as ex_cln:
+        logger.debug(f"Deferred app SIEM cleanup note: {ex_cln}")
+
     # --- AWS SES Startup Diagnostics ---
     try:
         import ses_mailer
         ses_mailer.log_startup_ses_check_once()
     except Exception as e:
         logger.warning(f"Failed to check SES configuration on startup: {e}")
-    # -----------------------------------
 
     # --- Gemini Startup Diagnostics ---
     import gemini_client
@@ -840,11 +855,11 @@ async def lifespan(app: FastAPI):
                 for m in client.list_models():
                     if 'generateContent' in m.supported_generation_methods:
                         supported_models.append(m.name.replace("models/", ""))
-            
+
             logger.info(f"Available Gemini models supporting generateContent: {supported_models}")
             primary = gemini_client.PRIMARY_MODEL
             fallback = gemini_client.FALLBACK_MODEL
-            
+
             if primary not in supported_models:
                 logger.warning(f"WARNING: Configured primary model '{primary}' is NOT in the supported list!")
             if fallback not in supported_models:
@@ -853,8 +868,27 @@ async def lifespan(app: FastAPI):
             logger.warning("Gemini API Key missing or SDK not installed. AI features will be disabled.")
     except Exception as e:
         logger.error(f"Failed to check Gemini models on startup: {e}")
-    # ----------------------------------
-    
+
+    try:
+        db.log_audit("system", "SERVICE_CONTROL_REMOVED", "system", 0, "Service action and remote execution engine permanently disabled. Monitoring and detection only.")
+    except Exception as e_sc:
+        logger.warning(f"Could not record service control removal audit entry: {e_sc}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("Initializing Database schema...")
+    try:
+        db.init_db(run_heavy_migrations=False)
+    except TypeError:
+        db.init_db()
+    ensure_app_siem_schema_columns(run_boot_cleanup=False)
+
+    try:
+        threading.Thread(target=_run_deferred_startup_tasks, daemon=True).start()
+    except Exception as ex_bg:
+        logger.warning(f"Could not launch deferred startup worker: {ex_bg}")
+
     try:
         t_ret = threading.Thread(target=run_database_retention_loop, daemon=True)
         t_ret.start()
@@ -867,7 +901,7 @@ async def lifespan(app: FastAPI):
         logger.info("S3 Background Archiver started.")
     except Exception as e:
         logger.warning(f"Could not start S3 archiver: {e}")
-        
+
     try:
         t = threading.Thread(target=run_background_host_watcher, daemon=True)
         t.start()
@@ -887,10 +921,6 @@ async def lifespan(app: FastAPI):
         logger.info("Vulnerability Advisory Sync Engine started.")
     except Exception as e:
         logger.warning(f"Could not start Vulnerability Advisory Sync Engine: {e}")
-    try:
-        db.log_audit("system", "SERVICE_CONTROL_REMOVED", "system", 0, "Service action and remote execution engine permanently disabled. Monitoring and detection only.")
-    except Exception as e_sc:
-        logger.warning(f"Could not record service control removal audit entry: {e_sc}")
     yield
 
 # Initialize FastAPI App
@@ -1801,14 +1831,14 @@ async def auth_login(request: Request):
     if not is_admin_ip_permitted(client_ip):
         logger.warning(f"Admin login blocked by IP allowlist for IP {client_ip}")
         try:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    INSERT INTO audit_logs (user_id, action, target, details, created_at)
-                    VALUES (NULL, 'LOGIN_BLOCKED_IP', %s, %s, NOW());
-                """, (username, f"Login attempt blocked by ADMIN_ALLOWED_IPS from {client_ip}"))
-                conn.commit()
-        except Exception:
-            pass
+            db.record_login_audit_event(
+                conn,
+                None,
+                "LOGIN_BLOCKED_IP",
+                username,
+                f"Login attempt blocked by ADMIN_ALLOWED_IPS from {client_ip}",
+                ip_address=client_ip,
+            )
         finally:
             try: conn.close()
             except Exception: pass
@@ -1824,23 +1854,23 @@ async def auth_login(request: Request):
                 _login_attempts[rate_key]["count"] += 1
                 if _login_attempts[rate_key]["count"] >= 5:
                     _login_attempts[rate_key]["lock_until"] = now + 900
-                    try:
-                        cur.execute("""
-                            INSERT INTO audit_logs (user_id, action, target, details, created_at)
-                            VALUES (NULL, 'LOGIN_LOCKED', %s, %s, NOW());
-                        """, (username, f"Account locked for 15 minutes after 5 consecutive failed attempts from IP {client_ip}"))
-                        conn.commit()
-                    except Exception:
-                        pass
+                    db.record_login_audit_event(
+                        conn,
+                        None,
+                        "LOGIN_LOCKED",
+                        username,
+                        f"Account locked for 15 minutes after 5 consecutive failed attempts from IP {client_ip}",
+                        ip_address=client_ip,
+                    )
                 else:
-                    try:
-                        cur.execute("""
-                            INSERT INTO audit_logs (user_id, action, target, details, created_at)
-                            VALUES (NULL, 'LOGIN_FAILED', %s, %s, NOW());
-                        """, (username, f"Failed login attempt (user not found) from IP {client_ip}"))
-                        conn.commit()
-                    except Exception:
-                        pass
+                    db.record_login_audit_event(
+                        conn,
+                        None,
+                        "LOGIN_FAILED",
+                        username,
+                        f"Failed login attempt (user not found) from IP {client_ip}",
+                        ip_address=client_ip,
+                    )
                 await asyncio.sleep(0.3) # Non-blocking async timing defense
                 logger.warning(f"Login failed: user not found for {username} from {client_ip}")
                 return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid username or password"})
@@ -1863,23 +1893,23 @@ async def auth_login(request: Request):
                 _login_attempts[rate_key]["count"] += 1
                 if _login_attempts[rate_key]["count"] >= 5:
                     _login_attempts[rate_key]["lock_until"] = now + 900
-                    try:
-                        cur.execute("""
-                            INSERT INTO audit_logs (user_id, action, target, details, created_at)
-                            VALUES (%s, 'LOGIN_LOCKED', %s, %s, NOW());
-                        """, (user["id"], username, f"Account locked for 15 minutes after 5 consecutive failed attempts from IP {client_ip}"))
-                        conn.commit()
-                    except Exception:
-                        pass
+                    db.record_login_audit_event(
+                        conn,
+                        user["id"],
+                        "LOGIN_LOCKED",
+                        username,
+                        f"Account locked for 15 minutes after 5 consecutive failed attempts from IP {client_ip}",
+                        ip_address=client_ip,
+                    )
                 else:
-                    try:
-                        cur.execute("""
-                            INSERT INTO audit_logs (user_id, action, target, details, created_at)
-                            VALUES (%s, 'LOGIN_FAILED', %s, %s, NOW());
-                        """, (user["id"], username, f"Failed login attempt (bad password) from IP {client_ip}"))
-                        conn.commit()
-                    except Exception:
-                        pass
+                    db.record_login_audit_event(
+                        conn,
+                        user["id"],
+                        "LOGIN_FAILED",
+                        username,
+                        f"Failed login attempt (bad password) from IP {client_ip}",
+                        ip_address=client_ip,
+                    )
                 await asyncio.sleep(0.3) # Non-blocking async timing defense
                 logger.warning(f"Login failed: wrong password for {username} from {client_ip}")
                 return JSONResponse(status_code=401, content={"ok": False, "error": "Invalid username or password"})
@@ -1896,14 +1926,14 @@ async def auth_login(request: Request):
             logger.info(f"Login successful for {username} from {client_ip}")
 
             # Log successful login in audit log
-            try:
-                cur.execute("""
-                    INSERT INTO audit_logs (user_id, action, target, details, created_at)
-                    VALUES (%s, 'LOGIN_SUCCESS', %s, %s, NOW());
-                """, (user["id"], username, f"Successful authentication from IP {client_ip}"))
-                conn.commit()
-            except Exception:
-                pass
+            db.record_login_audit_event(
+                conn,
+                user["id"],
+                "LOGIN_SUCCESS",
+                username,
+                f"Successful authentication from IP {client_ip}",
+                ip_address=client_ip,
+            )
 
             request.session["user_id"] = user["id"]
             request.session["username"] = user.get("username") or user.get("email") or "admin"

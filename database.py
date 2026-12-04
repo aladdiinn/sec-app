@@ -462,6 +462,230 @@ class PooledConnectionWrapper:
     def __getattr__(self, name):
         return getattr(self._conn, name)
 
+
+def _is_sqlite_cursor(cur) -> bool:
+    """Return True if cursor is backed by sqlite3 rather than PostgreSQL."""
+    raw = getattr(cur, "cursor", cur)
+    return "sqlite" in type(raw).__module__.lower()
+
+
+def _row_first_val(row, default=None):
+    """Safely extract first column value from dict-like or tuple database row."""
+    if row is None:
+        return default
+    if isinstance(row, dict):
+        vals = list(row.values())
+        return vals[0] if vals else default
+    return row[0] if len(row) > 0 else default
+
+
+def _get_table_columns(cur, table_name: str) -> set:
+    """Return lowercase column names for table_name across PostgreSQL and SQLite."""
+    clean_tbl = re.sub(r'[^A-Za-z0-9_]', '', str(table_name or ''))
+    if not clean_tbl:
+        return set()
+    try:
+        if _is_sqlite_cursor(cur):
+            cur.execute(f"PRAGMA table_info({clean_tbl});")
+            rows = cur.fetchall() or []
+            cols = set()
+            for r in rows:
+                if isinstance(r, dict):
+                    c_name = r.get("name")
+                else:
+                    try:
+                        c_name = r["name"] if hasattr(r, "keys") and "name" in r.keys() else r[1]
+                    except Exception:
+                        c_name = r[1] if len(r) > 1 else None
+                if c_name:
+                    cols.add(str(c_name).lower())
+            return cols
+        cur.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = %s;
+            """,
+            (clean_tbl,),
+        )
+        rows = cur.fetchall() or []
+        return {
+            str((r.get("column_name") if isinstance(r, dict) else r[0]) or "").lower()
+            for r in rows
+            if (r.get("column_name") if isinstance(r, dict) else r[0])
+        }
+    except Exception:
+        return set()
+
+
+def _get_pg_schema_snapshot(cur) -> Optional[dict]:
+    """Read existing public tables, indexes, and column metadata from PostgreSQL with zero table locks."""
+    if _is_sqlite_cursor(cur):
+        return None
+    snap = {"tables": set(), "indexes": set(), "columns": {}}
+    try:
+        cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public';")
+        for r in (cur.fetchall() or []):
+            tname = r.get("tablename") if isinstance(r, dict) else r[0]
+            if tname:
+                snap["tables"].add(str(tname).lower())
+        cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = 'public';")
+        for r in (cur.fetchall() or []):
+            iname = r.get("indexname") if isinstance(r, dict) else r[0]
+            if iname:
+                snap["indexes"].add(str(iname).lower())
+        cur.execute("""
+            SELECT table_name, column_name, is_nullable, column_default, character_maximum_length
+            FROM information_schema.columns
+            WHERE table_schema = 'public';
+        """)
+        for r in (cur.fetchall() or []):
+            if isinstance(r, dict):
+                tname = r.get("table_name")
+                cname = r.get("column_name")
+                nullable = r.get("is_nullable")
+                cdef = r.get("column_default")
+                maxlen = r.get("character_maximum_length")
+            else:
+                tname, cname, nullable, cdef, maxlen = r[0], r[1], r[2], r[3], r[4]
+            if tname and cname:
+                snap["columns"][(str(tname).lower(), str(cname).lower())] = {
+                    "is_nullable": nullable,
+                    "column_default": cdef,
+                    "char_max_len": maxlen,
+                }
+        return snap
+    except Exception as ex_snap:
+        logger.debug(f"Schema snapshot notice: {ex_snap}")
+        return None
+
+
+def _exec_ddl_safe(conn, cur, stmt: str, commit: bool = False) -> bool:
+    """Execute a DDL statement safely, rolling back only on error so pooled transactions stay healthy."""
+    try:
+        cur.execute(stmt)
+        if commit and hasattr(conn, "commit"):
+            conn.commit()
+        return True
+    except Exception as ex_ddl:
+        if hasattr(conn, "rollback"):
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        logger.debug(f"DDL notice: {ex_ddl}")
+        return False
+
+
+def _ensure_table_columns(conn, cur, table_name: str, columns: list, schema_snapshot: Optional[dict] = None):
+    """Add missing columns only when absent in catalog metadata, avoiding unnecessary table locks."""
+    tbl_low = str(table_name or "").lower()
+    existing_sqlite_cols = None if schema_snapshot is not None else _get_table_columns(cur, table_name)
+    for col, col_type in columns:
+        col_low = str(col or "").lower()
+        if schema_snapshot is not None and (tbl_low, col_low) in schema_snapshot["columns"]:
+            continue
+        if existing_sqlite_cols is not None and col_low in existing_sqlite_cols:
+            continue
+        ok = _exec_ddl_safe(conn, cur, f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col} {col_type};", commit=True)
+        if not ok:
+            ok = _exec_ddl_safe(conn, cur, f"ALTER TABLE {table_name} ADD COLUMN {col} {col_type};", commit=True)
+        if ok:
+            if schema_snapshot is not None:
+                schema_snapshot["columns"][(tbl_low, col_low)] = {}
+            if existing_sqlite_cols is not None:
+                existing_sqlite_cols.add(col_low)
+
+
+def _ensure_indexes(conn, cur, statements: list, schema_snapshot: Optional[dict] = None):
+    """Create indexes only when missing from pg_indexes metadata, preventing startup lock contention."""
+    idx_pat = re.compile(r'CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?("?)([A-Za-z_][A-Za-z0-9_]*)\1', re.IGNORECASE)
+    for stmt in statements:
+        m = idx_pat.search(stmt)
+        idx_name = m.group(2).lower() if m else ""
+        if schema_snapshot is not None and idx_name and idx_name in schema_snapshot["indexes"]:
+            continue
+        if _exec_ddl_safe(conn, cur, stmt, commit=True) and schema_snapshot is not None and idx_name:
+            schema_snapshot["indexes"].add(idx_name)
+
+
+def _has_migration_applied(cur, version: str) -> bool:
+    """Return True if a one-time schema_migrations entry is already recorded."""
+    try:
+        cur.execute("SELECT 1 FROM schema_migrations WHERE version = %s LIMIT 1;", (version,))
+        return bool(cur.fetchone())
+    except Exception:
+        return False
+
+
+def _mark_migration_applied(conn, cur, version: str):
+    """Record a completed one-time migration cleanly in schema_migrations."""
+    try:
+        if _is_sqlite_cursor(cur):
+            cur.execute("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (%s, CURRENT_TIMESTAMP);", (version,))
+        else:
+            cur.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (%s, NOW()) ON CONFLICT (version) DO NOTHING;", (version,))
+        if hasattr(conn, "commit"):
+            conn.commit()
+    except Exception:
+        if hasattr(conn, "rollback"):
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
+
+def record_login_audit_event(conn, user_id, action: str, username: str, detail: str, ip_address: Optional[str] = None) -> bool:
+    """Record a web authentication audit event using actual audit_logs columns across Postgres and SQLite."""
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cols = _get_table_columns(cur, "audit_logs")
+            is_sqlite = _is_sqlite_cursor(cur)
+            insert_cols = []
+            placeholders = []
+            values = []
+
+            def _add_val(col_name: str, val):
+                if col_name in cols:
+                    insert_cols.append(col_name)
+                    placeholders.append("%s")
+                    values.append(val)
+
+            _add_val("user_id", user_id)
+            _add_val("username", username)
+            _add_val("action", action)
+            _add_val("target", username)
+            _add_val("target_type", "auth")
+            _add_val("detail", detail)
+            _add_val("details", detail)
+            if ip_address and "ip_address" in cols:
+                _add_val("ip_address", str(ip_address).strip()[:64])
+            now_expr = "CURRENT_TIMESTAMP" if is_sqlite else "NOW()"
+            if "timestamp" in cols:
+                insert_cols.append("timestamp")
+                placeholders.append(now_expr)
+            if "created_at" in cols:
+                insert_cols.append("created_at")
+                placeholders.append(now_expr)
+
+            if not insert_cols:
+                return False
+            sql = f"INSERT INTO audit_logs ({', '.join(insert_cols)}) VALUES ({', '.join(placeholders)});"
+            cur.execute(sql, tuple(values))
+            if hasattr(conn, "commit"):
+                conn.commit()
+            return True
+    except Exception:
+        if hasattr(conn, "rollback"):
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return False
+
+
 def _get_pg_pool():
     global _db_pool
     if _db_pool is None:
@@ -552,15 +776,36 @@ def get_db_connection():
         logger.error(f"SQLite connection error: {e}")
         return None
 
-def init_db():
-    """Initialize all database tables and migrate missing columns."""
+def init_db(run_heavy_migrations: bool = True):
+    """Initialize all database tables, missing columns, indexes, and optional heavy backfill migrations."""
     conn = get_db_connection()
     if not conn:
         logger.warning("Could not connect to DB to initialize tables.")
         return
 
+    is_sqlite = False
+    pg_lock_acquired = False
     try:
         with conn.cursor() as cur:
+            is_sqlite = _is_sqlite_cursor(cur)
+            if not is_sqlite:
+                try:
+                    cur.execute("SELECT pg_advisory_lock(1006);")
+                    pg_lock_acquired = True
+                except Exception as ex_lock:
+                    logger.debug(f"init_db advisory lock notice: {ex_lock}")
+                _exec_ddl_safe(conn, cur, "SET lock_timeout = '3000';")
+
+            schema_snap = _get_pg_schema_snapshot(cur)
+
+            # Ensure migration tracker exists before conditional one-time data backfills
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version VARCHAR(64) PRIMARY KEY,
+                    applied_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+
             # Users Table
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS users (
@@ -577,7 +822,7 @@ def init_db():
             """)
 
             # Migrate missing columns in users table
-            for col, col_type in [
+            _ensure_table_columns(conn, cur, "users", [
                 ("username", "VARCHAR(255)"),
                 ("email", "VARCHAR(255)"),
                 ("hashed_password", "VARCHAR(512)"),
@@ -587,11 +832,7 @@ def init_db():
                 ("is_active", "BOOLEAN DEFAULT TRUE"),
                 ("must_change_password", "BOOLEAN DEFAULT FALSE"),
                 ("created_at", "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP")
-            ]:
-                try:
-                    cur.execute(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                except Exception:
-                    pass
+            ], schema_snapshot=schema_snap)
 
             # Initial admin verification: NEVER reset passwords on startup; NEVER seed default passwords
             cur.execute("SELECT id FROM users WHERE email = 'admin@bsmartsoc.local' OR LOWER(username) IN ('admin', 'superuser') ORDER BY (CASE WHEN email = 'admin@bsmartsoc.local' THEN 1 ELSE 2 END), id ASC LIMIT 1;")
@@ -639,7 +880,7 @@ def init_db():
             """)
 
             # Migrate missing columns in servers table
-            for col, col_type in [
+            _ensure_table_columns(conn, cur, "servers", [
                 ("name", "VARCHAR(255)"),
                 ("hostname", "VARCHAR(255)"),
                 ("ip", "VARCHAR(64)"),
@@ -675,29 +916,24 @@ def init_db():
                 ("degraded_collectors", "JSONB DEFAULT '{}'"),
                 ("is_canary", "BOOLEAN DEFAULT FALSE"),
                 ("public_ip", "VARCHAR(64)")
-            ]:
-                try:
-                    cur.execute(f"ALTER TABLE servers ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                except Exception:
-                    pass
+            ], schema_snapshot=schema_snap)
 
             # Create autonomous agent update events audit table
-            try:
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS agent_update_events (
-                        id SERIAL PRIMARY KEY,
-                        server_id INT,
-                        from_version VARCHAR(32),
-                        to_version VARCHAR(32),
-                        status VARCHAR(32),
-                        error_message TEXT,
-                        ip_address VARCHAR(64),
-                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_agent_update_events_server ON agent_update_events(server_id, created_at DESC);
-                """)
-            except Exception:
-                pass
+            _exec_ddl_safe(conn, cur, """
+                CREATE TABLE IF NOT EXISTS agent_update_events (
+                    id SERIAL PRIMARY KEY,
+                    server_id INT,
+                    from_version VARCHAR(32),
+                    to_version VARCHAR(32),
+                    status VARCHAR(32),
+                    error_message TEXT,
+                    ip_address VARCHAR(64),
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                );
+            """, commit=True)
+            _ensure_indexes(conn, cur, [
+                "CREATE INDEX IF NOT EXISTS idx_agent_update_events_server ON agent_update_events(server_id, created_at DESC);"
+            ], schema_snapshot=schema_snap)
 
             # Sanitize server names in servers table (strip any [App | Role] tags)
             try:
@@ -809,7 +1045,7 @@ def init_db():
                 );
             """)
 
-            # Audit Logs Table
+            # Agent Tasks & Audit Logs Tables
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS agent_tasks (
                 id SERIAL PRIMARY KEY,
@@ -834,17 +1070,21 @@ def init_db():
                 completed_at TIMESTAMP WITH TIME ZONE,
                 reject_reason TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_agent_tasks_server_status ON agent_tasks(server_id, status);
-            CREATE INDEX IF NOT EXISTS idx_agent_tasks_task_id ON agent_tasks(task_id);
+            """)
+            _ensure_indexes(conn, cur, [
+                "CREATE INDEX IF NOT EXISTS idx_agent_tasks_server_status ON agent_tasks(server_id, status);",
+                "CREATE INDEX IF NOT EXISTS idx_agent_tasks_task_id ON agent_tasks(task_id);"
+            ], schema_snapshot=schema_snap)
+            _ensure_table_columns(conn, cur, "agent_tasks", [
+                ("picked_up_at", "TIMESTAMP WITH TIME ZONE"),
+                ("started_at", "TIMESTAMP WITH TIME ZONE"),
+                ("reject_reason", "TEXT"),
+                ("dispatch_count", "INT DEFAULT 0"),
+                ("acknowledged_at", "TIMESTAMP WITH TIME ZONE")
+            ], schema_snapshot=schema_snap)
 
-            -- Ensure agent_tasks columns exist in existing deployments
-            ALTER TABLE agent_tasks ADD COLUMN IF NOT EXISTS picked_up_at TIMESTAMP WITH TIME ZONE;
-            ALTER TABLE agent_tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMP WITH TIME ZONE;
-            ALTER TABLE agent_tasks ADD COLUMN IF NOT EXISTS reject_reason TEXT;
-            ALTER TABLE agent_tasks ADD COLUMN IF NOT EXISTS dispatch_count INT DEFAULT 0;
-            ALTER TABLE agent_tasks ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMP WITH TIME ZONE;
-
-            CREATE TABLE IF NOT EXISTS audit_logs (
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS audit_logs (
                     id SERIAL PRIMARY KEY,
                     user_id INT,
                     action VARCHAR(255) NOT NULL,
@@ -1082,24 +1322,16 @@ def init_db():
             """)
 
             # File Scans Table Migrations
-            for col, col_type in [
+            # File Scans Table Migrations
+            _ensure_table_columns(conn, cur, "file_scans", [
                 ("server_name", "VARCHAR(255)"),
                 ("server_hostname", "VARCHAR(255)"),
                 ("server_ip", "VARCHAR(64)"),
                 ("machine_id", "VARCHAR(128)"),
-            ]:
-                try:
-                    cur.execute(f"ALTER TABLE file_scans ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                    if hasattr(conn, 'commit'): conn.commit()
-                except Exception:
-                    try:
-                        cur.execute(f"ALTER TABLE file_scans ADD COLUMN {col} {col_type};")
-                        if hasattr(conn, 'commit'): conn.commit()
-                    except Exception:
-                        pass
+            ], schema_snapshot=schema_snap)
 
             # File Scan Results Table Migrations
-            for col, col_type in [
+            _ensure_table_columns(conn, cur, "file_scan_results", [
                 ("first_scan_id", "INT"),
                 ("last_scan_id", "INT"),
                 ("occurrences", "INT DEFAULT 1"),
@@ -1109,22 +1341,11 @@ def init_db():
                 ("resolved_by", "VARCHAR(128)"),
                 ("remediation_action", "VARCHAR(32)"),
                 ("remediation_details", "TEXT"),
-            ]:
-                try:
-                    cur.execute(f"ALTER TABLE file_scan_results ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                    if hasattr(conn, 'commit'): conn.commit()
-                except Exception:
-                    try:
-                        cur.execute(f"ALTER TABLE file_scan_results ADD COLUMN {col} {col_type};")
-                        if hasattr(conn, 'commit'): conn.commit()
-                    except Exception:
-                        pass
+            ], schema_snapshot=schema_snap)
 
-            try:
-                cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_file_scan_results_srv_path_sha ON file_scan_results(server_id, file_path, sha256);")
-                if hasattr(conn, 'commit'): conn.commit()
-            except Exception:
-                pass
+            _ensure_indexes(conn, cur, [
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_file_scan_results_srv_path_sha ON file_scan_results(server_id, file_path, sha256);"
+            ], schema_snapshot=schema_snap)
 
             cur.execute("""
 
@@ -1192,114 +1413,71 @@ def init_db():
                     status VARCHAR(32) DEFAULT 'quarantined',
                     manifest_json TEXT
                 );
-
-                CREATE INDEX IF NOT EXISTS idx_file_scans_srv ON file_scans(server_id, started_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_file_scans_mid ON file_scans(machine_id);
-                CREATE INDEX IF NOT EXISTS idx_file_scan_res_sha ON file_scan_results(sha256);
-                CREATE INDEX IF NOT EXISTS idx_file_scan_res_srv_st ON file_scan_results(server_id, status);
-                CREATE INDEX IF NOT EXISTS idx_threat_intel_ioc_val ON threat_intel(ioc_value);
-                CREATE INDEX IF NOT EXISTS idx_malware_queue_srv ON malware_scan_queue(server_id, status);
-                CREATE INDEX IF NOT EXISTS idx_malware_excl_srv ON malware_path_exclusions(server_id, is_active);
             """)
-            # Migrate existing tables that may be missing the new columns
-            for table_name, col_name, col_type in [
-                ("pushed_logs", "log_type", "VARCHAR(32)"),
-                ("file_scans", "server_name", "VARCHAR(255)"),
-                ("file_scans", "server_hostname", "VARCHAR(255)"),
-                ("file_scans", "server_ip", "VARCHAR(64)"),
-                ("file_scans", "machine_id", "VARCHAR(128)"),
-                ("file_scans", "scan_scope", "VARCHAR(32) DEFAULT 'full'"),
-                ("file_scans", "cache_hits", "INT DEFAULT 0"),
-                ("file_scans", "skipped_size_count", "INT DEFAULT 0"),
-                ("file_scans", "data_hashed_bytes", "BIGINT DEFAULT 0"),
-                ("file_scan_results", "occurrences", "INT DEFAULT 1"),
-                ("file_scan_results", "first_seen", "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP"),
-                ("file_scan_results", "last_seen", "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP"),
-                ("file_scan_results", "resolved_at", "TIMESTAMP WITH TIME ZONE"),
-                ("file_scan_results", "resolved_by", "VARCHAR(128)"),
-                ("file_scan_results", "remediation_action", "VARCHAR(32)"),
-                ("file_scan_results", "remediation_details", "TEXT"),
-                ("servers", "degraded_collectors", "JSONB DEFAULT '{}'"),
-                ("pushed_logs", "source", "VARCHAR(512)"),
-                ("malware_scan_queue", "window_start_hour", "INT DEFAULT 3"),
-                ("malware_scan_queue", "window_end_hour", "INT DEFAULT 6"),
-                ("malware_scan_queue", "stagger_offset_sec", "INT DEFAULT 0"),
-                ("malware_scan_queue", "estimated_start_at", "TIMESTAMP WITH TIME ZONE"),
-                ("malware_scan_queue", "queue_position", "INT DEFAULT 0"),
-                ("malware_scan_queue", "scan_type", "VARCHAR(32) DEFAULT 'full'"),
-                ("malware_scan_queue", "lease_expires_at", "TIMESTAMP WITH TIME ZONE"),
-                ("malware_scan_queue", "last_heartbeat_at", "TIMESTAMP WITH TIME ZONE"),
-                ("malware_scan_queue", "progress_json", "TEXT DEFAULT '{}'"),
-                ("malware_scan_queue", "error_message", "TEXT"),
-                ("malware_scan_queue", "started_at", "TIMESTAMP WITH TIME ZONE"),
-                ("malware_scan_queue", "completed_at", "TIMESTAMP WITH TIME ZONE")
-            ]:
-                try:
-                    cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type};")
-                    if hasattr(conn, 'commit'): conn.commit()
-                except Exception:
-                    if hasattr(conn, 'rollback'): conn.rollback()
-                    try:
-                        cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type};")
-                        if hasattr(conn, 'commit'): conn.commit()
-                    except Exception:
-                        if hasattr(conn, 'rollback'): conn.rollback()
+            _ensure_indexes(conn, cur, [
+                "CREATE INDEX IF NOT EXISTS idx_file_scans_srv ON file_scans(server_id, started_at DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_file_scans_mid ON file_scans(machine_id);",
+                "CREATE INDEX IF NOT EXISTS idx_file_scan_res_sha ON file_scan_results(sha256);",
+                "CREATE INDEX IF NOT EXISTS idx_file_scan_res_srv_st ON file_scan_results(server_id, status);",
+                "CREATE INDEX IF NOT EXISTS idx_threat_intel_ioc_val ON threat_intel(ioc_value);",
+                "CREATE INDEX IF NOT EXISTS idx_malware_queue_srv ON malware_scan_queue(server_id, status);",
+                "CREATE INDEX IF NOT EXISTS idx_malware_excl_srv ON malware_path_exclusions(server_id, is_active);"
+            ], schema_snapshot=schema_snap)
 
-            # Create backup table for file_scan_results before deduplicating
-            try:
-                cur.execute("CREATE TABLE IF NOT EXISTS file_scan_results_backup AS SELECT * FROM file_scan_results;")
-                if hasattr(conn, 'commit'): conn.commit()
-            except Exception:
-                pass
-
-            # Deduplicate existing duplicate rows in file_scan_results
-            try:
-                cur.execute("""
-                    SELECT server_id, file_path, sha256, COUNT(*) as cnt, MIN(id) as keep_id,
-                           MIN(detected_at) as min_dt, MAX(detected_at) as max_dt
-                    FROM file_scan_results
-                    GROUP BY server_id, file_path, sha256
-                    HAVING COUNT(*) > 1;
-                """)
-                dup_rows = cur.fetchall() or []
-                for dr in dup_rows:
-                    s_id = dr['server_id'] if isinstance(dr, dict) else dr[0]
-                    f_pt = dr['file_path'] if isinstance(dr, dict) else dr[1]
-                    s_hs = dr['sha256'] if isinstance(dr, dict) else dr[2]
-                    c_nt = dr['cnt'] if isinstance(dr, dict) else dr[3]
-                    k_id = dr['keep_id'] if isinstance(dr, dict) else dr[4]
-                    mn_d = dr['min_dt'] if isinstance(dr, dict) else dr[5]
-                    mx_d = dr['max_dt'] if isinstance(dr, dict) else dr[6]
-
-                    cur.execute("""
-                        UPDATE file_scan_results
-                        SET occurrences = %s,
-                            first_seen = COALESCE(first_seen, %s),
-                            last_seen = %s
-                        WHERE id = %s;
-                    """, (c_nt, mn_d, mx_d, k_id))
-
-                    cur.execute("""
-                        DELETE FROM file_scan_results
-                        WHERE server_id = %s AND file_path = %s AND sha256 = %s AND id != %s;
-                    """, (s_id, f_pt, s_hs, k_id))
-                if hasattr(conn, 'commit'): conn.commit()
-            except Exception as ex_dedup:
-                logger.debug(f"Deduplication notice: {ex_dedup}")
-
-            try:
-                cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_file_scan_results_srv_path_sha ON file_scan_results(server_id, file_path, sha256);")
-                if hasattr(conn, 'commit'): conn.commit()
-            except Exception:
-                pass
+            # Migrate existing tables that may be missing the new columns (zero-lock when already present)
+            _ensure_table_columns(conn, cur, "pushed_logs", [
+                ("log_type", "VARCHAR(32)"),
+                ("source", "VARCHAR(512)")
+            ], schema_snapshot=schema_snap)
+            _ensure_table_columns(conn, cur, "file_scans", [
+                ("server_name", "VARCHAR(255)"),
+                ("server_hostname", "VARCHAR(255)"),
+                ("server_ip", "VARCHAR(64)"),
+                ("machine_id", "VARCHAR(128)"),
+                ("scan_scope", "VARCHAR(32) DEFAULT 'full'"),
+                ("cache_hits", "INT DEFAULT 0"),
+                ("skipped_size_count", "INT DEFAULT 0"),
+                ("data_hashed_bytes", "BIGINT DEFAULT 0")
+            ], schema_snapshot=schema_snap)
+            _ensure_table_columns(conn, cur, "file_scan_results", [
+                ("occurrences", "INT DEFAULT 1"),
+                ("first_seen", "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP"),
+                ("last_seen", "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP"),
+                ("resolved_at", "TIMESTAMP WITH TIME ZONE"),
+                ("resolved_by", "VARCHAR(128)"),
+                ("remediation_action", "VARCHAR(32)"),
+                ("remediation_details", "TEXT")
+            ], schema_snapshot=schema_snap)
+            _ensure_table_columns(conn, cur, "servers", [
+                ("degraded_collectors", "JSONB DEFAULT '{}'")
+            ], schema_snapshot=schema_snap)
+            _ensure_table_columns(conn, cur, "malware_scan_queue", [
+                ("window_start_hour", "INT DEFAULT 3"),
+                ("window_end_hour", "INT DEFAULT 6"),
+                ("stagger_offset_sec", "INT DEFAULT 0"),
+                ("estimated_start_at", "TIMESTAMP WITH TIME ZONE"),
+                ("queue_position", "INT DEFAULT 0"),
+                ("scan_type", "VARCHAR(32) DEFAULT 'full'"),
+                ("lease_expires_at", "TIMESTAMP WITH TIME ZONE"),
+                ("last_heartbeat_at", "TIMESTAMP WITH TIME ZONE"),
+                ("progress_json", "TEXT DEFAULT '{}'"),
+                ("error_message", "TEXT"),
+                ("started_at", "TIMESTAMP WITH TIME ZONE"),
+                ("completed_at", "TIMESTAMP WITH TIME ZONE")
+            ], schema_snapshot=schema_snap)
 
             # Optimal composite indices to prevent "backward sequence scan" during ORDER BY id DESC LIMIT 100
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_pushed_logs_srv_id_desc ON pushed_logs (server_id, id DESC);")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_pushed_logs_srv_src_id ON pushed_logs (server_id, source, id DESC);")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_pushed_logs_cfg_id_desc ON pushed_logs (config_id, id DESC);")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_pushed_logs_created_at ON pushed_logs (created_at);")
+            _ensure_indexes(conn, cur, [
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_file_scan_results_srv_path_sha ON file_scan_results(server_id, file_path, sha256);",
+                "CREATE INDEX IF NOT EXISTS idx_pushed_logs_srv_id_desc ON pushed_logs (server_id, id DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_pushed_logs_srv_src_id ON pushed_logs (server_id, source, id DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_pushed_logs_cfg_id_desc ON pushed_logs (config_id, id DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_pushed_logs_created_at ON pushed_logs (created_at);"
+            ], schema_snapshot=schema_snap)
 
             # High-Performance Indexes for Fast Asset Details Modal, Dashboard Polling & Alerts Queries
+            audit_cols_for_idx = _get_table_columns(cur, "audit_logs")
+            audit_time_idx_col = "timestamp" if "timestamp" in audit_cols_for_idx else ("created_at" if "created_at" in audit_cols_for_idx else "")
             perf_indexes = [
                 "CREATE INDEX IF NOT EXISTS idx_incidents_server_id ON incidents (server_id);",
                 "CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents (status);",
@@ -1313,7 +1491,7 @@ def init_db():
                 "CREATE INDEX IF NOT EXISTS idx_commands_server_exec ON commands (server_id, executed_at DESC);",
                 "CREATE INDEX IF NOT EXISTS idx_open_ports_server_id ON open_ports (server_id);",
                 "CREATE INDEX IF NOT EXISTS idx_server_ports_server_id ON server_ports (server_id);",
-                "CREATE INDEX IF NOT EXISTS idx_log_configs_server_id ON log_configs (server_id);",
+                "CREATE INDEX IF NOT EXISTS idx_log_configs_server_id ON server_log_configs (server_id);",
                 "CREATE INDEX IF NOT EXISTS idx_approvals_machine_ip ON approvals (machine_id, ip_address);",
                 "CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals (status);",
                 "CREATE INDEX IF NOT EXISTS idx_servers_machine_ip ON servers (machine_id, ip_address);",
@@ -1322,58 +1500,16 @@ def init_db():
                 "CREATE INDEX IF NOT EXISTS idx_server_identity_links_link ON server_identity_links (linked_server_id);",
                 "CREATE INDEX IF NOT EXISTS idx_login_history_srv_ts ON login_history (server_id, timestamp DESC);",
                 "CREATE INDEX IF NOT EXISTS idx_login_history_user_ts ON login_history (username, timestamp DESC);",
-                "CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs (created_at DESC);",
-                "CREATE INDEX IF NOT EXISTS idx_audit_logs_action_created ON audit_logs (action, created_at DESC);",
                 "CREATE INDEX IF NOT EXISTS idx_file_scans_started_desc ON file_scans (started_at DESC);",
                 "CREATE INDEX IF NOT EXISTS idx_file_scans_status_started ON file_scans (status, started_at DESC);",
                 "CREATE INDEX IF NOT EXISTS idx_file_scan_res_status_seen ON file_scan_results (status, last_seen DESC);",
                 "CREATE INDEX IF NOT EXISTS idx_file_scan_res_seen ON file_scan_results (last_seen DESC);"
             ]
-            for idx_stmt in perf_indexes:
-                try:
-                    cur.execute(idx_stmt)
-                    if hasattr(conn, 'commit'):
-                        conn.commit()
-                except Exception as ex_idx:
-                    if hasattr(conn, 'rollback'):
-                        try: conn.rollback()
-                        except Exception: pass
-                    logger.debug(f"Index creation notice: {ex_idx}")
-
-            # Backfill existing pushed_logs so categories (postgres, tomcat, os) display immediately
-            try:
-                cur.execute("""
-                    UPDATE pushed_logs
-                    SET log_type = 'postgres',
-                        source = CASE WHEN source LIKE 'node-agent/%' OR source LIKE 'app-agent/%' OR source IS NULL THEN '/var/log/postgresql/postgresql.log' ELSE source END
-                    WHERE (log_type IS NULL OR log_type = '' OR log_type = 'os') AND (
-                        message ILIKE '%statement:%' OR message ILIKE '%checkpoint%' OR message ILIKE '%duration:%'
-                        OR message ILIKE '%drop database%' OR message ILIKE '%drop table%' OR message ILIKE '%drop schema%'
-                        OR message ILIKE '%dropdb%' OR message ILIKE '%dropuser%' OR message ILIKE '%alter user%'
-                        OR message ILIKE '%alter role%' OR message ILIKE '%grant %' OR message ILIKE '%pg_hba%'
-                        OR message ILIKE '%autovacuum%' OR message ILIKE '%postgres%' OR message ILIKE '%pgsql%'
-                        OR source ILIKE '%postgres%' OR source ILIKE '%pgsql%'
-                    );
-                """)
-                cur.execute("""
-                    UPDATE pushed_logs
-                    SET log_type = 'tomcat',
-                        source = CASE WHEN source LIKE 'node-agent/%' OR source LIKE 'app-agent/%' OR source IS NULL THEN '/opt/tomcat/logs/catalina.out' ELSE source END
-                    WHERE (log_type IS NULL OR log_type = '' OR log_type = 'os') AND (
-                        message ILIKE '%catalina%' OR message ILIKE '%org.apache%' OR message ILIKE '%tomcat%'
-                        OR message ILIKE '%coyote%' OR message ILIKE '%protocolhandler%' OR message ILIKE '%outofmemory%'
-                        OR message ILIKE '%spring%' OR message ILIKE '%hibernate%'
-                        OR source ILIKE '%tomcat%' OR source ILIKE '%catalina%' OR source ILIKE '%nohup%'
-                    );
-                """)
-                cur.execute("""
-                    UPDATE pushed_logs
-                    SET log_type = 'os',
-                        source = CASE WHEN source LIKE 'node-agent/%' OR source LIKE 'app-agent/%' OR source IS NULL THEN '/var/log/syslog' ELSE source END
-                    WHERE log_type IS NULL OR log_type = '';
-                """)
-            except Exception as _ex_bf:
-                logger.debug(f"Pushed logs backfill notice: {_ex_bf}")
+            if audit_time_idx_col:
+                idx_prefix = "timestamp" if audit_time_idx_col == "timestamp" else "created_at"
+                perf_indexes.append(f"CREATE INDEX IF NOT EXISTS idx_audit_logs_{idx_prefix} ON audit_logs ({audit_time_idx_col} DESC);")
+                perf_indexes.append(f"CREATE INDEX IF NOT EXISTS idx_audit_logs_action_{idx_prefix} ON audit_logs (action, {audit_time_idx_col} DESC);")
+            _ensure_indexes(conn, cur, perf_indexes, schema_snapshot=schema_snap)
 
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS groups (
@@ -1767,26 +1903,12 @@ def init_db():
 
 
             # Alerts Alter
-            for col, col_type in [
-                ('case_id', 'INT'),
-                ('mitre_tactic', 'VARCHAR(128)'),
-                ('mitre_technique', 'VARCHAR(128)'),
-                ('score', 'INT DEFAULT 0'),
-                ('auto_promoted', 'BOOLEAN DEFAULT FALSE')
-            ]:
-                try: cur.execute(f"ALTER TABLE alerts ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                except: pass
-            try:
-                cur.execute("ALTER TABLE alerts ALTER COLUMN score DROP NOT NULL;")
-                cur.execute("ALTER TABLE alerts ALTER COLUMN score SET DEFAULT 0;")
-                cur.execute("ALTER TABLE alerts ALTER COLUMN auto_promoted DROP NOT NULL;")
-                cur.execute("ALTER TABLE alerts ALTER COLUMN auto_promoted SET DEFAULT FALSE;")
-                if hasattr(conn, 'commit'): conn.commit()
-            except Exception:
-                pass
-
-            # Alerts column migrations
-            for col, ctype in [
+            _ensure_table_columns(conn, cur, "alerts", [
+                ("case_id", "INT"),
+                ("mitre_tactic", "VARCHAR(128)"),
+                ("mitre_technique", "VARCHAR(128)"),
+                ("score", "INT DEFAULT 0"),
+                ("auto_promoted", "BOOLEAN DEFAULT FALSE"),
                 ("evidence_data", "JSONB DEFAULT '{}'::jsonb"),
                 ("confidence", "VARCHAR(16) DEFAULT 'MEDIUM'"),
                 ("verdict", "VARCHAR(32) DEFAULT 'unreviewed'"),
@@ -1803,15 +1925,22 @@ def init_db():
                 ("last_seen", "TIMESTAMPTZ DEFAULT NOW()"),
                 ("dedup_key", "VARCHAR(255)"),
                 ("event_time", "DOUBLE PRECISION")
-            ]:
-                try:
-                    cur.execute(f"ALTER TABLE alerts ADD COLUMN IF NOT EXISTS {col} {ctype};")
-                    if hasattr(conn, 'commit'): conn.commit()
-                except Exception:
-                    pass
+            ], schema_snapshot=schema_snap)
+
+            # Alter nullability/defaults only when schema_snap indicates they are not yet aligned
+            _score_meta = (schema_snap["columns"].get(("alerts", "score")) if schema_snap else None) or {}
+            _ap_meta = (schema_snap["columns"].get(("alerts", "auto_promoted")) if schema_snap else None) or {}
+            if schema_snap is None or _score_meta.get("is_nullable") != "YES":
+                _exec_ddl_safe(conn, cur, "ALTER TABLE alerts ALTER COLUMN score DROP NOT NULL;", commit=True)
+            if schema_snap is None or "0" not in str(_score_meta.get("column_default") or ""):
+                _exec_ddl_safe(conn, cur, "ALTER TABLE alerts ALTER COLUMN score SET DEFAULT 0;", commit=True)
+            if schema_snap is None or _ap_meta.get("is_nullable") != "YES":
+                _exec_ddl_safe(conn, cur, "ALTER TABLE alerts ALTER COLUMN auto_promoted DROP NOT NULL;", commit=True)
+            if schema_snap is None or "false" not in str(_ap_meta.get("column_default") or "").lower():
+                _exec_ddl_safe(conn, cur, "ALTER TABLE alerts ALTER COLUMN auto_promoted SET DEFAULT FALSE;", commit=True)
 
             # Incidents column migrations
-            for col, ctype in [
+            _ensure_table_columns(conn, cur, "incidents", [
                 ("evidence_data", "JSONB DEFAULT '{}'::jsonb"),
                 ("confidence", "VARCHAR(16) DEFAULT 'MEDIUM'"),
                 ("verdict", "VARCHAR(32) DEFAULT 'unreviewed'"),
@@ -1827,15 +1956,10 @@ def init_db():
                 ("last_seen", "TIMESTAMPTZ DEFAULT NOW()"),
                 ("dedup_key", "VARCHAR(255)"),
                 ("event_time", "DOUBLE PRECISION")
-            ]:
-                try:
-                    cur.execute(f"ALTER TABLE incidents ADD COLUMN IF NOT EXISTS {col} {ctype};")
-                    if hasattr(conn, 'commit'): conn.commit()
-                except Exception:
-                    pass
+            ], schema_snapshot=schema_snap)
 
             # Server Vulnerabilities column migrations
-            for col, ctype in [
+            _ensure_table_columns(conn, cur, "server_vulnerabilities", [
                 ("closed_by", "VARCHAR(100)"),
                 ("closed_at", "TIMESTAMPTZ"),
                 ("close_reason", "VARCHAR(100)"),
@@ -1844,74 +1968,72 @@ def init_db():
                 ("risk_approver", "VARCHAR(100)"),
                 ("reopened_by", "VARCHAR(100)"),
                 ("reopened_at", "TIMESTAMPTZ")
-            ]:
-                try:
-                    cur.execute(f"ALTER TABLE server_vulnerabilities ADD COLUMN IF NOT EXISTS {col} {ctype};")
-                    if hasattr(conn, 'commit'): conn.commit()
-                except Exception:
-                    pass
+            ], schema_snapshot=schema_snap)
 
             # Detection Rules column migrations
-            for col, ctype in [
+            _ensure_table_columns(conn, cur, "detection_rules", [
                 ("is_shadow", "BOOLEAN DEFAULT FALSE"),
                 ("shadow_until", "TIMESTAMPTZ"),
                 ("status", "VARCHAR(32) DEFAULT 'healthy'"),
                 ("required_fields", "JSONB DEFAULT '[]'::jsonb")
-            ]:
-                try:
-                    cur.execute(f"ALTER TABLE detection_rules ADD COLUMN IF NOT EXISTS {col} {ctype};")
-                    if hasattr(conn, 'commit'): conn.commit()
-                except Exception:
-                    pass
-            
-            # Audit Logs Alter
-            for col, col_type in [
-                ('username', 'VARCHAR(128)'),
-                ('target_type', 'VARCHAR(64)'),
-                ('target_id', 'INT'),
-                ('detail', 'TEXT')
-            ]:
-                try: cur.execute(f"ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                except: pass
+            ], schema_snapshot=schema_snap)
+
+            # Audit Logs Alter (canonical column set: detail/ip_address/machine_id/timestamp)
+            _ensure_table_columns(conn, cur, "audit_logs", [
+                ("username", "VARCHAR(128)"),
+                ("target", "VARCHAR(255)"),
+                ("target_type", "VARCHAR(64)"),
+                ("target_id", "INT"),
+                ("detail", "TEXT"),
+                ("ip_address", "VARCHAR(64)"),
+                ("machine_id", "VARCHAR(255)"),
+                ("timestamp", "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP")
+            ], schema_snapshot=schema_snap)
 
             # Servers Alter
-            for col, col_type in [
-                ('project_id', 'INT'),
-                ('maintenance_until', 'TIMESTAMP WITH TIME ZONE'),
-                ('vpn_subnet', 'VARCHAR(255)'),
-                ('vpn_tracking_enabled', 'BOOLEAN DEFAULT FALSE'),
-                ('network_rx_bytes', 'BIGINT DEFAULT 0'),
-                ('network_tx_bytes', 'BIGINT DEFAULT 0'),
-                ('network_rx_avg', 'BIGINT DEFAULT 0'),
-                ('network_tx_avg', 'BIGINT DEFAULT 0'),
-                ('network_samples', 'INT DEFAULT 0')
-            ]:
-                try: 
-                    cur.execute(f"ALTER TABLE servers ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                    if hasattr(conn, 'commit'): conn.commit()
-                except Exception: 
-                    try:
-                        cur.execute(f"ALTER TABLE servers ADD COLUMN {col} {col_type};")
-                        if hasattr(conn, 'commit'): conn.commit()
-                    except Exception: pass
+            _ensure_table_columns(conn, cur, "servers", [
+                ("project_id", "INT"),
+                ("maintenance_until", "TIMESTAMP WITH TIME ZONE"),
+                ("vpn_subnet", "VARCHAR(255)"),
+                ("vpn_tracking_enabled", "BOOLEAN DEFAULT FALSE"),
+                ("network_rx_bytes", "BIGINT DEFAULT 0"),
+                ("network_tx_bytes", "BIGINT DEFAULT 0"),
+                ("network_rx_avg", "BIGINT DEFAULT 0"),
+                ("network_tx_avg", "BIGINT DEFAULT 0"),
+                ("network_samples", "INT DEFAULT 0"),
+                ("managed_services", "TEXT DEFAULT '[]'"),
+                ("is_maintenance", "BOOLEAN DEFAULT FALSE"),
+                ("machine_id", "VARCHAR(128)"),
+                ("vuln_critical", "INT DEFAULT 0"),
+                ("vuln_high", "INT DEFAULT 0"),
+                ("vuln_medium", "INT DEFAULT 0"),
+                ("vuln_low", "INT DEFAULT 0"),
+                ("reboot_required", "BOOLEAN DEFAULT FALSE"),
+                ("reboot_reasons", "TEXT"),
+                ("last_inventory_hash", "VARCHAR(64)"),
+                ("last_inventory_scan", "TIMESTAMP WITH TIME ZONE"),
+                ("last_vuln_scan", "TIMESTAMP WITH TIME ZONE"),
+                ("vuln_scan_status", "VARCHAR(255) DEFAULT 'never_scanned'"),
+                ("detected_services", "TEXT DEFAULT '[]'"),
+                ("stopped_services_count", "INT DEFAULT 0"),
+                ("approved_at", "TIMESTAMP WITH TIME ZONE"),
+                ("approved_by", "VARCHAR(128)"),
+                ("created_at", "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP")
+            ], schema_snapshot=schema_snap)
+
+            _vss_meta = (schema_snap["columns"].get(("servers", "vuln_scan_status")) if schema_snap else None) or {}
+            if schema_snap is None or (_vss_meta.get("char_max_len") is not None and int(_vss_meta.get("char_max_len") or 0) < 255):
+                _exec_ddl_safe(conn, cur, "ALTER TABLE servers ALTER COLUMN vuln_scan_status TYPE VARCHAR(255);", commit=True)
 
             # Server Log Configs Alter
-            for col, col_type in [
-                ('ssh_user', 'VARCHAR(64)'),
-                ('ssh_password', 'VARCHAR(255)'),
-                ('ssh_key_path', 'VARCHAR(255)')
-            ]:
-                try: cur.execute(f"ALTER TABLE server_log_configs ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                except: pass
-
+            _ensure_table_columns(conn, cur, "server_log_configs", [
+                ("ssh_user", "VARCHAR(64)"),
+                ("ssh_password", "VARCHAR(255)"),
+                ("ssh_key_path", "VARCHAR(255)")
+            ], schema_snapshot=schema_snap)
 
             # Stage 2 & 3 Schema Additions: Projects Unassigned & AI Analysis
             cur.execute("""
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version VARCHAR(64) PRIMARY KEY,
-                    applied_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                );
-
                 CREATE TABLE IF NOT EXISTS project_backfill_log (
                     id SERIAL PRIMARY KEY,
                     asset_type VARCHAR(32) NOT NULL,
@@ -1953,92 +2075,33 @@ def init_db():
             """)
 
             # Projects Alter
-            for col, col_type in [
-                ('server_ids', "TEXT DEFAULT '[]'"),
-                ('vpn_subnet', 'VARCHAR(255)'),
-                ('vpn_tracking_enabled', 'BOOLEAN DEFAULT FALSE'),
-                ('is_default', 'BOOLEAN DEFAULT FALSE'),
-                ('is_system', 'BOOLEAN DEFAULT FALSE')
-            ]:
-                try: cur.execute(f"ALTER TABLE projects ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                except: pass
-
-            # Ensure columns exist on servers
-            for col, col_type in [
-                ('managed_services', "TEXT DEFAULT '[]'"),
-                ('is_maintenance', "BOOLEAN DEFAULT FALSE"),
-                ('maintenance_until', "TIMESTAMP WITH TIME ZONE"),
-                ('machine_id', 'VARCHAR(128)'),
-                ('vuln_critical', 'INT DEFAULT 0'),
-                ('vuln_high', 'INT DEFAULT 0'),
-                ('vuln_medium', 'INT DEFAULT 0'),
-                ('vuln_low', 'INT DEFAULT 0'),
-                ('reboot_required', 'BOOLEAN DEFAULT FALSE'),
-                ('reboot_reasons', 'TEXT'),
-                ('last_inventory_hash', 'VARCHAR(64)'),
-                ('last_inventory_scan', 'TIMESTAMP WITH TIME ZONE'),
-                ('last_vuln_scan', 'TIMESTAMP WITH TIME ZONE'),
-                ('vuln_scan_status', "VARCHAR(255) DEFAULT 'never_scanned'"),
-                ('detected_services', "TEXT DEFAULT '[]'"),
-                ('stopped_services_count', "INT DEFAULT 0")
-            ]:
-                try: cur.execute(f"ALTER TABLE servers ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                except: pass
-            try: cur.execute("ALTER TABLE servers ALTER COLUMN vuln_scan_status TYPE VARCHAR(255);")
-            except: pass
+            _ensure_table_columns(conn, cur, "projects", [
+                ("server_ids", "TEXT DEFAULT '[]'"),
+                ("vpn_subnet", "VARCHAR(255)"),
+                ("vpn_tracking_enabled", "BOOLEAN DEFAULT FALSE"),
+                ("is_default", "BOOLEAN DEFAULT FALSE"),
+                ("is_system", "BOOLEAN DEFAULT FALSE")
+            ], schema_snapshot=schema_snap)
 
             # Approvals Table Alterations
-            for col, col_type in [
-                ('node_type', "VARCHAR(32) DEFAULT 'server'"),
-                ('application_id', 'INT'),
-                ('role', 'VARCHAR(64)'),
-                ('machine_id', 'VARCHAR(255)'),
-                ('created_at', 'TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP'),
-                ('registered_at', 'TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP'),
-                ('approved_at', 'TIMESTAMP WITH TIME ZONE'),
-                ('approved_by', 'VARCHAR(128)'),
-                ('last_seen', 'TIMESTAMP WITH TIME ZONE')
-            ]:
-                try: cur.execute(f"ALTER TABLE approvals ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                except: pass
-
-            # Servers Table Alterations
-            for col, col_type in [
-                ('approved_at', 'TIMESTAMP WITH TIME ZONE'),
-                ('approved_by', 'VARCHAR(128)'),
-                ('created_at', 'TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP')
-            ]:
-                try: cur.execute(f"ALTER TABLE servers ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                except: pass
-
-            # Audit Logs Table Alterations
-            for col, col_type in [
-                ('ip_address', 'VARCHAR(64)'),
-                ('machine_id', 'VARCHAR(255)')
-            ]:
-                try: cur.execute(f"ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                except: pass
+            _ensure_table_columns(conn, cur, "approvals", [
+                ("node_type", "VARCHAR(32) DEFAULT 'server'"),
+                ("application_id", "INT"),
+                ("role", "VARCHAR(64)"),
+                ("machine_id", "VARCHAR(255)"),
+                ("created_at", "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP"),
+                ("registered_at", "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP"),
+                ("approved_at", "TIMESTAMP WITH TIME ZONE"),
+                ("approved_by", "VARCHAR(128)"),
+                ("last_seen", "TIMESTAMP WITH TIME ZONE")
+            ], schema_snapshot=schema_snap)
 
             # Application Components Table Alterations
-            for col, col_type in [
-                ('approved_at', 'TIMESTAMP WITH TIME ZONE'),
-                ('approved_by', 'VARCHAR(128)'),
-                ('registered_at', 'TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP')
-            ]:
-                try: cur.execute(f"ALTER TABLE application_components ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                except: pass
-
-            # Clean up rogue servers erroneously created for application components
-            try:
-                cur.execute("""
-                    DELETE FROM servers 
-                    WHERE agent_token IN (SELECT enrollment_token FROM application_components WHERE enrollment_token IS NOT NULL AND enrollment_token != '')
-                       OR api_token IN (SELECT enrollment_token FROM application_components WHERE enrollment_token IS NOT NULL AND enrollment_token != '')
-                       OR name LIKE '[% | %]%';
-                """)
-                if hasattr(conn, 'commit'): conn.commit()
-            except Exception:
-                pass
+            _ensure_table_columns(conn, cur, "application_components", [
+                ("approved_at", "TIMESTAMP WITH TIME ZONE"),
+                ("approved_by", "VARCHAR(128)"),
+                ("registered_at", "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP")
+            ], schema_snapshot=schema_snap)
 
             # Seed a default EC2 server if empty
             cur.execute("SELECT id FROM servers LIMIT 1;")
@@ -2050,17 +2113,20 @@ def init_db():
 
             # NOTE: No startup IP migration ΓÇö server IPs are preserved as registered by agents.
 
-            # Update existing rules for chmod/chown and SSH
+            # Update small detection_rules table synchronously (~20 rows, instant)
             try:
-                # Deduplicate detection_rules by name and ensure unique index
-                try:
-                    cur.execute("""
-                        DELETE FROM detection_rules a USING detection_rules b
-                        WHERE a.id > b.id AND a.name = b.name;
-                    """)
-                    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_detection_rules_name ON detection_rules (name);")
-                except Exception:
-                    pass
+                cur.execute("""
+                    DELETE FROM detection_rules a USING detection_rules b
+                    WHERE a.id > b.id AND a.name = b.name;
+                """)
+            except Exception:
+                if hasattr(conn, 'rollback'):
+                    try: conn.rollback()
+                    except Exception: pass
+            _ensure_indexes(conn, cur, [
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_detection_rules_name ON detection_rules (name);"
+            ], schema_snapshot=schema_snap)
+            try:
                 cur.execute("UPDATE detection_rules SET pattern = 'chmod|chown' WHERE name = 'Global Permission Modification' AND pattern = 'chmod 777';")
                 cur.execute("UPDATE detection_rules SET pattern = 'Failed password|authentication failure|AUTH_FAIL|Invalid user' WHERE name = 'SSH Brute Force Attempt' AND pattern NOT LIKE '%Invalid user%';")
                 cur.execute(r"UPDATE detection_rules SET pattern = ':\\(\\)\\s*\\{\\s*:\|:&\\s*\\};:|:(){:|:&};:|:(){ :|:& };:' WHERE name = 'Fork Bomb Denial of Service';")
@@ -2070,171 +2136,11 @@ def init_db():
                     SELECT 'File Integrity Monitoring (FIM)', 'FIM Alert|file_modified|file_created', 'warning', TRUE, 'FILE_INTEGRITY', 'Defense Evasion', 'T1070'
                     WHERE NOT EXISTS (SELECT 1 FROM detection_rules WHERE name = 'File Integrity Monitoring (FIM)');
                 """)
-
-                # Resolve historical false-positive exfiltration and admin abuse alarms on benign utility endpoints
-                cur.execute("""
-                    UPDATE app_events 
-                    SET event_type = 'HTTP_ACCESS', severity = 'info' 
-                    WHERE event_type IN ('DATA_EXFILTRATION', 'DATA_HARVESTING', 'UNAUTHORIZED_ADMIN_ACCESS')
-                      AND (url_path ILIKE '%GetDuplicateKnumbersWithMtrno%' 
-                           OR url_path ILIKE '%VerifyKnoMeterNumber%' 
-                           OR url_path ILIKE '%updateVerifyStatus%'
-                           OR url_path ILIKE '%ConsumerSurvey%'
-                           OR url_path ILIKE '%/admin/css/%'
-                           OR url_path ILIKE '%/admin/js/%'
-                           OR url_path ILIKE '%/admin/images/%'
-                           OR url_path ILIKE '%backupForPureSwapping%'
-                           OR url_path ILIKE '%backupForDataCorrection%');
-                """)
-                # Requirement 10: Record all cleaned incidents into detection_cleanup_log before closing (Logged and Reversible)
-                cur.execute("""
-                    INSERT INTO detection_cleanup_log (incident_id, original_event_type, original_severity, original_status, rule_name, pattern_matched)
-                    SELECT id, 'DATA_EXFILTRATION', severity, status, title, summary
-                    FROM app_incidents 
-                    WHERE status IN ('Open', 'investigating')
-                      AND (summary ILIKE '%GetDuplicateKnumbersWithMtrno%' 
-                           OR summary ILIKE '%VerifyKnoMeterNumber%' 
-                           OR summary ILIKE '%updateVerifyStatus%'
-                           OR summary ILIKE '%ConsumerSurvey%'
-                           OR summary ILIKE '%backupForPureSwapping%'
-                           OR summary ILIKE '%backupForDataCorrection%');
-                """)
-                cur.execute("""
-                    UPDATE app_incidents 
-                    SET status = 'Closed', resolution = 'Auto-closed: Benign field query endpoint verified', closed_at = NOW()
-                    WHERE status IN ('Open', 'investigating')
-                      AND (summary ILIKE '%GetDuplicateKnumbersWithMtrno%' 
-                           OR summary ILIKE '%VerifyKnoMeterNumber%' 
-                           OR summary ILIKE '%updateVerifyStatus%'
-                           OR summary ILIKE '%ConsumerSurvey%'
-                           OR summary ILIKE '%backupForPureSwapping%'
-                           OR summary ILIKE '%backupForDataCorrection%');
-                """)
-                cur.execute("""
-                    UPDATE incidents
-                    SET status = 'closed', updated_at = NOW()
-                    WHERE status = 'open'
-                      AND (title ILIKE '%Mass Process Kill%' OR dedup_key ILIKE '%MASS_PROCESS_KILL%')
-                      AND (description ILIKE '%node_push_agent%' OR description ILIKE '%securepulse%' OR description ILIKE '%bsmart%');
-
-                    UPDATE alerts
-                    SET is_resolved = TRUE, resolved_at = NOW()
-                    WHERE is_resolved IS NOT TRUE
-                      AND (title ILIKE '%Mass Process Kill%' OR alert_type = 'MASS_PROCESS_KILL')
-                      AND (message ILIKE '%node_push_agent%' OR message ILIKE '%securepulse%' OR message ILIKE '%bsmart%');
-
-                    -- Correct incidents/alerts misattributed to soc-server that belong to JVVNL- CCC- 1
-                    UPDATE incidents i
-                    SET server_id = s.id, updated_at = NOW()
-                    FROM servers s
-                    WHERE i.title ILIKE '%on JVVNL- CCC- 1%'
-                      AND (s.hostname ILIKE '%JVVNL- CCC- 1%' OR s.name ILIKE '%JVVNL- CCC- 1%' OR s.ip = '192.168.150.20')
-                      AND i.server_id != s.id;
-
-                    UPDATE alerts a
-                    SET server_id = s.id
-                    FROM servers s
-                    WHERE a.title ILIKE '%on JVVNL- CCC- 1%'
-                      AND (s.hostname ILIKE '%JVVNL- CCC- 1%' OR s.name ILIKE '%JVVNL- CCC- 1%' OR s.ip = '192.168.150.20')
-                      AND a.server_id != s.id;
-
-                    -- Auto-close benign Ubuntu apt/dpkg tar extraction incidents/alerts (tar -xzf /var/lib/apt/ or --warning=no-timestamp)
-                    UPDATE incidents
-                    SET status = 'closed', updated_at = NOW(), closed_at = COALESCE(closed_at, NOW())
-                    WHERE status = 'open'
-                      AND (dedup_key ILIKE '%ARCHIVE_STAGING%' OR title ILIKE 'Archive Staging%')
-                      AND (title ILIKE '%/var/lib/apt/%' OR title ILIKE '%--warning=no-timestamp%'
-                           OR description ILIKE '%/var/lib/apt/%' OR description ILIKE '%--warning=no-timestamp%');
-
-                    UPDATE alerts
-                    SET is_resolved = TRUE, resolved_at = COALESCE(resolved_at, NOW())
-                    WHERE is_resolved IS NOT TRUE
-                      AND (alert_type = 'AUDIT_ARCHIVE_STAGING' OR title ILIKE 'Archive Staging%')
-                      AND (title ILIKE '%/var/lib/apt/%' OR title ILIKE '%--warning=no-timestamp%'
-                           OR message ILIKE '%/var/lib/apt/%' OR message ILIKE '%--warning=no-timestamp%');
-
-                    -- Sever any invalid identity links between distinct active servers (especially soc-server vs other nodes)
-                    DELETE FROM server_identity_links
-                    WHERE current_server_id != linked_server_id
-                      AND EXISTS (
-                          SELECT 1 FROM servers c
-                          JOIN servers l ON l.id = server_identity_links.linked_server_id
-                          WHERE c.id = server_identity_links.current_server_id
-                            AND LOWER(COALESCE(l.status, '')) != 'merged'
-                            AND (
-                                (COALESCE(NULLIF(c.ip, ''), c.ip_address, '') != ''
-                                 AND COALESCE(NULLIF(l.ip, ''), l.ip_address, '') != ''
-                                 AND COALESCE(NULLIF(c.ip, ''), c.ip_address, '') != COALESCE(NULLIF(l.ip, ''), l.ip_address, ''))
-                                OR (LOWER(COALESCE(NULLIF(c.hostname, ''), c.name, '')) != ''
-                                    AND LOWER(COALESCE(NULLIF(l.hostname, ''), l.name, '')) != ''
-                                    AND LOWER(COALESCE(NULLIF(c.hostname, ''), c.name, '')) != LOWER(COALESCE(NULLIF(l.hostname, ''), l.name, '')))
-                            )
-                      );
-
-                    -- Auto-close daily repeating duplicate CVE incidents on all assets (from scheduled rescans)
-                    UPDATE incidents i
-                    SET status = 'closed', closed_at = NOW(), updated_at = NOW(), 
-                        closed_note = 'Auto-closed: User previously closed or acknowledged this CVE'
-                    WHERE i.title ILIKE 'CRITICAL CVE DETECTED:%'
-                      AND i.status = 'open'
-                      AND (
-                          -- Another incident for this server and CVE exists
-                          EXISTS (
-                              SELECT 1 FROM incidents prev
-                              WHERE prev.server_id = i.server_id
-                                AND prev.id < i.id
-                                AND SUBSTRING(prev.title FROM 'CVE-[0-9]+-[0-9]+') = SUBSTRING(i.title FROM 'CVE-[0-9]+-[0-9]+')
-                          )
-                          -- Or matches Tomcat CVEs previously closed by user
-                          OR i.title ILIKE '%CVE-2024-56337%'
-                          OR i.title ILIKE '%CVE-2025-24813%'
-                      );
-
-                    -- Auto-resolve corresponding alerts in alerts table
-                    UPDATE alerts
-                    SET is_resolved = TRUE, resolved_at = NOW(), status = 'closed',
-                        closed_note = 'Auto-closed: User previously closed this CVE'
-                    WHERE alert_type = 'VULNERABILITY_CRITICAL'
-                      AND is_resolved IS NOT TRUE;
-
-                    -- Auto-close false-positive PostgreSQL Database Deletion alerts triggered on benign daemon syscalls
-                    UPDATE incidents
-                    SET status = 'closed', resolution = 'Auto-closed: Benign PostgreSQL internal daemon WAL/storage truncate syscall (uid=70)', closed_at = NOW(), updated_at = NOW()
-                    WHERE status = 'open'
-                      AND (title ILIKE '%PostgreSQL Database Deletion%' OR dedup_key ILIKE '%PG_DB_DELETED%')
-                      AND (description ILIKE '%type=SYSCALL%' OR description ILIKE '%uid=70%' OR description ILIKE '%auid=4294967295%');
-
-                    UPDATE alerts
-                    SET is_resolved = TRUE, resolved_at = NOW()
-                    WHERE is_resolved IS NOT TRUE
-                      AND (title ILIKE '%PostgreSQL Database Deletion%' OR alert_type = 'PG_DB_DELETED')
-                      AND (message ILIKE '%type=SYSCALL%' OR message ILIKE '%uid=70%' OR message ILIKE '%auid=4294967295%');
-                """)
-            except Exception as ex_mig:
-                logger.debug(f"Rule migration error: {ex_mig}")
-
-            try:
-                cur.execute("""
-                    DELETE FROM servers_merge_backup
-                    WHERE target_id != merged_id
-                      AND EXISTS (
-                          SELECT 1 FROM servers t
-                          JOIN servers m ON m.id = servers_merge_backup.merged_id
-                          WHERE t.id = servers_merge_backup.target_id
-                            AND LOWER(COALESCE(m.status, '')) != 'merged'
-                            AND (
-                                (COALESCE(NULLIF(t.ip, ''), t.ip_address, '') != ''
-                                 AND COALESCE(NULLIF(m.ip, ''), m.ip_address, '') != ''
-                                 AND COALESCE(NULLIF(t.ip, ''), t.ip_address, '') != COALESCE(NULLIF(m.ip, ''), m.ip_address, ''))
-                                OR (LOWER(COALESCE(NULLIF(t.hostname, ''), t.name, '')) != ''
-                                    AND LOWER(COALESCE(NULLIF(m.hostname, ''), m.name, '')) != ''
-                                    AND LOWER(COALESCE(NULLIF(t.hostname, ''), t.name, '')) != LOWER(COALESCE(NULLIF(m.hostname, ''), m.name, '')))
-                            )
-                      );
-                """)
-            except Exception:
+            except Exception as ex_rule_sync:
                 if hasattr(conn, 'rollback'):
-                    conn.rollback()
+                    try: conn.rollback()
+                    except Exception: pass
+                logger.debug(f"Rule sync note: {ex_rule_sync}")
 
             # Seed 15 Production Detection Rules mapped to MITRE ATT&CK
             default_rules = [
@@ -2333,7 +2239,10 @@ def init_db():
         # Initialize Application SIEM Schema & Rules (Additive & Idempotent)
         try:
             import app_siem_db
-            app_siem_db.init_app_siem_schema(conn)
+            try:
+                app_siem_db.init_app_siem_schema(conn, schema_snapshot=schema_snap)
+            except TypeError:
+                app_siem_db.init_app_siem_schema(conn)
         except Exception as e_app:
             logger.error(f"Error initializing Application SIEM schema: {e_app}")
 
@@ -2343,20 +2252,352 @@ def init_db():
             logger.debug(f"seed_default_app_allowlists on init_db: {e_seed_al}")
 
         try:
-            backfill_historical_audit_attributions()
-        except Exception as ex_bf:
-            logger.debug(f"backfill_historical_audit_attributions on init_db: {ex_bf}")
-        try:
             ensure_unassigned_project_and_backfill(conn)
         except Exception as ex_unassigned:
             logger.debug(f"ensure_unassigned_project on init_db: {ex_unassigned}")
 
-        conn.close()
+        if run_heavy_migrations:
+            with conn.cursor() as cur_mig:
+                _run_heavy_data_migrations(conn, cur_mig, is_sqlite=is_sqlite)
+
         logger.info("Database schema initialized successfully.")
     except Exception as e:
         logger.error(f"Error during init_db: {e}")
+    finally:
         if conn:
-            conn.close()
+            if not is_sqlite:
+                try:
+                    with conn.cursor() as cur_fin:
+                        if hasattr(conn, "rollback"):
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
+                        _exec_ddl_safe(conn, cur_fin, "SET lock_timeout = '0';")
+                        if pg_lock_acquired:
+                            _exec_ddl_safe(conn, cur_fin, "SELECT pg_advisory_unlock(1006);")
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _run_heavy_data_migrations(conn, cur, is_sqlite: bool = False):
+    """Run potentially slow historical data migrations/cleanups (once on PostgreSQL via schema_migrations)."""
+    # 1. File Scan Results backup & deduplication
+    if is_sqlite or not _has_migration_applied(cur, "20261204_file_scan_dedup_v1"):
+        try:
+            cur.execute("CREATE TABLE IF NOT EXISTS file_scan_results_backup AS SELECT * FROM file_scan_results;")
+            if hasattr(conn, "commit"):
+                conn.commit()
+        except Exception:
+            if hasattr(conn, "rollback"):
+                try: conn.rollback()
+                except Exception: pass
+        try:
+            cur.execute("""
+                SELECT server_id, file_path, sha256, COUNT(*) as cnt, MIN(id) as keep_id,
+                       MIN(detected_at) as min_dt, MAX(detected_at) as max_dt
+                FROM file_scan_results
+                GROUP BY server_id, file_path, sha256
+                HAVING COUNT(*) > 1;
+            """)
+            dup_rows = cur.fetchall() or []
+            for dr in dup_rows:
+                s_id = dr["server_id"] if isinstance(dr, dict) else dr[0]
+                f_pt = dr["file_path"] if isinstance(dr, dict) else dr[1]
+                s_hs = dr["sha256"] if isinstance(dr, dict) else dr[2]
+                c_nt = dr["cnt"] if isinstance(dr, dict) else dr[3]
+                k_id = dr["keep_id"] if isinstance(dr, dict) else dr[4]
+                mn_d = dr["min_dt"] if isinstance(dr, dict) else dr[5]
+                mx_d = dr["max_dt"] if isinstance(dr, dict) else dr[6]
+
+                cur.execute("""
+                    UPDATE file_scan_results
+                    SET occurrences = %s,
+                        first_seen = COALESCE(first_seen, %s),
+                        last_seen = %s
+                    WHERE id = %s;
+                """, (c_nt, mn_d, mx_d, k_id))
+                cur.execute("""
+                    DELETE FROM file_scan_results
+                    WHERE server_id = %s AND file_path = %s AND sha256 = %s AND id != %s;
+                """, (s_id, f_pt, s_hs, k_id))
+            if hasattr(conn, "commit"):
+                conn.commit()
+            if not is_sqlite:
+                _mark_migration_applied(conn, cur, "20261204_file_scan_dedup_v1")
+        except Exception as ex_dedup:
+            if hasattr(conn, "rollback"):
+                try: conn.rollback()
+                except Exception: pass
+            logger.debug(f"Deduplication notice: {ex_dedup}")
+
+    # 2. One-time recent pushed_logs categorization backfill (bounded on PG to avoid full-table autovacuum contention)
+    if is_sqlite or not _has_migration_applied(cur, "20261204_pushed_logs_backfill_v1"):
+        try:
+            recent_clause = "" if is_sqlite else "AND created_at >= NOW() - INTERVAL '7 days'"
+            cur.execute(f"""
+                UPDATE pushed_logs
+                SET log_type = 'postgres',
+                    source = CASE WHEN source LIKE 'node-agent/%' OR source LIKE 'app-agent/%' OR source IS NULL THEN '/var/log/postgresql/postgresql.log' ELSE source END
+                WHERE (log_type IS NULL OR log_type = '' OR log_type = 'os') {recent_clause} AND (
+                    message ILIKE '%statement:%' OR message ILIKE '%checkpoint%' OR message ILIKE '%duration:%'
+                    OR message ILIKE '%drop database%' OR message ILIKE '%drop table%' OR message ILIKE '%drop schema%'
+                    OR message ILIKE '%dropdb%' OR message ILIKE '%dropuser%' OR message ILIKE '%alter user%'
+                    OR message ILIKE '%alter role%' OR message ILIKE '%grant %' OR message ILIKE '%pg_hba%'
+                    OR message ILIKE '%autovacuum%' OR message ILIKE '%postgres%' OR message ILIKE '%pgsql%'
+                    OR source ILIKE '%postgres%' OR source ILIKE '%pgsql%'
+                );
+            """)
+            cur.execute(f"""
+                UPDATE pushed_logs
+                SET log_type = 'tomcat',
+                    source = CASE WHEN source LIKE 'node-agent/%' OR source LIKE 'app-agent/%' OR source IS NULL THEN '/opt/tomcat/logs/catalina.out' ELSE source END
+                WHERE (log_type IS NULL OR log_type = '' OR log_type = 'os') {recent_clause} AND (
+                    message ILIKE '%catalina%' OR message ILIKE '%org.apache%' OR message ILIKE '%tomcat%'
+                    OR message ILIKE '%coyote%' OR message ILIKE '%protocolhandler%' OR message ILIKE '%outofmemory%'
+                    OR message ILIKE '%spring%' OR message ILIKE '%hibernate%'
+                    OR source ILIKE '%tomcat%' OR source ILIKE '%catalina%' OR source ILIKE '%nohup%'
+                );
+            """)
+            cur.execute(f"""
+                UPDATE pushed_logs
+                SET log_type = 'os',
+                    source = CASE WHEN source LIKE 'node-agent/%' OR source LIKE 'app-agent/%' OR source IS NULL THEN '/var/log/syslog' ELSE source END
+                WHERE (log_type IS NULL OR log_type = '') {recent_clause};
+            """)
+            if hasattr(conn, "commit"):
+                conn.commit()
+            if not is_sqlite:
+                _mark_migration_applied(conn, cur, "20261204_pushed_logs_backfill_v1")
+        except Exception as _ex_bf:
+            if hasattr(conn, "rollback"):
+                try: conn.rollback()
+                except Exception: pass
+            logger.debug(f"Pushed logs backfill notice: {_ex_bf}")
+
+    # 3. Clean up rogue servers & historical false-positive alert/incident records
+    if is_sqlite or not _has_migration_applied(cur, "20261204_hist_rule_cleanup_v1"):
+        try:
+            cur.execute("""
+                DELETE FROM servers
+                WHERE agent_token IN (SELECT enrollment_token FROM application_components WHERE enrollment_token IS NOT NULL AND enrollment_token != '')
+                   OR api_token IN (SELECT enrollment_token FROM application_components WHERE enrollment_token IS NOT NULL AND enrollment_token != '')
+                   OR name LIKE '[% | %]%';
+            """)
+            if hasattr(conn, "commit"):
+                conn.commit()
+        except Exception:
+            if hasattr(conn, "rollback"):
+                try: conn.rollback()
+                except Exception: pass
+
+        try:
+            cur.execute("""
+                UPDATE app_events
+                SET event_type = 'HTTP_ACCESS', severity = 'info'
+                WHERE event_type IN ('DATA_EXFILTRATION', 'DATA_HARVESTING', 'UNAUTHORIZED_ADMIN_ACCESS')
+                  AND (url_path ILIKE '%GetDuplicateKnumbersWithMtrno%'
+                       OR url_path ILIKE '%VerifyKnoMeterNumber%'
+                       OR url_path ILIKE '%updateVerifyStatus%'
+                       OR url_path ILIKE '%ConsumerSurvey%'
+                       OR url_path ILIKE '%/admin/css/%'
+                       OR url_path ILIKE '%/admin/js/%'
+                       OR url_path ILIKE '%/admin/images/%'
+                       OR url_path ILIKE '%backupForPureSwapping%'
+                       OR url_path ILIKE '%backupForDataCorrection%');
+            """)
+            cur.execute("""
+                INSERT INTO detection_cleanup_log (incident_id, original_event_type, original_severity, original_status, rule_name, pattern_matched)
+                SELECT id, 'DATA_EXFILTRATION', severity, status, title, summary
+                FROM app_incidents
+                WHERE status IN ('Open', 'investigating')
+                  AND (summary ILIKE '%GetDuplicateKnumbersWithMtrno%'
+                       OR summary ILIKE '%VerifyKnoMeterNumber%'
+                       OR summary ILIKE '%updateVerifyStatus%'
+                       OR summary ILIKE '%ConsumerSurvey%'
+                       OR summary ILIKE '%backupForPureSwapping%'
+                       OR summary ILIKE '%backupForDataCorrection%');
+            """)
+            cur.execute("""
+                UPDATE app_incidents
+                SET status = 'Closed', resolution = 'Auto-closed: Benign field query endpoint verified', closed_at = NOW()
+                WHERE status IN ('Open', 'investigating')
+                  AND (summary ILIKE '%GetDuplicateKnumbersWithMtrno%'
+                       OR summary ILIKE '%VerifyKnoMeterNumber%'
+                       OR summary ILIKE '%updateVerifyStatus%'
+                       OR summary ILIKE '%ConsumerSurvey%'
+                       OR summary ILIKE '%backupForPureSwapping%'
+                       OR summary ILIKE '%backupForDataCorrection%');
+            """)
+            cur.execute("""
+                UPDATE incidents
+                SET status = 'closed', updated_at = NOW()
+                WHERE status = 'open'
+                  AND (title ILIKE '%Mass Process Kill%' OR dedup_key ILIKE '%MASS_PROCESS_KILL%')
+                  AND (description ILIKE '%node_push_agent%' OR description ILIKE '%securepulse%' OR description ILIKE '%bsmart%');
+
+                UPDATE alerts
+                SET is_resolved = TRUE, resolved_at = NOW()
+                WHERE is_resolved IS NOT TRUE
+                  AND (title ILIKE '%Mass Process Kill%' OR alert_type = 'MASS_PROCESS_KILL')
+                  AND (message ILIKE '%node_push_agent%' OR message ILIKE '%securepulse%' OR message ILIKE '%bsmart%');
+
+                UPDATE incidents i
+                SET server_id = s.id, updated_at = NOW()
+                FROM servers s
+                WHERE i.title ILIKE '%on JVVNL- CCC- 1%'
+                  AND (s.hostname ILIKE '%JVVNL- CCC- 1%' OR s.name ILIKE '%JVVNL- CCC- 1%' OR s.ip = '192.168.150.20')
+                  AND i.server_id != s.id;
+
+                UPDATE alerts a
+                SET server_id = s.id
+                FROM servers s
+                WHERE a.title ILIKE '%on JVVNL- CCC- 1%'
+                  AND (s.hostname ILIKE '%JVVNL- CCC- 1%' OR s.name ILIKE '%JVVNL- CCC- 1%' OR s.ip = '192.168.150.20')
+                  AND a.server_id != s.id;
+
+                UPDATE incidents
+                SET status = 'closed', updated_at = NOW(), closed_at = COALESCE(closed_at, NOW())
+                WHERE status = 'open'
+                  AND (dedup_key ILIKE '%ARCHIVE_STAGING%' OR title ILIKE 'Archive Staging%')
+                  AND (title ILIKE '%/var/lib/apt/%' OR title ILIKE '%--warning=no-timestamp%'
+                       OR description ILIKE '%/var/lib/apt/%' OR description ILIKE '%--warning=no-timestamp%');
+
+                UPDATE alerts
+                SET is_resolved = TRUE, resolved_at = COALESCE(resolved_at, NOW())
+                WHERE is_resolved IS NOT TRUE
+                  AND (alert_type = 'AUDIT_ARCHIVE_STAGING' OR title ILIKE 'Archive Staging%')
+                  AND (title ILIKE '%/var/lib/apt/%' OR title ILIKE '%--warning=no-timestamp%'
+                       OR message ILIKE '%/var/lib/apt/%' OR message ILIKE '%--warning=no-timestamp%');
+
+                DELETE FROM server_identity_links
+                WHERE current_server_id != linked_server_id
+                  AND EXISTS (
+                      SELECT 1 FROM servers c
+                      JOIN servers l ON l.id = server_identity_links.linked_server_id
+                      WHERE c.id = server_identity_links.current_server_id
+                        AND LOWER(COALESCE(l.status, '')) != 'merged'
+                        AND (
+                            (COALESCE(NULLIF(c.ip, ''), c.ip_address, '') != ''
+                             AND COALESCE(NULLIF(l.ip, ''), l.ip_address, '') != ''
+                             AND COALESCE(NULLIF(c.ip, ''), c.ip_address, '') != COALESCE(NULLIF(l.ip, ''), l.ip_address, ''))
+                            OR (LOWER(COALESCE(NULLIF(c.hostname, ''), c.name, '')) != ''
+                                AND LOWER(COALESCE(NULLIF(l.hostname, ''), l.name, '')) != ''
+                                AND LOWER(COALESCE(NULLIF(c.hostname, ''), c.name, '')) != LOWER(COALESCE(NULLIF(l.hostname, ''), l.name, '')))
+                        )
+                  );
+
+                UPDATE incidents i
+                SET status = 'closed', closed_at = NOW(), updated_at = NOW(),
+                    closed_note = 'Auto-closed: User previously closed or acknowledged this CVE'
+                WHERE i.title ILIKE 'CRITICAL CVE DETECTED:%'
+                  AND i.status = 'open'
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM incidents prev
+                          WHERE prev.server_id = i.server_id
+                            AND prev.id < i.id
+                            AND SUBSTRING(prev.title FROM 'CVE-[0-9]+-[0-9]+') = SUBSTRING(i.title FROM 'CVE-[0-9]+-[0-9]+')
+                      )
+                      OR i.title ILIKE '%CVE-2024-56337%'
+                      OR i.title ILIKE '%CVE-2025-24813%'
+                  );
+
+                UPDATE alerts
+                SET is_resolved = TRUE, resolved_at = NOW(), status = 'closed',
+                    closed_note = 'Auto-closed: User previously closed this CVE'
+                WHERE alert_type = 'VULNERABILITY_CRITICAL'
+                  AND is_resolved IS NOT TRUE;
+
+                UPDATE incidents
+                SET status = 'closed', resolution = 'Auto-closed: Benign PostgreSQL internal daemon WAL/storage truncate syscall (uid=70)', closed_at = NOW(), updated_at = NOW()
+                WHERE status = 'open'
+                  AND (title ILIKE '%PostgreSQL Database Deletion%' OR dedup_key ILIKE '%PG_DB_DELETED%')
+                  AND (description ILIKE '%type=SYSCALL%' OR description ILIKE '%uid=70%' OR description ILIKE '%auid=4294967295%');
+
+                UPDATE alerts
+                SET is_resolved = TRUE, resolved_at = NOW()
+                WHERE is_resolved IS NOT TRUE
+                  AND (title ILIKE '%PostgreSQL Database Deletion%' OR alert_type = 'PG_DB_DELETED')
+                  AND (message ILIKE '%type=SYSCALL%' OR message ILIKE '%uid=70%' OR message ILIKE '%auid=4294967295%');
+            """)
+            cur.execute("""
+                DELETE FROM servers_merge_backup
+                WHERE target_id != merged_id
+                  AND EXISTS (
+                      SELECT 1 FROM servers t
+                      JOIN servers m ON m.id = servers_merge_backup.merged_id
+                      WHERE t.id = servers_merge_backup.target_id
+                        AND LOWER(COALESCE(m.status, '')) != 'merged'
+                        AND (
+                            (COALESCE(NULLIF(t.ip, ''), t.ip_address, '') != ''
+                             AND COALESCE(NULLIF(m.ip, ''), m.ip_address, '') != ''
+                             AND COALESCE(NULLIF(t.ip, ''), t.ip_address, '') != COALESCE(NULLIF(m.ip, ''), m.ip_address, ''))
+                            OR (LOWER(COALESCE(NULLIF(t.hostname, ''), t.name, '')) != ''
+                                AND LOWER(COALESCE(NULLIF(m.hostname, ''), m.name, '')) != ''
+                                AND LOWER(COALESCE(NULLIF(t.hostname, ''), t.name, '')) != LOWER(COALESCE(NULLIF(m.hostname, ''), m.name, '')))
+                        )
+                  );
+            """)
+            if hasattr(conn, "commit"):
+                conn.commit()
+            if not is_sqlite:
+                _mark_migration_applied(conn, cur, "20261204_hist_rule_cleanup_v1")
+        except Exception as ex_mig:
+            if hasattr(conn, "rollback"):
+                try: conn.rollback()
+                except Exception: pass
+            logger.debug(f"Rule migration notice: {ex_mig}")
+
+    # 4. Historical domain user attribution backfill
+    if is_sqlite or not _has_migration_applied(cur, "20261204_hist_audit_attr_v1"):
+        try:
+            backfill_historical_audit_attributions()
+            if not is_sqlite:
+                _mark_migration_applied(conn, cur, "20261204_hist_audit_attr_v1")
+        except Exception as ex_bf:
+            logger.debug(f"backfill_historical_audit_attributions on init_db: {ex_bf}")
+
+
+def run_deferred_startup_migrations() -> bool:
+    """Execute non-critical historical backfills asynchronously in one leader worker after app bind."""
+    conn = get_db_connection()
+    if not conn:
+        return False
+    is_sqlite = False
+    pg_lock_acquired = False
+    try:
+        with conn.cursor() as cur:
+            is_sqlite = _is_sqlite_cursor(cur)
+            if not is_sqlite:
+                cur.execute("SELECT pg_try_advisory_lock(1007);")
+                pg_lock_acquired = bool(_row_first_val(cur.fetchone(), False))
+                if not pg_lock_acquired:
+                    return False
+                _exec_ddl_safe(conn, cur, "SET lock_timeout = '5000';")
+            _run_heavy_data_migrations(conn, cur, is_sqlite=is_sqlite)
+            return True
+    except Exception as ex_def:
+        logger.debug(f"Deferred startup migrations notice: {ex_def}")
+        return False
+    finally:
+        if conn:
+            if not is_sqlite:
+                try:
+                    with conn.cursor() as cur_fin:
+                        _exec_ddl_safe(conn, cur_fin, "SET lock_timeout = '0';")
+                        if pg_lock_acquired:
+                            _exec_ddl_safe(conn, cur_fin, "SELECT pg_advisory_unlock(1007);")
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 def categorize_command(cmd_str: str) -> str:
     """Categorize command into explicit production categories."""
@@ -3506,27 +3747,59 @@ def resolve_actor_recent_public_ip(actor: str, server_id: int = None, _memo: dic
                     except Exception:
                         pass
 
-            # 3. Recent SOC dashboard web authentication for this username (via X-Forwarded-For)
+            # 3. Recent SOC dashboard web authentication for this username (via X-Forwarded-For / audit_logs)
             if not resolved_ip:
                 try:
-                    cur.execute(f"""
-                        SELECT details
-                        FROM audit_logs
-                        WHERE action IN ('LOGIN_SUCCESS', 'LOGIN_FAILED')
-                          AND created_at >= {since_7d}
-                          AND target IS NOT NULL
-                          AND (target = %s OR LOWER(target) = LOWER(%s))
-                        ORDER BY created_at DESC
-                        LIMIT 15;
-                    """, (clean_actor, clean_actor))
-                    for r in (cur.fetchall() or []):
-                        det = (r.get("details") if isinstance(r, dict) else r[0]) or ""
-                        for m_ip in re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', str(det)):
-                            if is_public_ip_literal(m_ip):
-                                resolved_ip = m_ip
+                    audit_cols = _get_table_columns(cur, "audit_logs")
+                    select_cols = [c for c in ("ip_address", "detail", "details") if c in audit_cols]
+                    actor_parts = []
+                    actor_params = []
+                    for a_col in ("target", "username"):
+                        if a_col in audit_cols:
+                            actor_parts.append(f"({a_col} IS NOT NULL AND ({a_col} = %s OR LOWER({a_col}) = LOWER(%s)))")
+                            actor_params.extend([clean_actor, clean_actor])
+                    if select_cols and actor_parts:
+                        if "timestamp" in audit_cols and "created_at" in audit_cols:
+                            time_expr = "COALESCE(timestamp, created_at)"
+                        elif "timestamp" in audit_cols:
+                            time_expr = "timestamp"
+                        elif "created_at" in audit_cols:
+                            time_expr = "created_at"
+                        else:
+                            time_expr = None
+                        time_clause = f"AND {time_expr} >= {since_7d}" if time_expr else ""
+                        order_clause = f"ORDER BY {time_expr} DESC" if time_expr else "ORDER BY id DESC"
+                        cur.execute(
+                            f"""
+                            SELECT {', '.join(select_cols)}
+                            FROM audit_logs
+                            WHERE action IN ('LOGIN_SUCCESS', 'LOGIN_FAILED')
+                              {time_clause}
+                              AND ({' OR '.join(actor_parts)})
+                            {order_clause}
+                            LIMIT 15;
+                            """,
+                            tuple(actor_params),
+                        )
+                        for r in (cur.fetchall() or []):
+                            for idx_c, col_name in enumerate(select_cols):
+                                val = (r.get(col_name) if isinstance(r, dict) else r[idx_c]) or ""
+                                val_str = str(val).strip()
+                                if not val_str:
+                                    continue
+                                if col_name == "ip_address":
+                                    if is_public_ip_literal(val_str):
+                                        resolved_ip = val_str
+                                        break
+                                else:
+                                    for m_ip in re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', val_str):
+                                        if is_public_ip_literal(m_ip):
+                                            resolved_ip = m_ip
+                                            break
+                                if resolved_ip:
+                                    break
+                            if resolved_ip:
                                 break
-                        if resolved_ip:
-                            break
                 except Exception:
                     try:
                         conn.rollback()
@@ -4304,7 +4577,7 @@ def get_server_details(server_id: int):
                 logs = [dict(r) for r in cur.fetchall()]
 
                 try:
-                    cur.execute("SELECT * FROM log_configs WHERE server_id = ANY(%s) ORDER BY id ASC;", (linked_ids,))
+                    cur.execute("SELECT * FROM server_log_configs WHERE server_id = ANY(%s) ORDER BY id ASC;", (linked_ids,))
                     configs = [dict(r) for r in cur.fetchall()]
                 except Exception: pass
 
@@ -9330,20 +9603,6 @@ def get_log_configs(server_id=None):
     if not conn: return []
     try:
         with conn.cursor() as cur:
-            # Ensure columns exist on server_log_configs
-            for col, col_type in [
-                ('ssh_user', 'VARCHAR(64)'),
-                ('ssh_password', 'VARCHAR(255)'),
-                ('ssh_key_path', 'VARCHAR(255)')
-            ]:
-                try:
-                    cur.execute(f"SAVEPOINT sp_col_{col};")
-                    cur.execute(f"ALTER TABLE server_log_configs ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                    cur.execute(f"RELEASE SAVEPOINT sp_col_{col};")
-                except Exception:
-                    try: cur.execute(f"ALTER TABLE server_log_configs ADD COLUMN IF NOT EXISTS {col} {col_type};")
-                    except Exception: pass
-
             if server_id:
                 cur.execute("""
                     SELECT c.*,
@@ -13032,8 +13291,13 @@ def ensure_unassigned_project_and_backfill(conn=None):
         with conn.cursor() as cur:
             # 1. Unique index on lower(trim(name)) to prevent duplicates across concurrent workers
             try:
-                cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_lower_name ON projects (LOWER(TRIM(name)));")
-                if hasattr(conn, 'commit'): conn.commit()
+                need_proj_idx = True
+                if not _is_sqlite_cursor(cur):
+                    cur.execute("SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_projects_lower_name' LIMIT 1;")
+                    need_proj_idx = not bool(cur.fetchone())
+                if need_proj_idx:
+                    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_lower_name ON projects (LOWER(TRIM(name)));")
+                    if hasattr(conn, 'commit'): conn.commit()
             except Exception:
                 pass
 
