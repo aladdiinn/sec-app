@@ -1614,6 +1614,14 @@ def init_db():
                 CREATE INDEX IF NOT EXISTS idx_email_log_timestamp ON email_log(timestamp DESC);
             """)
 
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS email_dedup_state (
+                    dedup_key VARCHAR(255) PRIMARY KEY,
+                    last_sent_ts DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    last_alert_id BIGINT
+                );
+            """)
+
             # 13. Network Traffic 7-Day History for Robust Statistical Anomaly Detection
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS network_traffic_history (
@@ -3090,6 +3098,13 @@ def log_alert(
                         _svc = _ms.group(1).strip() if _ms else ""
                     if _svc:
                         dedup_sub = re.sub(r'[^a-z0-9]+', '_', _svc.lower()).strip('_')[:48]
+                elif at_norm_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR"):
+                    _inst = ev_dict.get("log_source") or ev_dict.get("tomcat_instance") or ""
+                    if not _inst:
+                        _mi = re.search(r"\[Log Source:\s*([^\]]+)\]", message or "") or re.search(r"\[Tomcat Instance:\s*([^\]]+)\]", message or "")
+                        _inst = _mi.group(1).strip() if _mi else ""
+                    if _inst:
+                        dedup_sub = re.sub(r'[^a-z0-9]+', '_', _inst.lower()).strip('_')[:48]
                 canonical_dedup_key = f"{valid_server_id}:{alert_type}:{dedup_sub}" if dedup_sub else f"{valid_server_id}:{alert_type}"
 
                 # ── Correlation & Merge Evaluation (only for participating correlation roles) ──
@@ -3199,7 +3214,7 @@ def log_alert(
                         SELECT id, occurrences, first_seen, severity, evidence_data FROM incidents 
                         WHERE server_id = %s 
                           AND (dedup_key = %s OR (title = %s AND (description = %s OR description ILIKE %s)))
-                          AND status = 'open'
+                          AND LOWER(COALESCE(status, 'open')) IN ('open', 'investigating', 'active')
                         ORDER BY id DESC LIMIT 1;
                     """, (valid_server_id, canonical_dedup_key, final_title, message, f"%{alert_type}%"))
                     existing_inc = cur.fetchone()
@@ -3231,10 +3246,11 @@ def log_alert(
                         if ev_dict.get("public_ip") and merged_ev.get("public_ip") != ev_dict.get("public_ip"):
                             merged_ev["public_ip"] = ev_dict.get("public_ip")
                             ev_changed = True
+                        ev_param = json.dumps(merged_ev) if ev_changed else None
                         cur.execute("""
                             UPDATE incidents 
                             SET occurrences = %s, last_seen = NOW(), updated_at = NOW(), dedup_key = %s,
-                                evidence_data = CASE WHEN %s THEN %s ELSE evidence_data END,
+                                evidence_data = COALESCE(%s, evidence_data),
                                 title = CASE 
                                     WHEN (title ILIKE '%ΓÇö root%' OR title ILIKE '%ΓÇö Unknown%') AND %s NOT ILIKE '%ΓÇö root%' AND %s NOT ILIKE '%ΓÇö Unknown%' 
                                     THEN %s 
@@ -3246,7 +3262,7 @@ def log_alert(
                                     ELSE description 
                                 END
                             WHERE id = %s;
-                        """, (new_occ, canonical_dedup_key, bool(ev_changed), json.dumps(merged_ev) if ev_changed else existing_ev_raw, final_title, final_title, final_title, message, message, message, inc_id))
+                        """, (new_occ, canonical_dedup_key, ev_param, final_title, final_title, final_title, message, message, message, inc_id))
                         logger.info(f"[INCIDENT DEDUP] Aggregated occurrence #{new_occ} into open incident #{inc_id} for server #{valid_server_id} ({final_title}). Suppressed duplicate incident row.")
                 else:
                     try:
@@ -11492,6 +11508,85 @@ def get_cleanup_log():
 # ==============================================================================
 # Email Notification Logs & Network Baseline Helpers
 # ==============================================================================
+
+_EMAIL_DEDUP_TABLE_READY = False
+_EMAIL_DEDUP_TABLE_LOCK = threading.Lock()
+
+
+def claim_email_cooldown(dedup_key: str, window_sec: int = 900, alert_id: int = None):
+    """
+    Atomically claim a cross-worker critical email cooldown slot in PostgreSQL/SQLite.
+    Returns (True, 0) if this worker should dispatch, (False, age_sec) if suppressed,
+    or None if database storage is unavailable (caller falls back to in-process lock).
+    """
+    global _EMAIL_DEDUP_TABLE_READY
+    clean_key = str(dedup_key or "")[:255]
+    if not clean_key:
+        return (True, 0)
+    try:
+        conn = get_db_connection()
+    except Exception:
+        return None
+    if not conn:
+        return None
+    now_ts = time.time()
+    try:
+        with conn.cursor() as cur:
+            is_sqlite = hasattr(cur, "cursor") and isinstance(cur.cursor, sqlite3.Cursor)
+            if not _EMAIL_DEDUP_TABLE_READY:
+                with _EMAIL_DEDUP_TABLE_LOCK:
+                    if not _EMAIL_DEDUP_TABLE_READY:
+                        cur.execute("""
+                            CREATE TABLE IF NOT EXISTS email_dedup_state (
+                                dedup_key VARCHAR(255) PRIMARY KEY,
+                                last_sent_ts DOUBLE PRECISION NOT NULL DEFAULT 0,
+                                last_alert_id BIGINT
+                            );
+                        """)
+                        if hasattr(conn, "commit"):
+                            conn.commit()
+                        _EMAIL_DEDUP_TABLE_READY = True
+
+            if is_sqlite:
+                cur.execute("SELECT last_sent_ts FROM email_dedup_state WHERE dedup_key = %s;", (clean_key,))
+                row = cur.fetchone()
+                if row:
+                    prev_ts = float((row.get("last_sent_ts") if isinstance(row, dict) else row[0]) or 0.0)
+                    if now_ts - prev_ts < float(window_sec):
+                        return (False, max(0, int(now_ts - prev_ts)))
+                cur.execute(
+                    "INSERT OR REPLACE INTO email_dedup_state (dedup_key, last_sent_ts, last_alert_id) VALUES (%s, %s, %s);",
+                    (clean_key, now_ts, alert_id),
+                )
+                if hasattr(conn, "commit"):
+                    conn.commit()
+                return (True, 0)
+
+            cur.execute("""
+                INSERT INTO email_dedup_state (dedup_key, last_sent_ts, last_alert_id)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (dedup_key) DO UPDATE
+                SET last_sent_ts = EXCLUDED.last_sent_ts,
+                    last_alert_id = EXCLUDED.last_alert_id
+                WHERE %s - email_dedup_state.last_sent_ts >= %s
+                RETURNING last_sent_ts;
+            """, (clean_key, now_ts, alert_id, now_ts, float(window_sec)))
+            claimed = cur.fetchone()
+            if claimed:
+                if hasattr(conn, "commit"):
+                    conn.commit()
+                return (True, 0)
+
+            cur.execute("SELECT last_sent_ts FROM email_dedup_state WHERE dedup_key = %s;", (clean_key,))
+            row = cur.fetchone()
+            prev_ts = float((row.get("last_sent_ts") if isinstance(row, dict) else row[0]) or now_ts) if row else now_ts
+            return (False, max(0, int(now_ts - prev_ts)))
+    except Exception as ex_cd:
+        logger.debug(f"claim_email_cooldown fallback note: {ex_cd}")
+        return None
+    finally:
+        conn.close()
+
 
 def log_email_attempt(recipient: str, subject: str, status: str, ses_message_id: str = None, error_message: str = None, alert_id: int = None):
     """Records an SES email delivery attempt in email_log table."""

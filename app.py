@@ -4056,10 +4056,12 @@ def _create_alert_dedup(server_id, alert_type, severity, title, message):
     cmd_sub = ""
     if any(k.upper() in at_up for k in _COMMAND_TRACKING_KEYS) or at_up in ("MASS_PROCESS_KILL", "FIREWALL_DISABLED", "CRON_PERSISTENCE"):
         cmd_sub = (pending_ctx.get("cmdline") or pending_ctx.get("comm") or "").strip()[:80].lower()
+    elif at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR"):
+        cmd_sub = (pending_ctx.get("log_source") or pending_ctx.get("tomcat_instance") or "").strip()[:120].lower()
     cache_key = (int(server_id) if server_id else 0, str(alert_type), cmd_sub) if cmd_sub else (int(server_id) if server_id else 0, str(alert_type))
     now = time.time()
     last_time = _dedup_alerts_cache.get(cache_key, 0)
-    dedup_window = 86400 if 'DANGEROUS_PORT' in alert_type else 15
+    dedup_window = 86400 if 'DANGEROUS_PORT' in alert_type else (300 if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR") else 15)
     if now - last_time < dedup_window:
         return
     _dedup_alerts_cache[cache_key] = now
@@ -5222,6 +5224,32 @@ def _check_vpn_subnets_and_reverse_shell(server_id, data):
         if ("nc -e" in c or "bash -i" in c or "/dev/tcp/" in c) and any(dbp in c for dbp in ["postgres", "mysql", "redis"]):
             _create_alert_dedup(server_id, 'REVERSE_SHELL_DETECTED', 'critical', 'Database Reverse Shell', f'Detection Rule [Reverse Shell]: Suspicious outbound shell connection initiated from database process context: {c[:200]}')
 
+def _extract_tomcat_instance_and_source(raw_source: str) -> tuple[str, str]:
+    """Extract readable Tomcat/service instance name and clean log path for multi-Tomcat hosts."""
+    clean_src = str(raw_source or "").strip()
+    if not clean_src or clean_src.startswith(("node-agent/", "app-agent/", "push-log/")):
+        return ("", clean_src)
+    if clean_src == "systemd/tomcat":
+        return ("systemd/tomcat", clean_src)
+    parts = [p for p in clean_src.replace("\\", "/").split("/") if p]
+    if not parts:
+        return ("", clean_src)
+    fname = parts[-1] if len(parts) > 1 else ""
+    dirs = parts[:-1] if len(parts) > 1 else parts
+    skip_dirs = {"logs", "log", "application", "applications", "opt", "data", "var", "usr", "local", "srv", "home", "root"}
+    meaningful = [d for d in dirs if d.lower() not in skip_dirs]
+    if len(meaningful) >= 2:
+        inst = f"{meaningful[-2]} / {meaningful[-1]}"
+    elif len(meaningful) == 1:
+        inst = meaningful[0]
+    else:
+        non_log = [d for d in dirs if d.lower() not in ("logs", "log")]
+        inst = non_log[-1] if non_log else fname
+    if fname and fname.lower() not in ("catalina.out", "catalina.log"):
+        inst = f"{inst} ({fname})" if inst else fname
+    return (inst, clean_src)
+
+
 def _analyze_application_and_db_logs(server_id, data):
     """Detection: Application (Tomcat, nohup) fatal error & outage anomalies (PostgreSQL SOAR log alerts retired)."""
     raw_logs = data.get("logs", []) or []
@@ -5246,7 +5274,8 @@ def _analyze_application_and_db_logs(server_id, data):
             continue
 
         log_type = (item.get("log_type") or "").lower()
-        source = (item.get("source") or "").lower()
+        raw_source = str(item.get("source") or "").strip()
+        source = raw_source.lower()
         if log_type == "os" or any(k in source for k in ("/var/log/auth", "/var/log/syslog", "/var/log/audit", "/var/log/kern", "/var/log/messages")):
             continue
 
@@ -5256,17 +5285,47 @@ def _analyze_application_and_db_logs(server_id, data):
 
         # Tomcat / Application Detections
         if is_tomcat:
+            inst_label, clean_src = _extract_tomcat_instance_and_source(raw_source)
+            src_tags = []
+            if inst_label:
+                src_tags.append(f"[Tomcat Instance: {inst_label}]")
+            if clean_src:
+                src_tags.append(f"[Log Source: {clean_src}]")
+            src_suffix = f" {' '.join(src_tags)}" if src_tags else ""
+
             if any(w in line.upper() for w in ["OUTOFMEMORYERROR", "STACKOVERFLOWERROR"]):
+                _set_pending_alert_context(server_id, "TOMCAT_CRITICAL_ERROR", {
+                    "event_ts": time.time(),
+                    "tomcat_instance": inst_label,
+                    "log_source": clean_src,
+                    "evidence_data": {
+                        "source": "tomcat_log",
+                        "rule_id": "APP-TOMCAT-OOM",
+                        "tomcat_instance": inst_label,
+                        "log_source": clean_src,
+                    },
+                })
                 _create_alert_dedup(
                     server_id, 'TOMCAT_CRITICAL_ERROR', 'critical',
-                    'Application Fatal Error Alert',
-                    f'Detection Rule [Tomcat OutOfMemory]: Fatal Java exception: {line[:250]}'
+                    f'Application Fatal Error Alert — {inst_label}' if inst_label else 'Application Fatal Error Alert',
+                    f'Detection Rule [Tomcat OutOfMemory]{src_suffix}: Fatal Java exception: {line[:220]}'
                 )
             elif any(w in line.upper() for w in ["SEVERE:", "INTERNAL SERVER ERROR", "HTTP 500"]):
+                _set_pending_alert_context(server_id, "TOMCAT_APP_ERROR", {
+                    "event_ts": time.time(),
+                    "tomcat_instance": inst_label,
+                    "log_source": clean_src,
+                    "evidence_data": {
+                        "source": "tomcat_log",
+                        "rule_id": "APP-TOMCAT-ERR",
+                        "tomcat_instance": inst_label,
+                        "log_source": clean_src,
+                    },
+                })
                 _create_alert_dedup(
                     server_id, 'TOMCAT_APP_ERROR', 'warning',
-                    'Application Log Alert',
-                    f'Detection Rule [Tomcat Application Error]: {line[:250]}'
+                    f'Application Log Alert — {inst_label}' if inst_label else 'Application Log Alert',
+                    f'Detection Rule [Tomcat Application Error]{src_suffix}: {line[:220]}'
                 )
 
 def _check_threat_intel(server_id, data):
@@ -12812,14 +12871,33 @@ async def api_push_agent_logs(request: Request):
     # Run real-time SIEM / IDS / IPS Detection Engine on inbound pushed logs
     if server_id:
         try:
+            cfg_log_source = ""
+            if config_id and any((not isinstance(it, dict) or not it.get("source")) for it in raw_lines):
+                def _get_cfg_src():
+                    c_cfg = db.get_db_connection()
+                    if not c_cfg:
+                        return ""
+                    try:
+                        with c_cfg.cursor() as cur_cfg:
+                            cur_cfg.execute("SELECT log_file_path FROM server_log_configs WHERE id = %s LIMIT 1;", (config_id,))
+                            r_cfg = cur_cfg.fetchone()
+                            return (r_cfg.get("log_file_path") if isinstance(r_cfg, dict) else r_cfg[0]) if r_cfg else ""
+                    except Exception:
+                        return ""
+                    finally:
+                        c_cfg.close()
+                cfg_log_source = await run_in_threadpool(_get_cfg_src) or ""
+
             det_logs = []
             det_lines = []
             for item in raw_lines:
                 if isinstance(item, dict):
+                    if not item.get("source") and cfg_log_source:
+                        item = {**item, "source": cfg_log_source}
                     det_logs.append(item)
                     det_lines.append(item.get("line") or item.get("message") or "")
                 else:
-                    det_logs.append({"line": str(item), "source": f"push-log/{config_id or server_id}", "log_type": ""})
+                    det_logs.append({"line": str(item), "source": cfg_log_source or f"push-log/{config_id or server_id}", "log_type": ""})
                     det_lines.append(str(item))
 
             det_payload = {
@@ -15092,7 +15170,13 @@ def api_app_events(request: Request, payload: dict = Body(...)):
         if "OUTOFMEMORYERROR" in cat_upper or "STACKOVERFLOWERROR" in cat_upper:
             ev_type = "TOMCAT_CRITICAL_ERROR"
             sev = "critical"
-            rule_title = "Application Fatal Error Alert (OutOfMemoryError)"
+            ev_raw_src = ev.get("source") or ev.get("log_source") or ev.get("log_path") or ev.get("path") or ""
+            inst_lbl, clean_app_src = _extract_tomcat_instance_and_source(ev_raw_src)
+            rule_title = (
+                f"Application Fatal Error Alert — {inst_lbl} (OutOfMemoryError)"
+                if inst_lbl
+                else "Application Fatal Error Alert (OutOfMemoryError)"
+            )
             mitre_tag = "T1499 - Endpoint Denial of Service"
             status_code = 500
             m_ip = re.search(r'(?:from\s+ip:?|ip:?)\s*([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})', raw_line, re.IGNORECASE)
@@ -15177,15 +15261,25 @@ def api_app_events(request: Request, payload: dict = Body(...)):
         ))
 
         if sev in ("medium", "high", "critical") and (cat_ip or cat_user or ev_type == "TOMCAT_CRITICAL_ERROR"):
+            app_oom_src_note = ""
+            app_oom_inst_key = ""
+            if ev_type == "TOMCAT_CRITICAL_ERROR":
+                ev_raw_src = ev.get("source") or ev.get("log_source") or ev.get("log_path") or ev.get("path") or ""
+                inst_lbl, clean_app_src = _extract_tomcat_instance_and_source(ev_raw_src)
+                if inst_lbl:
+                    app_oom_src_note = f"[Tomcat Instance: {inst_lbl}] "
+                    app_oom_inst_key = re.sub(r'[^a-z0-9]+', '_', inst_lbl.lower()).strip('_')[:40]
+                if clean_app_src:
+                    app_oom_src_note += f"[Log Source: {clean_app_src}] "
             security_incidents_to_process.append({
                 "type": "catalina",
                 "sev": sev,
                 "rule_title": rule_title,
                 "mitre_tag": mitre_tag,
-                "attacker_key": f"ip:{cat_ip}" if cat_ip else (f"user:{cat_user}" if cat_user else f"node_oom:{node_name or comp_id}"),
+                "attacker_key": f"ip:{cat_ip}" if cat_ip else (f"user:{cat_user}" if cat_user else f"node_oom:{node_name or comp_id}:{app_oom_inst_key or 'default'}"),
                 "user": cat_user,
                 "ip": cat_ip,
-                "summary": raw_line[:200],
+                "summary": f"{app_oom_src_note}{raw_line}"[:200],
                 "raw_line": raw_line,
                 "event_type": ev_type
             })

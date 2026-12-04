@@ -773,8 +773,36 @@ def build_alert_html(alert_id: int, alert_title: str, alert_type: str, message: 
         conflict_banner = '<div style="background:rgba(239, 68, 68, 0.18); border:1px solid #ef4444; border-radius:6px; padding:10px 14px; margin-bottom:14px; font-family:-apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, sans-serif; font-size:12px; font-weight:800; color:#f87171; letter-spacing:0.5px; text-transform:uppercase;">&#9888; [ASSESSMENT CONFLICT: Engine Critical vs AI Low Risk / False Positive]</div>'
 
     # Attribution extraction for email table
-    attr_row = ""
+    import re as _re_em
     raw_combined = f"{alert_title} {message}"
+    src_row = ""
+    _inst_m = _re_em.search(r"\[Tomcat Instance:\s*([^\]]+)\]", raw_combined)
+    _log_m = _re_em.search(r"\[Log Source:\s*([^\]]+)\]", raw_combined)
+    _app_m = _re_em.search(r"Application:\s*([^|]+)\|\s*Node:\s*([^|]+)", raw_combined)
+    if _inst_m or _log_m:
+        inst_txt = html.escape(_inst_m.group(1).strip()) if _inst_m else ""
+        log_txt = html.escape(_log_m.group(1).strip()) if _log_m else ""
+        if inst_txt and log_txt:
+            src_disp = f'<span style="color: #fbbf24;">{inst_txt}</span> <span style="color: #64748b; font-size: 11.5px;">({log_txt})</span>'
+        else:
+            src_disp = f'<span style="color: #38bdf8;">{inst_txt or log_txt}</span>'
+        src_row = f"""<tr>
+            <td style="padding: 6px 0; color: #64748b; font-weight: 600;">Application / Log Source</td>
+            <td style="padding: 6px 0; font-family: 'Consolas', monospace; font-weight: 700; word-break: break-all;">
+                {src_disp}
+            </td>
+        </tr>"""
+    elif _app_m:
+        app_lbl = html.escape(_app_m.group(1).strip())
+        node_lbl = html.escape(_app_m.group(2).strip())
+        src_row = f"""<tr>
+            <td style="padding: 6px 0; color: #64748b; font-weight: 600;">Application / Instance</td>
+            <td style="padding: 6px 0; font-family: 'Consolas', monospace; color: #fbbf24; font-weight: 700;">
+                {app_lbl} <span style="color: #94a3b8; font-weight: 500;">({node_lbl})</span>
+            </td>
+        </tr>"""
+
+    attr_row = ""
     if "no interactive session found" in raw_combined.lower():
         attr_row = """<tr>
             <td style="padding: 6px 0; color: #64748b; font-weight: 600;">Attribution Status</td>
@@ -783,7 +811,6 @@ def build_alert_html(alert_id: int, alert_title: str, alert_type: str, message: 
             </td>
         </tr>"""
     elif "by user" in raw_combined.lower():
-        import re as _re_em
         _u = _re_em.search(r"by user '([^']+)'", raw_combined) or _re_em.search(r"by user\s+([a-zA-Z0-9_\-\.]+)", raw_combined)
         _eff = _re_em.search(r"effective:\s*'([^']+)'", raw_combined)
         _cmd = (
@@ -819,12 +846,12 @@ def build_alert_html(alert_id: int, alert_title: str, alert_type: str, message: 
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>[BSMART SOC] {safe_sev} - {safe_title}</title>
 </head>
-<body style="margin: 0; padding: 24px 10px; background-color: #060913; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #e2e8f0; -webkit-font-smoothing: antialiased;">
+<body bgcolor="#ffffff" style="margin: 0; padding: 24px 10px; background-color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #e2e8f0; -webkit-font-smoothing: antialiased;">
     <!-- Main Center Wrapper -->
-    <table width="100%" cellpadding="0" cellspacing="0" border="0">
+    <table width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width: 100%; background-color: #ffffff;">
         <tr>
-            <td align="center">
-                <table width="100%" cellpadding="0" cellspacing="0" border="0" style="width: 100%; max-width: 920px; background: #0c1424; border: 1px solid #1a2f4d; border-radius: 12px; overflow: hidden; box-shadow: 0 16px 45px rgba(0,0,0,0.65);">
+            <td align="center" bgcolor="#ffffff" style="background-color: #ffffff; padding: 24px 10px;">
+                <table width="100%" cellpadding="0" cellspacing="0" border="0" style="width: 100%; max-width: 920px; background: #0c1424; border: 1px solid #1a2f4d; border-radius: 12px; overflow: hidden; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);">
                     <!-- Brand Header -->
                     <tr>
                         <td style="padding: 0;">
@@ -875,6 +902,7 @@ def build_alert_html(alert_id: int, alert_title: str, alert_type: str, message: 
                                             {safe_type}
                                         </td>
                                     </tr>
+                                    {src_row}
                                     {attr_row}
                                     <tr>
                                         <td style="padding: 6px 0; color: #64748b; font-weight: 600;">Detected Timestamp</td>
@@ -1001,12 +1029,12 @@ def build_test_email_html(sender: str, rcpt: str, region: str, timestamp: str, d
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>[BSMART SOC] SES Verification Test Email</title>
 </head>
-<body style="margin: 0; padding: 24px 10px; background-color: #060913; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #e2e8f0; -webkit-font-smoothing: antialiased;">
+<body bgcolor="#ffffff" style="margin: 0; padding: 24px 10px; background-color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #e2e8f0; -webkit-font-smoothing: antialiased;">
     <!-- Main Center Wrapper -->
-    <table width="100%" cellpadding="0" cellspacing="0" border="0">
+    <table width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width: 100%; background-color: #ffffff;">
         <tr>
-            <td align="center">
-                <table width="100%" cellpadding="0" cellspacing="0" border="0" style="width: 100%; max-width: 920px; background: #0c1424; border: 1px solid #1a2f4d; border-radius: 12px; overflow: hidden; box-shadow: 0 16px 45px rgba(0,0,0,0.65);">
+            <td align="center" bgcolor="#ffffff" style="background-color: #ffffff; padding: 24px 10px;">
+                <table width="100%" cellpadding="0" cellspacing="0" border="0" style="width: 100%; max-width: 920px; background: #0c1424; border: 1px solid #1a2f4d; border-radius: 12px; overflow: hidden; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);">
                     <!-- Brand Header -->
                     <tr>
                         <td style="padding: 0;">
@@ -1156,21 +1184,38 @@ def send_smart_alert_email(alert_id: int, alert_title: str, alert_type: str, mes
     rule_key = str(alert_type).upper()
     now = time.time()
 
-    # 1. Deduplication for Critical Alerts (15 Minutes per rule, server, actor)
+    # 1. Deduplication for Critical Alerts (15 Minutes per rule, server, actor/instance — shared across all workers via DB)
     actor_m = re.search(r"user '([^']+)'", message) or re.search(r"by ([a-zA-Z0-9_\-\.]+)", alert_title)
-    actor_key = actor_m.group(1).strip() if actor_m else "unknown"
+    inst_m = re.search(r"\[Log Source:\s*([^\]]+)\]", message) or re.search(r"\[Tomcat Instance:\s*([^\]]+)\]", message)
+    actor_key = actor_m.group(1).strip() if actor_m else (inst_m.group(1).strip()[:80] if inst_m else "unknown")
     dedup_tuple = (rule_key, str(server_ip), actor_key)
+    dedup_db_key = f"{rule_key}|{server_ip}|{actor_key}"
 
     if not force and str(severity).lower() == "critical":
+        db_claim = None
+        try:
+            import database as db
+            db_claim = db.claim_email_cooldown(dedup_db_key, window_sec=900, alert_id=alert_id)
+        except Exception:
+            db_claim = None
+
+        suppressed_age = None
+        if db_claim is not None:
+            allowed_db, age_db = db_claim
+            if not allowed_db:
+                suppressed_age = age_db
+
         with _DEDUP_LOCK:
             last_sent = _CRITICAL_EMAIL_DEDUP.get(dedup_tuple, 0)
-            if now - last_sent < 900: # 15 minutes = 900 seconds
-                logger.info(f"[SES DEDUP] Suppressing duplicate Critical email for {rule_key} on {server_ip} for {actor_key} (Sent {int(now - last_sent)}s ago)")
+            if suppressed_age is None and (now - last_sent < 900):
+                suppressed_age = int(now - last_sent)
+            if suppressed_age is not None:
+                logger.info(f"[SES DEDUP] Suppressing duplicate Critical email for {rule_key} on {server_ip} for {actor_key} (Sent {suppressed_age}s ago)")
                 try:
                     import database as db
                     cfg = get_ses_config()
                     rcpt = (parse_recipients(cfg.get("recipient_str")) or ["unconfigured"])[0]
-                    db.log_email_attempt(rcpt, f"[DEDUP] {alert_title}", "SUPPRESSED", None, f"15-minute anti-flood deduplication active (sent {int(now - last_sent)}s ago)", alert_id)
+                    db.log_email_attempt(rcpt, f"[DEDUP] {alert_title}", "SUPPRESSED", None, f"15-minute anti-flood deduplication active (sent {suppressed_age}s ago)", alert_id)
                 except Exception:
                     pass
                 return False

@@ -870,8 +870,25 @@ class TestAuditdCoverageAndDedup(unittest.TestCase):
         descs = [i["description"] for i in incs_15]
         self.assertTrue(any("Ownership Changed to Root" in t for t in titles))
         self.assertTrue(any("chown root:root /etc/passwd" in d for d in descs))
-        self.assertTrue(any("Application Fatal Error Alert" in t for t in titles))
+        self.assertTrue(any("Application Fatal Error Alert — vcloud" in t for t in titles))
+        self.assertTrue(any("/application/vcloud/catalina.out" in d for d in descs))
         self.assertTrue(all(i["severity"] == "critical" for i in incs_15))
+
+    def test_multi_tomcat_instances_distinguished_and_deduped_cleanly(self):
+        app_module._dedup_alerts_cache.clear()
+        with patch.object(app_module, "_is_rule_enabled", return_value=True):
+            app_module._analyze_application_and_db_logs(14, {
+                "logs": [
+                    {"line": 'Exception in thread "pool-6-thread-1" java.lang.OutOfMemoryError: GC overhead limit exceeded', "source": "/application/jasper/apache-tomcat-9/logs/catalina.out", "log_type": "tomcat"},
+                    {"line": 'Exception in thread "pool-6-thread-2" java.lang.OutOfMemoryError: GC overhead limit exceeded', "source": "/application/jasper/apache-tomcat-9/logs/catalina.out", "log_type": "tomcat"},
+                    {"line": 'Exception in thread "http-nio-8082" java.lang.OutOfMemoryError: Java heap space', "source": "/application/jasper-filter/apache-tomcat-9/logs/catalina.out", "log_type": "tomcat"},
+                ],
+            })
+        incs_14 = self._fetch_open_incidents(14)
+        self.assertEqual(len(incs_14), 2, f"Expected 1 incident per distinct Tomcat instance, got {incs_14}")
+        titles_14 = {i["title"] for i in incs_14}
+        self.assertIn("Application Fatal Error Alert — jasper / apache-tomcat-9", titles_14)
+        self.assertIn("Application Fatal Error Alert — jasper-filter / apache-tomcat-9", titles_14)
 
     def test_readonly_crontab_list_and_option2_system_daemon_filters(self):
         """

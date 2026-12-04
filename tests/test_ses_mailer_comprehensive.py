@@ -90,6 +90,25 @@ class TestSesMailerComprehensive(unittest.TestCase):
         self.assertIn("https://soc.bsmartone.com:3443/alerts", alert_html)
         self.assertEqual(ses_mailer.get_soc_base_url(), "https://soc.bsmartone.com:3443")
         self.assertIn("#INC-537", alert_html)
+        self.assertIn('bgcolor="#ffffff"', alert_html)
+        self.assertIn("background-color: #ffffff;", alert_html)
+        self.assertIn("background: #0c1424;", alert_html)
+
+        # Verify Tomcat instance & log source appear in email telemetry table
+        tomcat_html = ses_mailer.build_alert_html(
+            alert_id=123716,
+            alert_title="Application Fatal Error Alert — jasper-filter / apache-tomcat-9.0",
+            alert_type="TOMCAT_CRITICAL_ERROR",
+            message="Detection Rule [Tomcat OutOfMemory] [Tomcat Instance: jasper-filter / apache-tomcat-9.0] [Log Source: /application/jasper-filter/apache-tomcat-9.0/logs/catalina.out]: Fatal Java exception: java.lang.OutOfMemoryError: GC overhead limit exceeded",
+            severity="CRITICAL",
+            timestamp="2026-12-04 06:21:05 UTC",
+            server_ip="192.168.150.19",
+            hostname="JVVNL- Jasper Server",
+            llm_data={"analysis": "OOM", "risk": "Outage", "recommendations": "Increase Xmx"},
+        )
+        self.assertIn("Application / Log Source", tomcat_html)
+        self.assertIn("jasper-filter / apache-tomcat-9.0", tomcat_html)
+        self.assertIn("/application/jasper-filter/apache-tomcat-9.0/logs/catalina.out", tomcat_html)
 
         test_html = ses_mailer.build_test_email_html(
             sender="team_cloudinfra@bcits.co.in",
@@ -102,6 +121,81 @@ class TestSesMailerComprehensive(unittest.TestCase):
         self.assertIn("BY BCITS SMARTER SOLUTIONS", test_html)
         self.assertIn("AWS SES INTEGRATION VERIFIED", test_html)
         self.assertIn("ACCESS SOC COMMAND CENTER", test_html)
+        self.assertIn('bgcolor="#ffffff"', test_html)
+        self.assertIn("background-color: #ffffff;", test_html)
+
+    def test_cross_worker_db_cooldown_suppresses_tomcat_email_storm(self):
+        import sqlite3
+        import tempfile
+        import shutil
+        import database as db
+
+        td = tempfile.mkdtemp(prefix="ses_dedup_db_")
+        db_path = os.path.join(td, "dedup.db")
+
+        class _Conn:
+            def __init__(self, p):
+                self._c = sqlite3.connect(p)
+                self._c.row_factory = sqlite3.Row
+            def cursor(self):
+                return db.SQLiteConnectionWrapper(self._c).cursor()
+            def commit(self):
+                return self._c.commit()
+            def close(self):
+                return self._c.close()
+
+        orig_ready = db._EMAIL_DEDUP_TABLE_READY
+        try:
+            db._EMAIL_DEDUP_TABLE_READY = False
+            with patch.object(db, "get_db_connection", side_effect=lambda: _Conn(db_path)), \
+                 patch.object(db, "log_email_attempt", return_value=True), \
+                 patch("ses_mailer.is_email_dispatch_enabled", return_value=True), \
+                 patch("ses_mailer.generate_alert_analysis", return_value={"analysis": "", "risk": "", "recommendations": ""}), \
+                 patch("ses_mailer.send_email_per_recipient", return_value={"ok": True, "results": []}) as mock_send:
+                ses_mailer._CRITICAL_EMAIL_DEDUP.clear()
+                ok1 = ses_mailer.send_smart_alert_email(
+                    alert_id=1001,
+                    alert_title="Application Fatal Error Alert — jasper / tomcat",
+                    alert_type="TOMCAT_CRITICAL_ERROR",
+                    message="Detection Rule [Tomcat OutOfMemory] [Tomcat Instance: jasper / tomcat] [Log Source: /application/jasper/tomcat/logs/catalina.out]: OOM 1",
+                    severity="CRITICAL",
+                    timestamp="now",
+                    server_ip="192.168.150.19",
+                    hostname="JVVNL- Jasper Server",
+                )
+                self.assertTrue(ok1)
+
+                # Simulate a SECOND Uvicorn worker (empty in-process _CRITICAL_EMAIL_DEDUP cache)
+                ses_mailer._CRITICAL_EMAIL_DEDUP.clear()
+                ok2 = ses_mailer.send_smart_alert_email(
+                    alert_id=1002,
+                    alert_title="Application Fatal Error Alert — jasper / tomcat",
+                    alert_type="TOMCAT_CRITICAL_ERROR",
+                    message="Detection Rule [Tomcat OutOfMemory] [Tomcat Instance: jasper / tomcat] [Log Source: /application/jasper/tomcat/logs/catalina.out]: OOM 2",
+                    severity="CRITICAL",
+                    timestamp="now",
+                    server_ip="192.168.150.19",
+                    hostname="JVVNL- Jasper Server",
+                )
+                self.assertFalse(ok2, "Second Uvicorn worker must be suppressed by shared DB cooldown")
+
+                # Different Tomcat instance (jasper-filter) on same host should still notify cleanly once
+                ok3 = ses_mailer.send_smart_alert_email(
+                    alert_id=1003,
+                    alert_title="Application Fatal Error Alert — jasper-filter / tomcat",
+                    alert_type="TOMCAT_CRITICAL_ERROR",
+                    message="Detection Rule [Tomcat OutOfMemory] [Tomcat Instance: jasper-filter / tomcat] [Log Source: /application/jasper-filter/tomcat/logs/catalina.out]: OOM 3",
+                    severity="CRITICAL",
+                    timestamp="now",
+                    server_ip="192.168.150.19",
+                    hostname="JVVNL- Jasper Server",
+                )
+                self.assertTrue(ok3)
+                self.assertEqual(mock_send.call_count, 2)
+        finally:
+            db._EMAIL_DEDUP_TABLE_READY = orig_ready
+            ses_mailer._CRITICAL_EMAIL_DEDUP.clear()
+            shutil.rmtree(td, ignore_errors=True)
 
 if __name__ == '__main__':
     unittest.main()
