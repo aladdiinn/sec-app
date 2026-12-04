@@ -425,15 +425,22 @@ class TestAssetAlertsFilterAndCardUI(unittest.TestCase):
         self.assertIn("spUpdateModalFilterSummary(displayedCount, sev, days)", apply_block)
         self.assertIn("(days === 0 || days === '0') ? 0", js_text)
 
-        # 2. CSS keeps #apps-grid compact and widens asset card grids + light/dark filter styles
+        # 2. CSS keeps #apps-grid and asset card grids compact + light/dark filter styles
         css_path = os.path.join(self.base_dir, "static", "css", "theme.css")
         with open(css_path, "r", encoding="utf-8") as f:
             css_text = f.read()
-        self.assertIn("minmax(252px, 1fr)", css_text)
-        self.assertIn("minmax(290px, 1fr)", css_text)
+        self.assertIn("minmax(235px, 1fr)", css_text)
+        self.assertIn("minmax(256px, 1fr)", css_text)
         self.assertIn(".sp-inc-filter-bar", css_text)
         self.assertIn(".sp-filter-apply", css_text)
         self.assertIn("[data-theme=\"light\"] .sp-filter-select", css_text)
+
+        with open(os.path.join(self.base_dir, "templates", "dashboard.html"), "r", encoding="utf-8") as f:
+            dash_src = f.read()
+        self.assertIn("grid-template-columns: 2.35fr 1.65fr 1fr", dash_src)
+        self.assertNotIn("sum-app-nodes", dash_src)
+        self.assertNotIn("total_app_nodes", dash_src)
+        self.assertIn("counts.total_apps ?? 0", dash_src)
 
         # 3. Modals and alerts page expose Type & 24h..90d timestamp filters
         for tpl in ("servers.html", "dashboard.html"):

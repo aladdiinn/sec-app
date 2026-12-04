@@ -168,6 +168,12 @@ def _serve_test_app():
                 VALUES (1, 1, 'web', 'smoke-web-1', '192.168.150.11', 'smoke-hash-1', 'smoke-tok-1', 'RECEIVING');
                 """
             )
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO application_components (id, application_id, role, node_name, node_ip, token_hash, enrollment_token, status)
+                VALUES (2, 1, 'api', 'smoke-api-1', '192.168.150.12', 'smoke-hash-2', 'smoke-tok-2', 'RECEIVING');
+                """
+            )
         conn.commit()
     finally:
         conn.close()
@@ -440,6 +446,63 @@ class TestPlaywrightUISmoke(unittest.TestCase):
             timeout=10000,
         )
         self._assert_clean_page(ctx, page, errs, s500, "/malware & /log-monitor")
+
+    def test_08_dashboard_layout_website_count_and_clicks(self):
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        page.goto(f"{self.base_url}/dashboard", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function(
+            "() => document.body.innerText.includes('smoke-srv-01') && document.getElementById('sum-apps')?.innerText.trim() === '1'",
+            timeout=10000,
+        )
+
+        # 1. Website count tracks applications (1), NOT application_components (2), and extra APPLICATIONS box is removed
+        self.assertEqual(page.locator("#sum-app-nodes").count(), 0)
+        self.assertEqual(page.inner_text("#sum-servers").strip(), "1")
+        self.assertEqual(page.inner_text("#sum-apps").strip(), "1")
+        self.assertEqual(page.inner_text("#sum-monitored").strip(), "2")
+        header_text = page.inner_text(".noc-header-grid")
+        self.assertIn("SERVERS", header_text)
+        self.assertIn("WEBSITES", header_text)
+        self.assertNotIn("APPLICATIONS", header_text)
+
+        # 2. All 3 panels sit on ONE horizontal row and Monitor Status takes the most space
+        boxes = page.evaluate(
+            """() => Array.from(document.querySelectorAll('.noc-header-grid > .noc-panel')).map(el => {
+                const r = el.getBoundingClientRect();
+                return { x: r.x, y: r.y, w: r.width, h: r.height };
+            })"""
+        )
+        self.assertEqual(len(boxes), 3)
+        self.assertLess(abs(boxes[0]["y"] - boxes[1]["y"]), 5)
+        self.assertLess(abs(boxes[1]["y"] - boxes[2]["y"]), 5)
+        self.assertGreater(boxes[0]["w"], boxes[1]["w"])
+        self.assertGreater(boxes[1]["w"], boxes[2]["w"])
+
+        # 3. Interactive UI clicks: filter items, select 'all', toggle list/grid, kebab menu, asset modal, and theme toggle
+        page.locator(".noc-circle-item").first.click()
+        self.assertEqual(page.locator("#srv-filter-select").input_value(), "down")
+        page.select_option("#srv-filter-select", "all")
+        page.wait_for_function("() => document.body.innerText.includes('Smoke Portal')", timeout=5000)
+
+        page.click("#btn-view-list")
+        self.assertTrue(page.locator("#services-cards-grid.view-is-list").count() == 1)
+        page.click("#btn-view-grid")
+        self.assertTrue(page.locator("#services-cards-grid.view-is-list").count() == 0)
+
+        page.locator(".sp-kebab-btn").first.click()
+        self.assertGreaterEqual(page.locator(".sp-kebab-menu.open").count(), 1)
+        page.click(".noc-panel-title")
+
+        page.locator(".sp-asset-card .sp-card-title").first.click()
+        page.locator("#i3-modal").wait_for(state="visible", timeout=5000)
+        page.evaluate("() => closeImage3Modal()")
+
+        page.click("#theme-toggle-btn")
+        self.assertEqual(page.evaluate("() => document.documentElement.getAttribute('data-theme')"), "light")
+        page.click("#theme-toggle-btn")
+        self.assertEqual(page.evaluate("() => document.documentElement.getAttribute('data-theme')"), "dark")
+
+        self._assert_clean_page(ctx, page, errs, s500, "/dashboard interactive UI")
 
 
 if __name__ == "__main__":

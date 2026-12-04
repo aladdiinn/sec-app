@@ -5,32 +5,32 @@
 
 {% block extra_css %}
 <style>
-/* BCITS NOC Dashboard Styling (Image 2 Reference) */
+/* BSmart NOC Top Row Styling */
 .noc-header-grid {
     display: grid;
-    grid-template-columns: 2.2fr 1.5fr 1fr;
-    gap: 16px;
-    margin-bottom: 20px;
+    grid-template-columns: 2.35fr 1.65fr 1fr;
+    gap: 12px;
+    margin-bottom: 18px;
 }
-@media (max-width: 1200px) {
+@media (max-width: 960px) {
     .noc-header-grid { grid-template-columns: 1fr; }
 }
 
 .noc-panel {
-    background: var(--bg2);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 8px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card, 12px);
     padding: 14px 18px;
     display: flex;
     flex-direction: column;
     justify-content: center;
+    min-width: 0;
 }
 .noc-panel-title {
-    font-size: 11px;
-    font-weight: 700;
+    font-size: 11.5px;
+    font-weight: 600;
     color: var(--text2);
-    letter-spacing: 0.5px;
-    text-transform: uppercase;
+    letter-spacing: 0.02em;
     font-family: var(--font-sans);
     margin-bottom: 12px;
     display: flex;
@@ -38,76 +38,161 @@
     gap: 6px;
 }
 
-/* NOC Circles Row */
+/* Monitor Status Row */
 .noc-circles-row {
-    display: flex;
-    justify-content: space-between;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(105px, 1.45fr);
+    gap: 8px;
     align-items: center;
-    gap: 12px;
 }
 .noc-circle-item {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
+    justify-content: center;
+    gap: 5px;
+    padding: 4px 2px;
+    border-radius: 8px;
     cursor: pointer;
-    transition: transform 0.2s;
+    transition: transform 0.15s ease, background-color 0.15s ease;
 }
-.noc-circle-item:hover { transform: translateY(-2px); }
-.noc-circle-badge {
-    width: 54px;
-    height: 54px;
-    border-radius: 50%;
+.noc-circle-item:hover {
+    transform: translateY(-1px);
+    background: rgba(255, 255, 255, 0.03);
+}
+[data-theme="light"] .noc-circle-item:hover {
+    background: rgba(15, 23, 42, 0.04);
+}
+.noc-stat-num {
+    font-size: 20px;
+    font-weight: 700;
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+}
+.noc-stat-lbl {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--muted);
+    font-family: var(--font-sans);
+    text-align: center;
+    line-height: 1.2;
+}
+.noc-ring-wrap {
+    position: relative;
+    width: 38px;
+    height: 38px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+.noc-ring-wrap.noc-ring-lg {
+    width: 44px;
+    height: 44px;
+}
+.noc-ring-svg {
+    width: 100%;
+    height: 100%;
+    transform: rotate(-90deg);
+}
+.noc-ring-bg {
+    fill: none;
+    stroke: var(--border-bright, rgba(255, 255, 255, 0.12));
+    stroke-width: 3.1;
+}
+.noc-ring-fg {
+    fill: none;
+    stroke-width: 3.1;
+    stroke-linecap: round;
+    transition: stroke-dasharray 0.35s ease;
+}
+.noc-ring-txt {
+    position: absolute;
+    inset: 0;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 18px;
-    font-weight: 800;
-    font-family: var(--font-sans);
-    color: #fff;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.4);
-}
-.noc-circle-label {
     font-size: 9px;
     font-weight: 700;
-    color: var(--text2);
-    letter-spacing: 0.5px;
-    text-transform: uppercase;
     font-family: var(--font-sans);
-    text-align: center;
+    font-variant-numeric: tabular-nums;
+    color: var(--navy);
 }
 
-.circle-down { background: transparent; border: 3px solid var(--red); color: var(--red); box-shadow: inset 0 0 10px rgba(239,68,68,0.2), 0 0 10px rgba(239,68,68,0.4); }
-.circle-critical { background: transparent; border: 3px solid #ff7700; color: #ff7700; box-shadow: inset 0 0 10px rgba(255,119,0,0.2), 0 0 10px rgba(255,119,0,0.4); }
-.circle-trouble { background: transparent; border: 3px solid var(--amber); color: var(--amber); box-shadow: inset 0 0 10px rgba(255,204,0,0.2), 0 0 10px rgba(255,204,0,0.4); }
-.circle-maint { background: transparent; border: 3px solid var(--cyan); color: var(--cyan); box-shadow: inset 0 0 10px rgba(0,229,255,0.2), 0 0 10px rgba(0,229,255,0.4); }
-.circle-up { background: transparent; border: 3px solid var(--green); color: var(--green); box-shadow: inset 0 0 10px rgba(17,69,119,0.2), 0 0 10px rgba(17,69,119,0.4); }
-.circle-suspended { display: none; }
-
-/* Nodes Summary Boxes */
+/* Inventory Summary & Posture Columns */
 .nodes-summary-row {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: center;
+}
+.noc-split-col {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 4px 8px;
+    border-radius: 8px;
+    cursor: pointer;
+    min-width: 0;
+    transition: background-color 0.15s ease;
+}
+.noc-split-col:hover {
+    background: rgba(255, 255, 255, 0.03);
+}
+[data-theme="light"] .noc-split-col:hover {
+    background: rgba(15, 23, 42, 0.04);
+}
+.noc-split-divider {
+    border-right: 1px solid var(--border);
+    padding-right: 14px;
+    border-radius: 8px 0 0 8px;
+}
+.noc-kpi-lbl {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text2);
+    letter-spacing: 0.02em;
+    font-family: var(--font-sans);
+    line-height: 1.25;
+}
+.noc-kpi-val {
+    font-size: 23px;
+    font-weight: 700;
+    color: var(--ok);
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+    margin-top: 3px;
+}
+.noc-kpi-sub {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--muted);
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    margin-top: 2px;
+    white-space: nowrap;
 }
 .node-sum-box {
     background: var(--bg3);
-    border-radius: 6px;
+    border-radius: 8px;
     padding: 10px;
     text-align: center;
-    border: 1px solid rgba(255,255,255,0.05);
+    border: 1px solid var(--border);
 }
 .node-sum-label {
-    font-size: 9px;
-    font-weight: 700;
-    color: var(--text2);
-    letter-spacing: 1px;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.03em;
     text-transform: uppercase;
 }
 .node-sum-val {
     font-size: 22px;
-    font-weight: 800;
-    color: var(--cyan);
+    font-weight: 700;
+    color: var(--ok);
     font-family: var(--font-sans);
     margin-top: 2px;
 }
@@ -117,21 +202,21 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    background: var(--bg2);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 8px;
-    padding: 12px 18px;
-    margin-bottom: 20px;
-    gap: 16px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card, 12px);
+    padding: 11px 16px;
+    margin-bottom: 16px;
+    gap: 14px;
     flex-wrap: wrap;
 }
 
-/* Services Cards Grid (Image 2 style) */
+/* Services Cards Grid (Compact Smaller Cards) */
 .services-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-    gap: 14px;
-    margin-bottom: 24px;
+    grid-template-columns: repeat(auto-fill, minmax(256px, 1fr));
+    gap: 11px;
+    margin-bottom: 20px;
 }
 .service-card {
     background: var(--bg2);
@@ -414,73 +499,90 @@
 {% block content %}
 <div class="fade-in">
 
-    <!-- Top Header Grid (BCITS Image 2 Style) -->
+    <!-- Top Header Grid (Single Row: Wide Monitor Status | Servers & Websites | Monitored & Active Issues) -->
     <div class="noc-header-grid">
-        <!-- 1. MONITOR STATUS NOC (Circles) -->
+        <!-- 1. MONITOR STATUS (Wider Horizontal Focus) -->
         <div class="noc-panel">
-            <div class="noc-panel-title">
-                <span style="color:var(--red)">📊</span> MONITOR STATUS NOC
-            </div>
+            <div class="noc-panel-title">Monitor Status</div>
             <div class="noc-circles-row">
-                <div class="noc-circle-item" onclick="filterServicesByStatus('down')">
-                    <div class="noc-circle-badge circle-down" id="noc-c-down">0</div>
-                    <div class="noc-circle-label">DOWN</div>
+                <div class="noc-circle-item" onclick="filterServicesByStatus('down')" title="Filter Down nodes">
+                    <div class="noc-stat-num" style="color:var(--red);" id="noc-c-down">0</div>
+                    <div class="noc-stat-lbl">Down</div>
                 </div>
-                <div class="noc-circle-item" onclick="filterServicesByStatus('critical')">
-                    <div class="noc-circle-badge circle-critical" id="noc-c-critical">0</div>
-                    <div class="noc-circle-label">CRITICAL</div>
+                <div class="noc-circle-item" onclick="filterServicesByStatus('critical')" title="Filter Critical nodes">
+                    <div class="noc-stat-num" style="color:var(--orange);" id="noc-c-critical">0</div>
+                    <div class="noc-stat-lbl">Critical</div>
                 </div>
-                <div class="noc-circle-item" onclick="filterServicesByStatus('trouble')">
-                    <div class="noc-circle-badge circle-trouble" id="noc-c-trouble">0</div>
-                    <div class="noc-circle-label">TROUBLE</div>
+                <div class="noc-circle-item" onclick="filterServicesByStatus('trouble')" title="Filter Trouble nodes">
+                    <div class="noc-stat-num" style="color:var(--amber);" id="noc-c-trouble">0</div>
+                    <div class="noc-stat-lbl">Trouble</div>
                 </div>
-                <div class="noc-circle-item" onclick="filterServicesByStatus('maint')">
-                    <div class="noc-circle-badge circle-maint" id="noc-c-maint">0</div>
-                    <div class="noc-circle-label">MAINT</div>
+                <div class="noc-circle-item" onclick="filterServicesByStatus('maint')" title="Filter Maintenance nodes">
+                    <div class="noc-stat-num" style="color:var(--blue);" id="noc-c-maint">0</div>
+                    <div class="noc-stat-lbl">Maint</div>
                 </div>
-                <div class="noc-circle-item" onclick="filterServicesByStatus('online')">
-                    <div class="noc-circle-badge circle-up" id="noc-c-up">0</div>
-                    <div class="noc-circle-label">UP</div>
-                </div>
-
-            </div>
-        </div>
-
-        <!-- 2. NODES SUMMARY -->
-        <div class="noc-panel">
-            <div class="noc-panel-title">
-                <span style="color:var(--cyan)">☁️</span> NODES SUMMARY
-            </div>
-            <div class="nodes-summary-row" style="display:grid; grid-template-columns:repeat(3, 1fr); gap:8px;">
-                <div class="node-sum-box" style="cursor:pointer;" onclick="window.location.href='/servers'" title="View All Infrastructure Servers">
-                    <div class="node-sum-label">SERVERS</div>
-                    <div class="node-sum-val" id="sum-servers">0</div>
-                </div>
-                <div class="node-sum-box" style="cursor:pointer;" onclick="window.location.href='/apps'" title="View All Monitored Websites">
-                    <div class="node-sum-label">WEBSITES</div>
-                    <div class="node-sum-val" id="sum-app-nodes" style="color:var(--purple, #c084fc)">0</div>
-                </div>
-                <div class="node-sum-box" style="cursor:pointer;" onclick="window.location.href='/apps'" title="View All Applications">
-                    <div class="node-sum-label">APPLICATIONS</div>
-                    <div class="node-sum-val" id="sum-apps" style="color:var(--blue, #38bdf8)">0</div>
+                <div class="noc-circle-item" onclick="filterServicesByStatus('online')" title="Filter Healthy nodes">
+                    <div style="display:flex; align-items:center; justify-content:center; gap:9px;">
+                        <div class="noc-stat-num" style="color:var(--ok);" id="noc-c-up">0</div>
+                        <div class="noc-ring-wrap">
+                            <svg viewBox="0 0 36 36" class="noc-ring-svg">
+                                <circle class="noc-ring-bg" cx="18" cy="18" r="15"/>
+                                <circle id="noc-healthy-ring" class="noc-ring-fg" cx="18" cy="18" r="15" pathLength="100" stroke="var(--ok)" stroke-dasharray="0 100"/>
+                            </svg>
+                            <span id="noc-healthy-pct" class="noc-ring-txt">0%</span>
+                        </div>
+                    </div>
+                    <div class="noc-stat-lbl">Healthy</div>
                 </div>
             </div>
         </div>
 
-        <!-- 3. ANALYTICS OVERVIEW -->
+        <!-- 2. SERVERS & WEBSITES SUMMARY (No Duplicate Apps Box) -->
         <div class="noc-panel">
-            <div class="noc-panel-title">
-                <span style="color:var(--amber)">📈</span> ANALYTICS OVERVIEW
-            </div>
-            <div style="display:flex; justify-content:space-around; align-items:center; text-align:center">
-                <div>
-                    <div style="font-size:28px; font-weight:800; color:var(--text); font-family:var(--font-sans)" id="sum-monitored">0</div>
-                    <div style="font-size:9px; color:var(--text2); font-weight:700; letter-spacing:0.5px; text-transform:uppercase">TOTAL MONITORED</div>
+            <div class="nodes-summary-row">
+                <div class="noc-split-col noc-split-divider" onclick="window.location.href='/servers'" title="View All Infrastructure Servers">
+                    <div style="min-width:0;">
+                        <div class="noc-kpi-lbl">SERVERS</div>
+                        <div class="noc-kpi-val" id="sum-servers">0</div>
+                        <div class="noc-kpi-sub" id="sum-servers-sub">0 online</div>
+                    </div>
+                    <div class="noc-ring-wrap noc-ring-lg">
+                        <svg viewBox="0 0 36 36" class="noc-ring-svg">
+                            <circle class="noc-ring-bg" cx="18" cy="18" r="15"/>
+                            <circle id="sum-servers-ring" class="noc-ring-fg" cx="18" cy="18" r="15" pathLength="100" stroke="var(--ok)" stroke-dasharray="0 100"/>
+                        </svg>
+                        <span id="sum-servers-pct" class="noc-ring-txt">0%</span>
+                    </div>
                 </div>
-                <div style="width:1px; height:40px; background:rgba(255,255,255,0.1)"></div>
-                <div style="cursor:pointer;" onclick="window.location.href='/alerts'">
-                    <div style="font-size:28px; font-weight:800; color:var(--red); font-family:var(--font-sans)" id="sum-active-issues">0</div>
-                    <div style="font-size:9px; color:var(--text2); font-weight:700; letter-spacing:0.5px; text-transform:uppercase; transition:color 0.2s;" onmouseover="this.style.color='var(--red)'" onmouseout="this.style.color='var(--text2)'">ACTIVE ISSUES</div>
+                <div class="noc-split-col" onclick="window.location.href='/apps'" title="View All Monitored Websites">
+                    <div style="min-width:0;">
+                        <div class="noc-kpi-lbl">WEBSITES</div>
+                        <div class="noc-kpi-val" id="sum-apps">0</div>
+                        <div class="noc-kpi-sub" id="sum-apps-sub">0 online</div>
+                    </div>
+                    <div class="noc-ring-wrap noc-ring-lg">
+                        <svg viewBox="0 0 36 36" class="noc-ring-svg">
+                            <circle class="noc-ring-bg" cx="18" cy="18" r="15"/>
+                            <circle id="sum-apps-ring" class="noc-ring-fg" cx="18" cy="18" r="15" pathLength="100" stroke="var(--ok)" stroke-dasharray="0 100"/>
+                        </svg>
+                        <span id="sum-apps-pct" class="noc-ring-txt">0%</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 3. MONITORED & ACTIVE ISSUES -->
+        <div class="noc-panel">
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; align-items:start;">
+                <div style="padding:4px 4px; min-width:0;">
+                    <div class="noc-kpi-lbl">Monitored</div>
+                    <div class="noc-kpi-val" id="sum-monitored">0</div>
+                    <div class="noc-kpi-sub">Total nodes</div>
+                </div>
+                <div style="padding:4px 4px; cursor:pointer; min-width:0;" onclick="window.location.href='/alerts'" title="Open Alerts Console">
+                    <div class="noc-kpi-lbl">Active Issues</div>
+                    <div class="noc-kpi-val" style="color:var(--red);" id="sum-active-issues">0</div>
+                    <div class="noc-kpi-sub" id="sum-active-sub">0 critical</div>
                 </div>
             </div>
         </div>
@@ -489,17 +591,17 @@
     <!-- Services Control Bar -->
     <div class="services-control-bar">
         <div style="display:flex; align-items:center; gap:12px">
-            <h3 style="margin:0; font-size:16px; font-weight:700; color:var(--text)">Services & Infrastructure</h3>
+            <h3 style="margin:0; font-size:15px; font-weight:700; color:var(--navy)">Services &amp; Infrastructure</h3>
             <span class="badge badge-info" id="services-count-tag" style="font-size:10px">0 Monitored</span>
         </div>
 
-        <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap">
-            <input type="text" id="srv-search-input" placeholder="🔍 Search server or IP..." class="glass mono" style="padding:6px 12px; border-radius:6px; font-size:12px; border:1px solid rgba(255,255,255,0.15); color:#fff; background:rgba(255,255,255,0.05); width:220px" oninput="renderServicesGrid()">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+            <input type="text" id="srv-search-input" placeholder="Search server or IP..." class="glass mono" style="padding:6px 12px; border-radius:8px; font-size:12px; border:1px solid var(--border); color:var(--text); background:var(--input); width:215px" oninput="renderServicesGrid()">
             
-            <select id="srv-filter-select" class="glass mono" style="padding:6px 12px; border-radius:6px; font-size:12px; border:1px solid rgba(255,255,255,0.15); color:#fff; background:var(--bg2)" onchange="onFilterSelectChange()">
+            <select id="srv-filter-select" class="glass mono" style="padding:6px 12px; border-radius:8px; font-size:12px; border:1px solid var(--border); color:var(--text); background:var(--input)" onchange="onFilterSelectChange()">
                 <option value="problems" selected>Problem Nodes Only (Threats & Outages)</option>
                 <option value="all">All Monitored Assets</option>
-                <option value="app_nodes">Application Nodes Only</option>
+                <option value="app_nodes">Websites Only</option>
                 <option value="servers">Servers / Assets Only</option>
                 <option value="critical">Critical Issues Only</option>
                 <option value="trouble">Trouble / Warning Only</option>
@@ -516,13 +618,13 @@
                     <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
                 </button>
             </div>
-            <button class="btn btn-glass" style="padding:6px 12px; font-size:11px" onclick="loadDashboardData()">🔄 Refresh</button>
+            <button class="btn btn-glass" style="padding:6px 12px; font-size:11px" onclick="loadDashboardData()">Refresh</button>
         </div>
     </div>
 
-    <!-- Services Cards Grid (Image 2 Style) -->
+    <!-- Services Cards Grid -->
     <div id="services-cards-grid" class="services-grid">
-        <div style="grid-column:1/-1; display:flex; flex-direction:column; align-items:center; padding:80px; color:var(--cyan); font-family:var(--mono); letter-spacing:1px;" class="fade-in"><div class="loader-spinner" style="margin-bottom:20px;"></div><div>ESTABLISHING SECURE CONNECTION...</div></div>
+        <div style="grid-column:1/-1; display:flex; flex-direction:column; align-items:center; padding:64px; color:var(--muted); font-family:var(--font-sans); font-size:13px;" class="fade-in"><div class="loader-spinner" style="margin-bottom:14px;"></div><div>Loading telemetry...</div></div>
     </div>
 
 </div>
@@ -1044,27 +1146,39 @@ let activeModalServerId = null;
 
 let _isDashboardLoading = false;
 
+function setNocRing(ringId, pctId, pct) {
+    const safePct = Math.max(0, Math.min(100, Math.round(pct || 0)));
+    const ring = document.getElementById(ringId);
+    const lbl = document.getElementById(pctId);
+    if (ring) ring.setAttribute('stroke-dasharray', `${safePct} 100`);
+    if (lbl) lbl.innerText = `${safePct}%`;
+}
+
 function applyCounts(counts) {
     if (!counts) return;
-    if (document.getElementById('noc-c-down')) document.getElementById('noc-c-down').innerText = counts.down_servers ?? 0;
-    if (document.getElementById('noc-c-critical')) document.getElementById('noc-c-critical').innerText = counts.critical_alerts ?? 0;
-    if (document.getElementById('noc-c-trouble')) document.getElementById('noc-c-trouble').innerText = counts.trouble_servers ?? 0;
-    if (document.getElementById('noc-c-maint')) document.getElementById('noc-c-maint').innerText = counts.maintenance_servers ?? 0;
-    if (document.getElementById('noc-c-up')) document.getElementById('noc-c-up').innerText = counts.online_servers ?? 0;
+    window._lastDashboardCounts = counts;
+    const downCnt = counts.down_servers ?? 0;
+    const critCnt = counts.critical_alerts ?? 0;
+    const troubleCnt = counts.trouble_servers ?? 0;
+    const maintCnt = counts.maintenance_servers ?? 0;
+    const upCnt = counts.online_servers ?? 0;
+    const totalServers = counts.total_servers ?? 0;
+    const totalApps = counts.total_apps ?? 0;
+    const totalMonitored = totalServers + totalApps;
 
-    if (document.getElementById('sum-servers')) document.getElementById('sum-servers').innerText = counts.total_servers ?? 0;
-    if (document.getElementById('sum-app-nodes')) {
-        document.getElementById('sum-app-nodes').innerText = counts.total_app_nodes ?? 0;
-    }
-    if (document.getElementById('sum-apps')) {
-        document.getElementById('sum-apps').innerText = counts.total_apps ?? 0;
-    }
-    if (document.getElementById('sum-monitored')) {
-        document.getElementById('sum-monitored').innerText = (counts.total_servers ?? 0) + (counts.total_app_nodes ?? 0);
-    }
-    if (document.getElementById('sum-active-issues')) {
-        document.getElementById('sum-active-issues').innerText = (counts.critical_alerts ?? 0) + (counts.trouble_servers ?? 0);
-    }
+    if (document.getElementById('noc-c-down')) document.getElementById('noc-c-down').innerText = downCnt;
+    if (document.getElementById('noc-c-critical')) document.getElementById('noc-c-critical').innerText = critCnt;
+    if (document.getElementById('noc-c-trouble')) document.getElementById('noc-c-trouble').innerText = troubleCnt;
+    if (document.getElementById('noc-c-maint')) document.getElementById('noc-c-maint').innerText = maintCnt;
+    if (document.getElementById('noc-c-up')) document.getElementById('noc-c-up').innerText = upCnt;
+
+    if (document.getElementById('sum-servers')) document.getElementById('sum-servers').innerText = totalServers;
+    if (document.getElementById('sum-apps')) document.getElementById('sum-apps').innerText = totalApps;
+    if (document.getElementById('sum-monitored')) document.getElementById('sum-monitored').innerText = totalMonitored;
+    if (document.getElementById('sum-active-issues')) document.getElementById('sum-active-issues').innerText = critCnt + troubleCnt;
+    if (document.getElementById('sum-active-sub')) document.getElementById('sum-active-sub').innerText = `${critCnt} critical`;
+
+    setNocRing('noc-healthy-ring', 'noc-healthy-pct', totalMonitored > 0 ? (upCnt / totalMonitored) * 100 : 0);
 }
 
 // ── INSTANT ZERO-MILLISECOND RESTORE FROM LOCAL CACHE (STALE-WHILE-REVALIDATE) ──
@@ -1094,6 +1208,7 @@ async function loadDashboardData() {
 
         const serversPromise = apiFetch('/api/servers', { timeout: 8000 }).then(sVal => {
             if (sVal) {
+                window._dashServersLoaded = true;
                 globalServersList = Array.isArray(sVal) ? sVal : (sVal.servers || []);
                 try { localStorage.setItem('soc_dash_servers', JSON.stringify(globalServersList)); } catch(e){}
                 renderServicesGrid();
@@ -1102,6 +1217,7 @@ async function loadDashboardData() {
 
         const appsPromise = apiFetch('/api/apps', { timeout: 8000 }).then(aVal => {
             if (aVal) {
+                window._dashAppsLoaded = true;
                 globalAppsList = Array.isArray(aVal) ? aVal : [];
                 try { localStorage.setItem('soc_dash_apps', JSON.stringify(globalAppsList)); } catch(e){}
                 renderServicesGrid();
@@ -1319,6 +1435,21 @@ function renderServicesGrid() {
     if (document.getElementById('noc-c-up')) document.getElementById('noc-c-up').innerText = cUp;
     if (document.getElementById('sum-monitored')) document.getElementById('sum-monitored').innerText = allItems.length;
     if (document.getElementById('sum-active-issues')) document.getElementById('sum-active-issues').innerText = cCrit + cTrouble;
+    if (document.getElementById('sum-active-sub')) document.getElementById('sum-active-sub').innerText = `${cCrit} critical`;
+    setNocRing('noc-healthy-ring', 'noc-healthy-pct', allItems.length > 0 ? (cUp / allItems.length) * 100 : 0);
+
+    if (serverItems.length > 0 || window._dashServersLoaded) {
+        const sUp = serverItems.filter(i => i.computedStatus === 'UP').length;
+        if (document.getElementById('sum-servers')) document.getElementById('sum-servers').innerText = serverItems.length;
+        if (document.getElementById('sum-servers-sub')) document.getElementById('sum-servers-sub').innerText = `${sUp} online`;
+        setNocRing('sum-servers-ring', 'sum-servers-pct', serverItems.length > 0 ? (sUp / serverItems.length) * 100 : 0);
+    }
+    if (appItems.length > 0 || window._dashAppsLoaded) {
+        const aUp = appItems.filter(i => i.computedStatus === 'UP').length;
+        if (document.getElementById('sum-apps')) document.getElementById('sum-apps').innerText = appItems.length;
+        if (document.getElementById('sum-apps-sub')) document.getElementById('sum-apps-sub').innerText = `${aUp} online`;
+        setNocRing('sum-apps-ring', 'sum-apps-pct', appItems.length > 0 ? (aUp / appItems.length) * 100 : 0);
+    }
 
     // Filter items
     let filtered = allItems.filter(item => {
