@@ -41,7 +41,7 @@
 /* Monitor Status Row */
 .noc-circles-row {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(105px, 1.45fr);
+    grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(125px, 1.55fr);
     gap: 8px;
     align-items: center;
 }
@@ -55,6 +55,19 @@
     border-radius: 8px;
     cursor: pointer;
     transition: transform 0.15s ease, background-color 0.15s ease;
+}
+.noc-circle-item.noc-healthy-item {
+    flex-direction: row;
+    justify-content: center;
+    gap: 20px;
+    padding: 4px 12px;
+}
+.noc-healthy-stack {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
 }
 .noc-circle-item:hover {
     transform: translateY(-1px);
@@ -521,18 +534,18 @@
                     <div class="noc-stat-num" style="color:var(--blue);" id="noc-c-maint">0</div>
                     <div class="noc-stat-lbl">Maint</div>
                 </div>
-                <div class="noc-circle-item" onclick="filterServicesByStatus('online')" title="Filter Healthy nodes">
-                    <div style="display:flex; align-items:center; justify-content:center; gap:9px;">
+                <div class="noc-circle-item noc-healthy-item" onclick="filterServicesByStatus('online')" title="Filter Healthy nodes">
+                    <div class="noc-healthy-stack">
                         <div class="noc-stat-num" style="color:var(--ok);" id="noc-c-up">0</div>
-                        <div class="noc-ring-wrap">
-                            <svg viewBox="0 0 36 36" class="noc-ring-svg">
-                                <circle class="noc-ring-bg" cx="18" cy="18" r="15"/>
-                                <circle id="noc-healthy-ring" class="noc-ring-fg" cx="18" cy="18" r="15" pathLength="100" stroke="var(--ok)" stroke-dasharray="0 100"/>
-                            </svg>
-                            <span id="noc-healthy-pct" class="noc-ring-txt">0%</span>
-                        </div>
+                        <div class="noc-stat-lbl">Healthy</div>
                     </div>
-                    <div class="noc-stat-lbl">Healthy</div>
+                    <div class="noc-ring-wrap" style="margin-left:4px;">
+                        <svg viewBox="0 0 36 36" class="noc-ring-svg">
+                            <circle class="noc-ring-bg" cx="18" cy="18" r="15"/>
+                            <circle id="noc-healthy-ring" class="noc-ring-fg" cx="18" cy="18" r="15" pathLength="100" stroke="var(--ok)" stroke-dasharray="0 100"/>
+                        </svg>
+                        <span id="noc-healthy-pct" class="noc-ring-txt">0%</span>
+                    </div>
                 </div>
             </div>
         </div>
