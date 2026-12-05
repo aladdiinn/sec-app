@@ -125,10 +125,10 @@
         if (!sId) return showToast('Please select a target host', 'warning');
 
         try {
-            if (hours >= 999) {
+            if (isNaN(hours) || hours <= 0 || hours >= 999) {
                 await apiFetch(`/api/servers/${sId}`, {
                     method: 'PATCH',
-                    body: JSON.stringify({ is_maintenance: true, maintenance_hours: 0 })
+                    body: JSON.stringify({ is_maintenance: true })
                 });
                 showToast('Host set to Indefinite Maintenance', 'success');
             } else {
@@ -149,7 +149,7 @@
         try {
             await apiFetch(`/api/servers/${id}`, {
                 method: 'PATCH',
-                body: JSON.stringify({ is_maintenance: false, maintenance_hours: 0 })
+                body: JSON.stringify({ is_maintenance: false })
             });
             showToast(`Maintenance stopped for ${name}`, 'success');
             loadMaintenance();

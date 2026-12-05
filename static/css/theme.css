@@ -3826,6 +3826,7 @@ input:-webkit-autofill:active {
     display: flex;
     align-items: center;
     gap: 5px;
+    width: 100%;
     font-family: var(--font-mono, ui-monospace, monospace);
     font-size: 10.5px;
     color: var(--muted, #8B95A5);
@@ -3835,13 +3836,19 @@ input:-webkit-autofill:active {
     overflow: hidden;
     text-overflow: ellipsis;
 }
+.sp-card-sub .sp-sub-ip {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
 .sp-card-sub .sp-sep {
     opacity: 0.35;
+    flex-shrink: 0;
 }
-.sp-ver-ok { color: #1EC7A6; font-weight: 600; }
-.sp-ver-info { color: #4AA8E8; font-weight: 600; }
-.sp-ver-warn { color: #E5A93B; font-weight: 600; }
-.sp-ver-err { color: #E26B62; font-weight: 600; }
+.sp-ver-ok { color: #1EC7A6; font-weight: 600; font-size: 8.5px; margin-left: auto; flex-shrink: 0; letter-spacing: 0.01em; line-height: 1.1; }
+.sp-ver-info { color: #4AA8E8; font-weight: 600; font-size: 8.5px; margin-left: auto; flex-shrink: 0; letter-spacing: 0.01em; line-height: 1.1; }
+.sp-ver-warn { color: #E5A93B; font-weight: 600; font-size: 8.5px; margin-left: auto; flex-shrink: 0; letter-spacing: 0.01em; line-height: 1.1; }
+.sp-ver-err { color: #E26B62; font-weight: 600; font-size: 8.5px; margin-left: auto; flex-shrink: 0; letter-spacing: 0.01em; line-height: 1.1; }
 
 .sp-metric-box {
     display: grid;
@@ -4216,7 +4223,10 @@ input:-webkit-autofill:active {
 .sp-sub-ver {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    justify-content: space-between;
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 6px;
 }
 
 .view-is-list .sp-asset-card {
@@ -4262,10 +4272,20 @@ input:-webkit-autofill:active {
     grid-row: 2;
     justify-self: start;
     align-self: start;
+    flex: none;
+    justify-content: flex-start;
+    gap: 5px;
     font-family: var(--font-mono, monospace);
     font-size: 10.5px;
     color: #94a3b8;
     white-space: nowrap;
+}
+.view-is-list .sp-asset-card .sp-sub-ver .sp-ver-ok,
+.view-is-list .sp-asset-card .sp-sub-ver .sp-ver-info,
+.view-is-list .sp-asset-card .sp-sub-ver .sp-ver-warn,
+.view-is-list .sp-asset-card .sp-sub-ver .sp-ver-err {
+    margin-left: 2px;
+    font-size: 9px;
 }
 .view-is-list .sp-asset-card .sp-metric-box {
     grid-column: 3;

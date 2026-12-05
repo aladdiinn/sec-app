@@ -3554,6 +3554,10 @@ def log_alert(
             if "session" in alert_type.lower() or "session" in final_title.lower() or (at_up not in _COMMAND_TRACKING_AUDIT_ALERT_TYPES and any(tp in (message or "").lower() for tp in ["/tmp", "/temp", "\tmp", "\temp", "tmp", "temp"])):
                 email_enabled = False
 
+            if email_enabled and valid_server_id and is_server_in_maintenance(server_id=valid_server_id):
+                logger.info(f"[SES] Alert email dispatch suppressed for server #{valid_server_id}: server is in MAINTENANCE mode.")
+                email_enabled = False
+
             if email_enabled and severity.lower() == "critical":
                 # Get hostname and IP for the email
                 hostname = "Unknown Host"
@@ -8688,24 +8692,138 @@ def merge_duplicate_incidents_with_audit(server_id: int = None):
     finally:
         conn.close()
 
-def toggle_maintenance(server_id):
+def _is_maint_row_active(row: dict) -> bool:
+    """Return True if a server row is actively in maintenance or isolated state."""
+    if not row:
+        return False
+    raw_m = row.get("is_maintenance")
+    if raw_m is True or raw_m == 1 or str(raw_m).strip().lower() in ("true", "1", "t", "yes"):
+        return True
+    st = str(row.get("status") or "").strip().lower()
+    if st in ("maintenance", "isolated"):
+        return True
+    until = row.get("maintenance_until")
+    if until:
+        try:
+            from datetime import datetime, timezone
+            if isinstance(until, str):
+                until_dt = datetime.fromisoformat(until.replace("Z", "+00:00"))
+            else:
+                until_dt = until
+            if until_dt.tzinfo is None:
+                until_dt = until_dt.replace(tzinfo=timezone.utc)
+            if until_dt > datetime.now(timezone.utc):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def is_server_in_maintenance(
+    server_id: Optional[int] = None,
+    server_ip: Optional[str] = None,
+    hostname: Optional[str] = None,
+    alert_id: Optional[int] = None,
+) -> bool:
+    """Check whether the target server is currently in Maintenance / Isolated mode."""
     conn = get_db_connection()
-    if not conn: return False
+    if not conn:
+        return False
     try:
         with conn.cursor() as cur:
-            try:
-                cur.execute("UPDATE servers SET is_maintenance = NOT is_maintenance WHERE id = %s RETURNING is_maintenance;", (server_id,))
-                res = cur.fetchone()
-                if res: return res['is_maintenance']
+            target_sid = server_id
+            if not target_sid and alert_id:
+                try:
+                    cur.execute("SELECT server_id FROM alerts WHERE id = %s;", (alert_id,))
+                    ar = cur.fetchone()
+                    if ar:
+                        target_sid = ar["server_id"] if isinstance(ar, dict) else ar[0]
+                except Exception:
+                    pass
+
+            if target_sid:
+                cur.execute("SELECT id, is_maintenance, status, maintenance_until FROM servers WHERE id = %s;", (target_sid,))
+                row = cur.fetchone()
+                if row:
+                    return _is_maint_row_active(dict(row))
+
+            host_candidates = []
+            if hostname:
+                h_str = str(hostname).strip()
+                if h_str and h_str.lower() not in ("unknown", "unknown host"):
+                    host_candidates.append(h_str)
+                    if "(" in h_str and h_str.endswith(")"):
+                        inner = h_str.rsplit("(", 1)[-1][:-1].strip()
+                        if inner:
+                            host_candidates.append(inner)
+
+            for h_cand in host_candidates:
+                cur.execute(
+                    "SELECT id, is_maintenance, status, maintenance_until FROM servers WHERE LOWER(hostname) = LOWER(%s) OR LOWER(name) = LOWER(%s);",
+                    (h_cand, h_cand),
+                )
+                for row in (cur.fetchall() or []):
+                    if _is_maint_row_active(dict(row)):
+                        return True
+
+            if server_ip and str(server_ip).strip() not in ("", "Unknown IP", "127.0.0.1", "0.0.0.0"):
+                ip_str = str(server_ip).strip()
+                cur.execute(
+                    "SELECT id, is_maintenance, status, maintenance_until FROM servers WHERE ip = %s OR ip_address = %s;",
+                    (ip_str, ip_str),
+                )
+                for row in (cur.fetchall() or []):
+                    if _is_maint_row_active(dict(row)):
+                        return True
+        return False
+    except Exception as e:
+        logger.debug(f"Error in is_server_in_maintenance: {e}")
+        return False
+    finally:
+        conn.close()
+
+
+def toggle_maintenance(server_id):
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT is_maintenance, status, maintenance_until FROM servers WHERE id = %s;", (server_id,))
+            row = cur.fetchone()
+            if not row:
                 return False
+            rd = dict(row) if isinstance(row, dict) else {"is_maintenance": row[0], "status": row[1], "maintenance_until": row[2]}
+            new_state = not _is_maint_row_active(rd)
+            new_until = rd.get("maintenance_until") if new_state else None
+            st_lower = str(rd.get("status") or "").strip().lower()
+            set_online = (not new_state) and (st_lower == "maintenance")
+            try:
+                if set_online:
+                    cur.execute(
+                        "UPDATE servers SET is_maintenance = %s, maintenance_until = %s, status = 'online' WHERE id = %s;",
+                        (bool(new_state), new_until, server_id),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE servers SET is_maintenance = %s, maintenance_until = %s WHERE id = %s;",
+                        (bool(new_state), new_until, server_id),
+                    )
+                if hasattr(conn, "commit"):
+                    conn.commit()
             except Exception:
                 try:
-                    cur.execute("UPDATE servers SET is_maintenance = CASE WHEN is_maintenance = 1 THEN 0 ELSE 1 END WHERE id = %s RETURNING is_maintenance;", (server_id,))
-                    res = cur.fetchone()
-                    if res: return res['is_maintenance']
-                    return False
-                except:
-                    return False
+                    if hasattr(conn, "rollback"):
+                        conn.rollback()
+                except Exception:
+                    pass
+                cur.execute(
+                    "UPDATE servers SET is_maintenance = %s, maintenance_until = %s WHERE id = %s;",
+                    (1 if new_state else 0, new_until, server_id),
+                )
+                if hasattr(conn, "commit"):
+                    conn.commit()
+            return bool(new_state)
     except Exception as e:
         logger.error(f"Error in toggle_maintenance: {e}")
         return False
@@ -9482,6 +9600,8 @@ def update_server(server_id: int, **kwargs):
             values.append(server_id)
             query = f"UPDATE servers SET {', '.join(updates)} WHERE id = %s;"
             cur.execute(query, tuple(values))
+            if hasattr(conn, "commit"):
+                conn.commit()
             return True
     except Exception as e:
         logger.error(f"Error in update_server: {e}")

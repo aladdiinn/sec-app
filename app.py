@@ -2739,13 +2739,16 @@ def api_get_servers_maintenance(request: Request):
     for s in servers:
         is_m = s.get('is_maintenance')
         until = s.get('maintenance_until')
-        in_maint = bool(is_m)
+        st_l = str(s.get('status') or '').strip().lower()
+        in_maint = bool(is_m) or st_l in ('maintenance', 'isolated')
         if until:
             try:
                 if isinstance(until, str):
                     until_dt = datetime.fromisoformat(until.replace("Z", "+00:00"))
                 else:
                     until_dt = until
+                if until_dt.tzinfo is None:
+                    until_dt = until_dt.replace(tzinfo=timezone.utc)
                 if until_dt > now:
                     in_maint = True
             except Exception:
@@ -4065,9 +4068,8 @@ def _create_alert_dedup(server_id, alert_type, severity, title, message):
 
     # Check if server is in maintenance mode (Suppress Active Alerts)
     try:
-        srv = db.get_server_by_id(server_id)
-        if srv and srv.get("is_maintenance"):
-            return  # Silently suppress alert to prevent spam during OS patching
+        if db.is_server_in_maintenance(server_id=server_id):
+            return  # Silently suppress alert to prevent spam during maintenance
     except Exception:
         pass
         
@@ -12279,6 +12281,11 @@ async def api_generate_report(request: Request):
 # Dashboard with 3-second in-memory response cache
 _dashboard_counts_cache = {}
 
+
+def _invalidate_dash_caches():
+    _servers_cache.clear()
+    _dashboard_counts_cache.clear()
+
 @app.get("/api/dashboard/counts")
 def api_dashboard_counts_new(request: Request):
     pid = get_effective_project_id(request)
@@ -12311,7 +12318,8 @@ async def api_search(q: str = ""):
 @app.post("/api/assets/{id}/maintenance")
 @app.post("/api/servers/{id}/maintenance")
 async def api_toggle_maintenance(id: int, request: Request):
-    res = db.toggle_maintenance(id)
+    res = bool(db.toggle_maintenance(id))
+    _invalidate_dash_caches()
     uname = request.session.get('username', 'system')
     db.log_audit(uname, 'TOGGLE_MAINTENANCE', 'server', id, f"Toggled maintenance for server {id} to {res}")
     return {"ok": True, "is_maintenance": res}
@@ -12425,13 +12433,24 @@ async def api_patch_server(server_id: int, request: Request):
         body = {}
     
     updates = {}
-    if "is_maintenance" in body:
-        updates["is_maintenance"] = bool(body["is_maintenance"])
-    if "maintenance_hours" in body:
-        hours = int(body["maintenance_hours"])
-        until = datetime.now(timezone.utc) + timedelta(hours=hours)
-        updates["maintenance_until"] = until
+    explicit_maint = body.get("is_maintenance")
+    if explicit_maint is False or (isinstance(explicit_maint, str) and explicit_maint.strip().lower() in ("false", "0", "no")):
+        updates["is_maintenance"] = False
+        updates["maintenance_until"] = None
+    elif "maintenance_hours" in body:
+        try:
+            hours = int(body["maintenance_hours"])
+        except (TypeError, ValueError):
+            hours = 0
         updates["is_maintenance"] = True
+        if hours > 0:
+            updates["maintenance_until"] = datetime.now(timezone.utc) + timedelta(hours=hours)
+        else:
+            updates["maintenance_until"] = None
+    elif "is_maintenance" in body:
+        updates["is_maintenance"] = bool(explicit_maint)
+        if not updates["is_maintenance"]:
+            updates["maintenance_until"] = None
     if "hostname" in body:
         updates["hostname"] = body["hostname"]
     if "status" in body:
@@ -12439,6 +12458,7 @@ async def api_patch_server(server_id: int, request: Request):
 
     if updates:
         db.update_server(server_id, **updates)
+        _invalidate_dash_caches()
         uname = request.session.get('username', 'system')
         db.log_audit(uname, 'UPDATE_SERVER', 'server', server_id, f"Updated server {server_id}: {updates}")
 
@@ -12449,6 +12469,7 @@ async def api_patch_server(server_id: int, request: Request):
 @app.post("/api/assets/{server_id}/isolate")
 async def api_isolate_server(server_id: int, request: Request):
     db.update_server(server_id, status='isolated')
+    _invalidate_dash_caches()
     db.log_alert(server_id, "HOST_ISOLATION", f"Host {server_id} was programmatically isolated from network", severity="critical")
     uname = request.session.get('username', 'system')
     db.log_audit(uname, 'ISOLATE_HOST', 'server', server_id, "Programmatic host isolation triggered")
@@ -12457,7 +12478,8 @@ async def api_isolate_server(server_id: int, request: Request):
 @app.post("/api/servers/{server_id}/reconnect")
 @app.post("/api/assets/{server_id}/reconnect")
 async def api_reconnect_server(server_id: int, request: Request):
-    db.update_server(server_id, status='online')
+    db.update_server(server_id, status='online', is_maintenance=False, maintenance_until=None)
+    _invalidate_dash_caches()
     db.log_alert(server_id, "HOST_RECONNECTED", f"Host {server_id} network connectivity restored", severity="info")
     uname = request.session.get('username', 'system')
     db.log_audit(uname, 'RECONNECT_HOST', 'server', server_id, "Host connectivity restored")
@@ -14206,6 +14228,12 @@ def trigger_critical_app_incident_email(app_id: int, inc_id: int, title: str, ev
     sev_upper = (severity or "CRITICAL").upper()
     if sev_upper not in ("CRITICAL", "HIGH"):
         return
+    try:
+        if db.is_app_or_node_in_maintenance(application_id=app_id) or (node_name and db.is_server_in_maintenance(hostname=node_name)):
+            logger.info(f"[SES] Suppressed smart alert email for App Incident #{inc_id} (app={app_id}, node={node_name}): maintenance mode active.")
+            return
+    except Exception:
+        pass
     try:
         import threading
         import ses_mailer

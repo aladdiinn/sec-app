@@ -66,21 +66,29 @@ function getUnifiedAssetStatus(item) {
     // 2. INFRASTRUCTURE SERVERS (_type === 'server')
     // =========================================================
     const s = item.raw || item;
-    const st = (s.status || 'online').toLowerCase();
-    const isMaint = s.is_maintenance || st === 'maintenance' || st === 'isolated';
+    const st = String(s.status || 'online').trim().toLowerCase();
+    const rawMaint = s.is_maintenance;
+    const untilMs = s.maintenance_until ? Date.parse(s.maintenance_until) : NaN;
+    const hasActiveUntil = !isNaN(untilMs) && untilMs > Date.now();
+    const isMaint = rawMaint === true || rawMaint === 1 || String(rawMaint).trim().toLowerCase() === 'true' || st === 'maintenance' || st === 'isolated' || hasActiveUntil;
 
-    // 2a. DOWN: offline/down
+    // 2a. MAINT: maintenance / isolated always takes precedence over alerts and offline
+    if (isMaint) {
+        return 'MAINT';
+    }
+
+    // 2b. DOWN: offline/down
     if (st === 'offline' || st === 'down') {
         return 'DOWN';
     }
 
-    // 2b. CRITICAL: open critical alerts/incidents
+    // 2c. CRITICAL: open critical alerts/incidents
     const critAlerts = Number(s.critical_alert_count || 0);
     if (critAlerts > 0) {
         return 'CRITICAL';
     }
 
-    // 2c. TROUBLE: warnings, high resources, open trouble alerts
+    // 2d. TROUBLE: warnings, high resources, open trouble alerts
     const cpu = Number(s.cpu_percent || 0);
     const ram = Number(s.memory_percent || 0);
     const disk = Number(s.disk_percent || 0);
@@ -99,11 +107,6 @@ function getUnifiedAssetStatus(item) {
         : 0;
     if (troubleAlerts > 0 || alertCount > 0 || (sev !== 'info' && sev !== 'normal') || cpu > 85 || ram > 85 || disk > 85 || degCount > 0) {
         return 'TROUBLE';
-    }
-
-    // 2d. MAINT: maintenance mode
-    if (isMaint) {
-        return 'MAINT';
     }
 
     // 2e. Healthy UP

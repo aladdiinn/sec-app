@@ -1181,6 +1181,20 @@ def send_smart_alert_email(alert_id: int, alert_title: str, alert_type: str, mes
         except Exception:
             pass
         return False
+    if not force:
+        try:
+            import database as db
+            if db.is_server_in_maintenance(alert_id=alert_id, server_ip=server_ip, hostname=hostname):
+                logger.info(f"[SES] Alert email dispatch suppressed for #{alert_id} ({alert_title}) on {hostname} ({server_ip}): server is in MAINTENANCE mode.")
+                try:
+                    cfg = get_ses_config()
+                    rcpt = (parse_recipients(cfg.get("recipient_str")) or ["unconfigured"])[0]
+                    db.log_email_attempt(rcpt, f"[MAINTENANCE] {alert_title}", "SUPPRESSED", None, f"Maintenance mode active for {hostname or server_ip}", alert_id)
+                except Exception:
+                    pass
+                return False
+        except Exception as e_maint:
+            logger.debug(f"[SES] Maintenance suppression check skipped: {e_maint}")
     rule_key = str(alert_type).upper()
     now = time.time()
 
