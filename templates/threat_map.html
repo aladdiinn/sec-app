@@ -15,11 +15,12 @@
     .threat-stats-bar { grid-template-columns: repeat(2, 1fr); }
 }
 .threat-stat-box {
-    background: #0f172a;
-    border: 1px solid rgba(255,255,255,0.08);
-    border-radius: 8px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
     padding: 14px 16px;
     text-align: center;
+    box-shadow: var(--shadow-sm);
 }
 .threat-stat-val {
     font-size: 24px;
@@ -29,7 +30,7 @@
 .threat-stat-label {
     font-size: 9.5px;
     font-weight: 700;
-    color: #94a3b8;
+    color: var(--muted);
     letter-spacing: 1px;
     text-transform: uppercase;
 }
@@ -46,25 +47,29 @@
     width: 100%;
     height: 490px;
     border-radius: 10px;
-    background: #090d16;
-    border: 1px solid rgba(255,255,255,0.08);
+    background: var(--card-2);
+    border: 1px solid var(--border);
     z-index: 1;
 }
 #threat-map-canvas .leaflet-tile {
     filter: brightness(0.6) invert(1) contrast(3) hue-rotate(200deg) saturate(0.3) brightness(0.7);
 }
+[data-theme="light"] #threat-map-canvas .leaflet-tile {
+    filter: contrast(1.03) saturate(0.9) brightness(0.95);
+}
 .threat-feed-card {
-    background: #0f172a;
-    border: 1px solid rgba(255,255,255,0.08);
+    background: var(--card);
+    border: 1px solid var(--border);
     border-radius: 10px;
     display: flex;
     flex-direction: column;
     height: 490px;
     overflow: hidden;
+    box-shadow: var(--shadow-sm);
 }
 .threat-feed-header {
     padding: 12px 16px;
-    border-bottom: 1px solid rgba(255,255,255,0.08);
+    border-bottom: 1px solid var(--border);
     display: flex;
     justify-content: space-between;
     align-items: center;
@@ -79,10 +84,10 @@
 .feed-tab-btn {
     flex: 1;
     min-width: 72px;
-    background: rgba(255,255,255,0.04);
-    border: 1px solid rgba(255,255,255,0.1);
-    border-radius: 5px;
-    color: #94a3b8;
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--muted);
     font-size: 10px;
     font-weight: 700;
     padding: 5px 8px;
@@ -91,18 +96,18 @@
     transition: all 0.15s;
 }
 .feed-tab-btn:hover {
-    color: #f8fafc;
-    border-color: rgba(255,255,255,0.22);
+    color: var(--navy);
+    border-color: var(--border2);
 }
 .feed-tab-btn.active {
-    background: rgba(239,68,68,0.16);
-    border-color: rgba(239,68,68,0.55);
-    color: #f87171;
+    background: var(--red-tint);
+    border-color: var(--red);
+    color: var(--red);
 }
 .feed-tab-btn.active.tab-web {
-    background: rgba(56,189,248,0.16);
-    border-color: rgba(56,189,248,0.55);
-    color: #38bdf8;
+    background: var(--tint);
+    border-color: var(--green-1);
+    color: var(--green-1);
 }
 .feed-section-header {
     padding: 7px 14px;
@@ -113,29 +118,29 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    background: #0b1220;
-    border-top: 1px solid rgba(255,255,255,0.08);
-    border-bottom: 1px solid rgba(255,255,255,0.08);
+    background: var(--card-2);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
     position: sticky;
     top: 0;
     z-index: 5;
 }
 .threat-feed-search {
     padding: 8px 14px;
-    border-bottom: 1px solid rgba(255,255,255,0.06);
+    border-bottom: 1px solid var(--border);
 }
 .threat-feed-search input {
     width: 100%;
-    background: rgba(15,23,42,0.8);
-    border: 1px solid rgba(255,255,255,0.12);
+    background: var(--input);
+    border: 1px solid var(--border2);
     border-radius: 6px;
     padding: 7px 10px;
-    color: #e2e8f0;
+    color: var(--navy);
     font-size: 11.5px;
     outline: none;
 }
 .threat-feed-search input:focus {
-    border-color: var(--red);
+    border-color: var(--green-1);
 }
 .threat-feed-list {
     flex: 1;
@@ -144,7 +149,7 @@
 }
 .threat-feed-item {
     padding: 10px 14px;
-    border-bottom: 1px solid rgba(255,255,255,0.05);
+    border-bottom: 1px solid var(--border);
     border-left: 3px solid transparent;
     display: flex;
     align-items: flex-start;
@@ -155,11 +160,11 @@
     scroll-margin-top: 38px;
 }
 .threat-feed-item:hover {
-    background: rgba(239,68,68,0.08);
+    background: var(--red-tint);
 }
 .threat-feed-item.active {
-    background: rgba(239,68,68,0.14);
-    border-left-color: #ef4444;
+    background: var(--red-tint);
+    border-left-color: var(--red);
 }
 .threat-feed-flag {
     font-size: 18px;
@@ -167,15 +172,16 @@
     margin-top: 2px;
 }
 .alert-detail-card {
-    background: #0f172a;
-    border: 1px solid rgba(239,68,68,0.3);
+    background: var(--card);
+    border: 1px solid rgba(239,68,68,0.35);
     border-radius: 10px;
     padding: 18px 20px;
     transition: border-color 0.2s;
+    box-shadow: var(--shadow-sm);
 }
 .alert-detail-empty {
-    border-color: rgba(255,255,255,0.08);
-    color: #94a3b8;
+    border-color: var(--border);
+    color: var(--muted);
     text-align: center;
     padding: 22px;
     font-size: 12.5px;
@@ -193,15 +199,15 @@
     .alert-detail-grid { grid-template-columns: 1fr; }
 }
 .alert-meta-box {
-    background: rgba(15,23,42,0.75);
-    border: 1px solid rgba(255,255,255,0.07);
+    background: var(--card-2);
+    border: 1px solid var(--border);
     border-radius: 7px;
     padding: 10px 12px;
 }
 .alert-meta-label {
     font-size: 9.5px;
     font-weight: 700;
-    color: #64748b;
+    color: var(--muted);
     letter-spacing: 0.7px;
     text-transform: uppercase;
     margin-bottom: 4px;
@@ -209,18 +215,18 @@
 .alert-meta-val {
     font-size: 12px;
     font-weight: 600;
-    color: #f8fafc;
+    color: var(--navy);
     overflow-wrap: anywhere;
 }
 .alert-payload-box {
     margin-top: 12px;
-    background: rgba(2,6,23,0.75);
-    border: 1px solid rgba(255,255,255,0.08);
+    background: var(--input);
+    border: 1px solid var(--border);
     border-radius: 7px;
     padding: 12px 14px;
     font-family: var(--font-mono, monospace);
     font-size: 11.5px;
-    color: #fca5a5;
+    color: var(--red);
     line-height: 1.5;
     overflow-wrap: anywhere;
     word-break: break-word;
@@ -234,10 +240,10 @@
         <div class="threat-stat-box">
             <div class="threat-stat-val" id="stat-threat-points" style="color:var(--red)">0</div>
             <div class="threat-stat-label">OPEN CRITICAL ALERTS</div>
-            <div style="font-size:10px; color:#94a3b8; margin-top:4px" id="stat-critical-split">Websites: 0 • Assets: 0</div>
+            <div style="font-size:10px; color:var(--muted); margin-top:4px" id="stat-critical-split">Websites: 0 • Assets: 0</div>
         </div>
         <div class="threat-stat-box">
-            <div class="threat-stat-val" id="stat-affected-targets" style="color:var(--cyan)">0</div>
+            <div class="threat-stat-val" id="stat-affected-targets" style="color:var(--green-1)">0</div>
             <div class="threat-stat-label">AFFECTED TARGETS</div>
         </div>
         <div class="threat-stat-box">
@@ -255,13 +261,13 @@
         <div style="position:relative">
             <div id="threat-map-canvas"></div>
             <button type="button" onclick="resetThreatMapView()" title="Reset zoom to fit active critical alerts"
-                style="position:absolute; top:12px; right:12px; z-index:1000; background:rgba(15,23,42,0.92); border:1px solid rgba(56,189,248,0.45); color:#38bdf8; border-radius:6px; padding:6px 12px; font-size:11px; font-weight:700; cursor:pointer; backdrop-filter:blur(6px)">
+                style="position:absolute; top:12px; right:12px; z-index:1000; background:var(--card); border:1px solid var(--green-1); color:var(--green-1); border-radius:6px; padding:6px 12px; font-size:11px; font-weight:700; cursor:pointer; box-shadow:var(--shadow-sm);">
                 ↻ Fit All Alerts
             </button>
-            <div style="position:absolute; bottom:12px; left:12px; z-index:1000; background:rgba(15,23,42,0.92); border:1px solid rgba(255,255,255,0.12); border-radius:6px; padding:7px 12px; font-size:11px; display:flex; gap:14px; flex-wrap:wrap; backdrop-filter:blur(6px)">
+            <div style="position:absolute; bottom:12px; left:12px; z-index:1000; background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:7px 12px; font-size:11px; font-weight:600; display:flex; gap:14px; flex-wrap:wrap; box-shadow:var(--shadow-sm);">
                 <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:#ef4444; display:inline-block"></span> Critical (External Origin)</div>
                 <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:#f59e0b; display:inline-block"></span> Critical (Internal / Host Origin)</div>
-                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:#38bdf8; display:inline-block"></span> Selected Alert</div>
+                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:var(--green-1); display:inline-block"></span> Selected Alert</div>
             </div>
         </div>
 
@@ -269,8 +275,8 @@
         <div class="threat-feed-card">
             <div class="threat-feed-header">
                 <div style="display:flex; align-items:center; gap:8px; min-width:0">
-                    <span style="font-weight:700; font-size:12px; color:#f8fafc; letter-spacing:0.5px">LIVE THREAT & ORIGIN FEED</span>
-                    <span style="font-size:9px; font-weight:800; background:rgba(239,68,68,0.2); color:#f87171; border:1px solid rgba(239,68,68,0.4); padding:2px 6px; border-radius:4px">CRITICAL • OPEN</span>
+                    <span style="font-weight:700; font-size:12px; color:var(--navy); letter-spacing:0.5px">LIVE THREAT & ORIGIN FEED</span>
+                    <span style="font-size:9px; font-weight:800; background:var(--red-tint); color:var(--red); border:1px solid rgba(220,38,38,0.35); padding:2px 6px; border-radius:4px">CRITICAL • OPEN</span>
                 </div>
                 <span id="feed-live-indicator" style="font-size:10px; font-weight:700; color:var(--green); flex-shrink:0">● LIVE</span>
             </div>
@@ -511,7 +517,7 @@ function applyFeedFilter(rehighlight = true) {
 function renderFeedItemRow(pt) {
     const isActive = (pt.key === selectedAlertKey);
     const isWeb = (pt.source_category === 'web');
-    const badgeColor = isWeb ? '#38bdf8' : '#f59e0b';
+    const badgeColor = isWeb ? 'var(--green-1)' : 'var(--amber)';
     const sectionTag = isWeb ? 'WEBSITES' : 'ASSETS';
     const locName = formatLocationName(pt);
     const privHint = (pt.private_ip && pt.private_ip !== pt.ip) ? ` (${pt.private_ip})` : '';
@@ -519,16 +525,16 @@ function renderFeedItemRow(pt) {
         <div class="threat-feed-item ${isActive ? 'active' : ''}" data-alert-key="${escapeHtml(pt.key)}" onclick="selectCriticalAlert(this.getAttribute('data-alert-key'), { scrollFeed: false, zoomToMarker: true })">
             <div class="threat-feed-flag">${pt.flag || '🌐'}</div>
             <div style="flex:1; min-width:0">
-                <div style="font-weight:700; color:#f8fafc; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">${escapeHtml(pt.title)}</div>
-                <div style="color:#cbd5e1; font-size:10.5px; font-family:monospace; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">
-                    ${escapeHtml(pt.ip)}${escapeHtml(privHint)} <span style="color:#64748b">→</span> ${escapeHtml(pt.target_name)}
+                <div style="font-weight:700; color:var(--navy); white-space:nowrap; overflow:hidden; text-overflow:ellipsis">${escapeHtml(pt.title)}</div>
+                <div style="color:var(--text2); font-size:10.5px; font-family:monospace; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">
+                    ${escapeHtml(pt.ip)}${escapeHtml(privHint)} <span style="color:var(--muted)">→</span> ${escapeHtml(pt.target_name)}
                 </div>
-                <div style="color:#64748b; font-size:10px; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">
+                <div style="color:var(--muted); font-size:10px; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">
                     ${escapeHtml(locName)}${pt.last_seen ? ` · ${escapeHtml(pt.last_seen)}` : ''}${pt.occurrences > 1 ? ` · ×${pt.occurrences}` : ''}
                 </div>
             </div>
             <div style="text-align:right; flex-shrink:0; display:flex; flex-direction:column; align-items:flex-end; gap:4px">
-                <span style="font-size:9px; font-weight:800; color:#ef4444; background:rgba(239,68,68,0.16); padding:2px 6px; border-radius:4px; font-family:monospace">CRITICAL</span>
+                <span style="font-size:9px; font-weight:800; color:var(--red); background:var(--red-tint); padding:2px 6px; border-radius:4px; font-family:monospace">CRITICAL</span>
                 <span style="font-size:8.5px; font-weight:700; color:${badgeColor}; font-family:monospace">${sectionTag}</span>
             </div>
         </div>
@@ -546,22 +552,22 @@ function renderFeedList(items) {
     if (activeFeedScope === 'all' || activeFeedScope === 'web') {
         html += `
             <div id="feed-section-websites">
-                <div class="feed-section-header" style="color:#38bdf8">
+                <div class="feed-section-header" style="color:var(--green-1)">
                     <span>🌐 WEBSITES — CRITICAL ALERTS</span>
-                    <span style="background:rgba(56,189,248,0.15); padding:1px 7px; border-radius:10px">${webAlerts.length}</span>
+                    <span style="background:var(--tint); color:var(--green-1); padding:1px 7px; border-radius:10px">${webAlerts.length}</span>
                 </div>
-                ${webAlerts.length ? webAlerts.map(renderFeedItemRow).join('') : '<div style="padding:14px 16px; color:#64748b; font-size:11px">No open critical alerts for Websites.</div>'}
+                ${webAlerts.length ? webAlerts.map(renderFeedItemRow).join('') : '<div style="padding:14px 16px; color:var(--muted); font-size:11px">No open critical alerts for Websites.</div>'}
             </div>
         `;
     }
     if (activeFeedScope === 'all' || activeFeedScope === 'server') {
         html += `
             <div id="feed-section-assets">
-                <div class="feed-section-header" style="color:#f59e0b">
+                <div class="feed-section-header" style="color:var(--amber)">
                     <span>🖥️ ASSETS — CRITICAL ALERTS</span>
-                    <span style="background:rgba(245,158,11,0.15); padding:1px 7px; border-radius:10px">${assetAlerts.length}</span>
+                    <span style="background:var(--amber-tint); color:var(--amber); padding:1px 7px; border-radius:10px">${assetAlerts.length}</span>
                 </div>
-                ${assetAlerts.length ? assetAlerts.map(renderFeedItemRow).join('') : '<div style="padding:14px 16px; color:#64748b; font-size:11px">No open critical alerts for Assets.</div>'}
+                ${assetAlerts.length ? assetAlerts.map(renderFeedItemRow).join('') : '<div style="padding:14px 16px; color:var(--muted); font-size:11px">No open critical alerts for Assets.</div>'}
             </div>
         `;
     }
@@ -641,11 +647,11 @@ function renderSelectedAlertDetails(pt) {
         <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px">
             <div>
                 <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px">
-                    <span style="font-size:10px; font-weight:800; background:rgba(239,68,68,0.2); color:#f87171; border:1px solid rgba(239,68,68,0.45); padding:2px 8px; border-radius:4px">CRITICAL</span>
-                    <span style="font-size:10px; font-weight:700; background:rgba(56,189,248,0.12); color:#38bdf8; border:1px solid rgba(56,189,248,0.3); padding:2px 8px; border-radius:4px">${isWeb ? 'WEBSITES' : 'ASSETS'}</span>
-                    <span style="font-size:10px; font-weight:700; color:#94a3b8; font-family:monospace">${escapeHtml(pt.status)} • ${escapeHtml(pt.alert_type)}</span>
+                    <span style="font-size:10px; font-weight:800; background:var(--red-tint); color:var(--red); border:1px solid rgba(220,38,38,0.4); padding:2px 8px; border-radius:4px">CRITICAL</span>
+                    <span style="font-size:10px; font-weight:700; background:var(--tint); color:var(--green-1); border:1px solid var(--border); padding:2px 8px; border-radius:4px">${isWeb ? 'WEBSITES' : 'ASSETS'}</span>
+                    <span style="font-size:10px; font-weight:700; color:var(--muted); font-family:monospace">${escapeHtml(pt.status)} • ${escapeHtml(pt.alert_type)}</span>
                 </div>
-                <h3 style="margin:0; font-size:16px; font-weight:700; color:#f8fafc">${escapeHtml(pt.title)}</h3>
+                <h3 style="margin:0; font-size:16px; font-weight:700; color:var(--navy)">${escapeHtml(pt.title)}</h3>
             </div>
             <div style="display:flex; gap:8px; align-items:center">
                 <button type="button" class="btn btn-glass" style="font-size:11px; padding:6px 12px" onclick="resetThreatMapView()">↻ Reset Map Zoom</button>
@@ -657,34 +663,34 @@ function renderSelectedAlertDetails(pt) {
             <div class="alert-meta-box">
                 <div class="alert-meta-label">Origin IP &amp; Location</div>
                 <div class="alert-meta-val" style="font-family:monospace">${pt.flag || '🌐'} ${escapeHtml(pt.ip)}</div>
-                ${(pt.private_ip && pt.private_ip !== pt.ip) ? `<div style="font-size:10.5px; color:#94a3b8; font-family:monospace; margin-top:2px">Internal / VPN IP: ${escapeHtml(pt.private_ip)}</div>` : ''}
-                <div style="font-size:11px; color:#cbd5e1; margin-top:3px">Location: ${escapeHtml(geoText)}${pt.isp ? ` · ${escapeHtml(pt.isp)}` : ''}</div>
-                <div style="font-size:10px; color:#64748b; font-family:monospace; margin-top:2px">${(pt.lat !== null && pt.lat !== undefined && pt.lon !== null && pt.lon !== undefined) ? `${pt.lat}, ${pt.lon}` : 'Private / Un-geolocated Network'}</div>
+                ${(pt.private_ip && pt.private_ip !== pt.ip) ? `<div style="font-size:10.5px; color:var(--muted); font-family:monospace; margin-top:2px">Internal / VPN IP: ${escapeHtml(pt.private_ip)}</div>` : ''}
+                <div style="font-size:11px; color:var(--text2); margin-top:3px">Location: ${escapeHtml(geoText)}${pt.isp ? ` · ${escapeHtml(pt.isp)}` : ''}</div>
+                <div style="font-size:10px; color:var(--muted); font-family:monospace; margin-top:2px">${(pt.lat !== null && pt.lat !== undefined && pt.lon !== null && pt.lon !== undefined) ? `${pt.lat}, ${pt.lon}` : 'Private / Un-geolocated Network'}</div>
             </div>
 
             <div class="alert-meta-box">
                 <div class="alert-meta-label">Affected ${isWeb ? 'Website' : 'Asset'} &amp; Project</div>
                 <div class="alert-meta-val">${escapeHtml(pt.target_name)}</div>
-                <div style="font-size:11px; color:#94a3b8; margin-top:3px">${escapeHtml(pt.target_url || pt.node || '')}</div>
-                <div style="font-size:10px; color:#38bdf8; margin-top:2px">Project: ${escapeHtml(pt.project_name)}</div>
+                <div style="font-size:11px; color:var(--text2); margin-top:3px">${escapeHtml(pt.target_url || pt.node || '')}</div>
+                <div style="font-size:10px; color:var(--green-1); font-weight:600; margin-top:2px">Project: ${escapeHtml(pt.project_name)}</div>
             </div>
 
             <div class="alert-meta-box">
                 <div class="alert-meta-label">MITRE ATT&amp;CK / Identity</div>
                 <div class="alert-meta-val">${escapeHtml(pt.mitre || 'Active Critical Detection')}</div>
-                <div style="font-size:11px; color:#94a3b8; margin-top:3px">User / Actor: ${escapeHtml(pt.user_name || 'N/A')}</div>
+                <div style="font-size:11px; color:var(--text2); margin-top:3px">User / Actor: ${escapeHtml(pt.user_name || 'N/A')}</div>
             </div>
 
             <div class="alert-meta-box">
                 <div class="alert-meta-label">Timeline &amp; Occurrences</div>
                 <div class="alert-meta-val">${pt.occurrences || 1} event(s)</div>
-                <div style="font-size:11px; color:#94a3b8; margin-top:3px">Last seen: ${escapeHtml(pt.last_seen || 'N/A')}</div>
-                ${pt.first_seen ? `<div style="font-size:10px; color:#64748b; margin-top:2px">First seen: ${escapeHtml(pt.first_seen)}</div>` : ''}
+                <div style="font-size:11px; color:var(--text2); margin-top:3px">Last seen: ${escapeHtml(pt.last_seen || 'N/A')}</div>
+                ${pt.first_seen ? `<div style="font-size:10px; color:var(--muted); margin-top:2px">First seen: ${escapeHtml(pt.first_seen)}</div>` : ''}
             </div>
         </div>
 
         <div class="alert-payload-box">
-            <span style="color:#94a3b8; font-weight:700; text-transform:uppercase; font-size:10px; margin-right:6px">Evidence / Payload / Message:</span>
+            <span style="color:var(--muted); font-weight:700; text-transform:uppercase; font-size:10px; margin-right:6px">Evidence / Payload / Message:</span>
             ${escapeHtml(pt.message || pt.url_path || pt.title)}
         </div>
     `;
