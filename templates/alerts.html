@@ -6,20 +6,20 @@
 {% block extra_css %}
 <style>
     .inc-row-container {
-        border-radius: 6px;
+        border-radius: 8px;
         margin-bottom: 6px;
         overflow: hidden;
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        background: var(--bg2, #141720);
-        box-shadow: 0 2px 4px rgba(0,0,0,0.15);
+        border: 1px solid var(--border);
+        background: var(--card);
+        box-shadow: var(--shadow-sm);
         transition: border-color 0.15s ease, background 0.15s ease;
     }
     .inc-row-container:hover {
-        border-color: rgba(255, 255, 255, 0.18);
+        border-color: var(--border-bright);
     }
     .inc-row-container.selected {
-        border-color: rgba(56, 189, 248, 0.5) !important;
-        background: rgba(56, 189, 248, 0.05) !important;
+        border-color: var(--green-1) !important;
+        background: var(--tint) !important;
     }
     .inc-compact-row {
         display: flex;
@@ -51,8 +51,8 @@
         width: 7px;
         height: 7px;
         border-radius: 50%;
-        background: var(--cyan, #38bdf8);
-        box-shadow: 0 0 6px var(--cyan, #38bdf8);
+        background: var(--green-1, #1D63F0);
+        box-shadow: 0 0 6px var(--green-2, #4B8EFF);
         flex-shrink: 0;
     }
     .unread-dot.read-placeholder {
@@ -63,7 +63,7 @@
         width: 15px;
         height: 15px;
         cursor: pointer;
-        accent-color: var(--cyan, #38bdf8);
+        accent-color: var(--green-1, #1D63F0);
         flex-shrink: 0;
     }
 
@@ -91,8 +91,8 @@
     .inc-details-panel {
         display: none;
         padding: 16px 20px;
-        background: rgba(10, 14, 24, 0.7);
-        border-top: 1px solid rgba(255, 255, 255, 0.06);
+        background: var(--card-2);
+        border-top: 1px solid var(--border);
         font-size: 12.5px;
     }
     .inc-row-container.expanded .inc-details-panel {
@@ -681,39 +681,39 @@
         const isRead = inc.is_read === true;
         const sev = (inc.severity || 'info').toLowerCase();
         
-        let sevColor = '#38bdf8';
-        let sevBg = 'rgba(56,189,248,0.18)';
-        let sevFg = '#38bdf8';
+        let sevColor = 'var(--blue)';
+        let sevBg = 'var(--blue-tint)';
+        let sevFg = 'var(--blue)';
         let sevLabel = 'INFO';
         if (sev === 'critical') {
-            sevColor = '#ef4444';
-            sevBg = 'rgba(239,68,68,0.2)';
-            sevFg = '#f87171';
+            sevColor = 'var(--red)';
+            sevBg = 'var(--red-tint)';
+            sevFg = 'var(--red)';
             sevLabel = 'CRITICAL';
         } else if (sev === 'warning' || sev === 'warn' || sev === 'high' || sev === 'medium') {
-            sevColor = '#f59e0b';
-            sevBg = 'rgba(245,158,11,0.2)';
-            sevFg = '#fbbf24';
+            sevColor = 'var(--amber)';
+            sevBg = 'var(--amber-tint)';
+            sevFg = 'var(--amber)';
             sevLabel = 'WARNING';
         }
 
         const st = (inc.status || 'open').toLowerCase();
-        let stBg = 'rgba(56,189,248,0.15)';
-        let stFg = '#38bdf8';
+        let stBg = 'var(--blue-tint)';
+        let stFg = 'var(--blue)';
         if (st === 'open') {
-            stBg = 'rgba(239,68,68,0.15)';
-            stFg = '#f87171';
+            stBg = 'var(--red-tint)';
+            stFg = 'var(--red)';
         } else if (st === 'investigating') {
-            stBg = 'rgba(245,158,11,0.15)';
-            stFg = '#fbbf24';
+            stBg = 'var(--amber-tint)';
+            stFg = 'var(--amber)';
         } else if (st === 'closed' || st === 'resolved') {
-            stBg = 'rgba(34,197,94,0.15)';
-            stFg = '#4ade80';
+            stBg = 'var(--green-tint)';
+            stFg = 'var(--green)';
         }
 
         const occ = parseInt(inc.occurrences) || 1;
         const occBadge = occ > 1 
-            ? `<span class="badge" style="background:rgba(255,255,255,0.12); color:#e2e8f0; font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; font-family:var(--mono)" title="Deduplicated: Seen ${occ} times. First seen: ${inc.first_seen || 'N/A'}, Last seen: ${inc.last_seen || 'N/A'}">x${occ}</span>` 
+            ? `<span class="badge" style="background:var(--card-2); color:var(--navy); border:1px solid var(--border); font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; font-family:var(--mono)" title="Deduplicated: Seen ${occ} times. First seen: ${inc.first_seen || 'N/A'}, Last seen: ${inc.last_seen || 'N/A'}">x${occ}</span>` 
             : '';
 
         let ev = inc.evidence_data;
@@ -779,33 +779,33 @@
         let evBox = '';
         if (ev && Object.keys(ev).length > 0) {
             evBox = `
-            <div style="background:rgba(15,23,42,0.85); border:1px solid rgba(255,255,255,0.08); border-left:3px solid var(--cyan); border-radius:4px; padding:12px 14px; margin:12px 0; font-size:12px">
+            <div class="inc-evidence-box">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
-                    <span style="font-weight:700; color:var(--cyan); letter-spacing:0.5px; font-size:11px">
-                        EVIDENCE &amp; CORROBORATING SIGNALS <span style="color:#64748b; font-weight:normal; font-size:10px;">(Rule ${ev.rule_id || 'DET'} v${ev.rule_version || '2.4'})</span>
+                    <span style="font-weight:700; color:var(--green-1); letter-spacing:0.5px; font-size:11px">
+                        EVIDENCE &amp; CORROBORATING SIGNALS <span style="color:var(--muted); font-weight:normal; font-size:10px;">(Rule ${ev.rule_id || 'DET'} v${ev.rule_version || '2.4'})</span>
                     </span>
                     <div style="display:flex; gap:8px; align-items:center;">
-                        ${ev.event_ids && ev.event_ids.length ? `<span class="badge" style="font-size:9.5px; background:rgba(255,255,255,0.08); color:#cbd5e1;">Evt: #${ev.event_ids.join(', #')}</span>` : ''}
-                        ${ev.network_zone ? `<span style="font-size:11px; color:var(--text3)">Zone: <b style="color:${ev.network_zone === 'INTERNAL' ? 'var(--green)' : 'var(--red)'}">${ev.network_zone}</b></span>` : ''}
+                        ${ev.event_ids && ev.event_ids.length ? `<span class="badge" style="font-size:9.5px; background:var(--card-2); color:var(--navy); border:1px solid var(--border);">Evt: #${ev.event_ids.join(', #')}</span>` : ''}
+                        ${ev.network_zone ? `<span style="font-size:11px; color:var(--muted)">Zone: <b style="color:${ev.network_zone === 'INTERNAL' ? 'var(--green)' : 'var(--red)'}">${ev.network_zone}</b></span>` : ''}
                     </div>
                 </div>
 
                 <!-- Actor & Audit Command Attribution Block -->
                 ${(ev.login_user || ev.command || ev.target_service || ev.attribution_badge || ev.public_ip || ev.source_ip || inc.server_public_ip) ? `
-                    <div style="margin-bottom:6px; font-size:11.5px; background:rgba(0,0,0,0.3); padding:6px 9px; border-radius:4px; display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+                    <div class="inc-attr-bar">
                         ${ev.attribution_status === 'unattributed' || (ev.attribution_badge && ev.attribution_badge.includes('No interactive session'))
-                            ? `<span class="badge" style="background:rgba(245,158,11,0.15); border:1px solid rgba(245,158,11,0.35); color:#fbbf24; font-size:10.5px; padding:2px 7px; border-radius:4px;">${escapeHtml(ev.attribution_badge || 'No interactive session found — possible crash/OOM')}</span>`
+                            ? `<span class="badge" style="background:var(--amber-tint); border:1px solid var(--amber); color:var(--amber); font-size:10.5px; padding:2px 7px; border-radius:4px;">${escapeHtml(ev.attribution_badge || 'No interactive session found — possible crash/OOM')}</span>`
                             : `
-                                ${ev.login_user ? `<span><b>Login User:</b> <code style="color:#38bdf8">${escapeHtml(ev.login_user)}</code></span>` : ''}
-                                ${ev.effective_user ? `<span><b>Effective User:</b> <code style="color:#cbd5e1">${escapeHtml(ev.effective_user)}</code></span>` : ''}
+                                ${ev.login_user ? `<span><b>Login User:</b> <code class="inc-code-blue">${escapeHtml(ev.login_user)}</code></span>` : ''}
+                                ${ev.effective_user ? `<span><b>Effective User:</b> <code style="color:var(--navy)">${escapeHtml(ev.effective_user)}</code></span>` : ''}
                                 ${ev.auid ? `<span><b>AUID:</b> <code>${escapeHtml(String(ev.auid))}</code></span>` : ''}
-                                ${(ev.public_ip || inc.server_public_ip) ? `<span><b>Public IP:</b> <code style="color:#4ade80">${escapeHtml(ev.public_ip || inc.server_public_ip)}</code></span>` : ''}
-                                ${(ev.private_ip || (ev.source_ip && ev.source_ip !== (ev.public_ip || inc.server_public_ip))) ? `<span><b>Internal/VPN IP:</b> <code style="color:#fbbf24">${escapeHtml(ev.private_ip || ev.source_ip)}</code></span>` : ''}
-                                ${ev.command ? `<span><b>Command:</b> <code style="color:#f87171">${escapeHtml(ev.command)}</code></span>` : ''}
-                                ${ev.target_service ? `<span><b>Target:</b> <code style="color:#38bdf8">${escapeHtml(ev.target_service)}</code></span>` : ''}
-                                ${ev.target_instance_path ? `<span><b>Path:</b> <code style="color:#fbbf24">${escapeHtml(ev.target_instance_path)}</code></span>` : ''}
-                                ${(ev.target_ports && ev.target_ports.length) ? `<span><b>Port:</b> <code style="color:#38bdf8">${escapeHtml(ev.target_ports.join(', '))}</code></span>` : ''}
-                                ${ev.target_user ? `<span><b>Owner:</b> <code style="color:#cbd5e1">${escapeHtml(ev.target_user)}</code></span>` : ''}
+                                ${(ev.public_ip || inc.server_public_ip) ? `<span><b>Public IP:</b> <code class="inc-code-green">${escapeHtml(ev.public_ip || inc.server_public_ip)}</code></span>` : ''}
+                                ${(ev.private_ip || (ev.source_ip && ev.source_ip !== (ev.public_ip || inc.server_public_ip))) ? `<span><b>Internal/VPN IP:</b> <code class="inc-code-amber">${escapeHtml(ev.private_ip || ev.source_ip)}</code></span>` : ''}
+                                ${ev.command ? `<span><b>Command:</b> <code class="inc-code-red">${escapeHtml(ev.command)}</code></span>` : ''}
+                                ${ev.target_service ? `<span><b>Target:</b> <code class="inc-code-blue">${escapeHtml(ev.target_service)}</code></span>` : ''}
+                                ${ev.target_instance_path ? `<span><b>Path:</b> <code class="inc-code-amber">${escapeHtml(ev.target_instance_path)}</code></span>` : ''}
+                                ${(ev.target_ports && ev.target_ports.length) ? `<span><b>Port:</b> <code class="inc-code-blue">${escapeHtml(ev.target_ports.join(', '))}</code></span>` : ''}
+                                ${ev.target_user ? `<span><b>Owner:</b> <code style="color:var(--navy)">${escapeHtml(ev.target_user)}</code></span>` : ''}
                             `
                         }
                     </div>
@@ -813,8 +813,8 @@
 
                 <!-- Process & Owning user info (especially for unexpected ports) -->
                 ${(ev.process_name || ev.owning_process || ev.process) ? `
-                    <div style="margin-bottom:6px; font-size:11.5px; background:rgba(0,0,0,0.3); padding:5px 8px; border-radius:4px">
-                        <b>Owning Process:</b> <code style="color:#38bdf8">${escapeHtml(ev.process_name || ev.owning_process || ev.process)}</code> 
+                    <div class="inc-attr-bar">
+                        <b>Owning Process:</b> <code class="inc-code-blue">${escapeHtml(ev.process_name || ev.owning_process || ev.process)}</code> 
                         ${ev.process_pid || ev.pid ? `(PID: <code>${ev.process_pid || ev.pid}</code>)` : ''} 
                         ${ev.process_user || ev.user ? `User: <code>${escapeHtml(ev.process_user || ev.user)}</code>` : ''}
                         ${ev.listening_address || ev.bind_address ? `| Address: <code>${escapeHtml(ev.listening_address || ev.bind_address)}</code>` : ''}
@@ -822,22 +822,22 @@
                 ` : ''}
 
                 ${(ev.merged_events && ev.merged_events.length > 1) ? `
-                    <div style="margin-bottom:6px; font-size:11px; background:rgba(56,189,248,0.06); border:1px solid rgba(56,189,248,0.2); padding:5px 8px; border-radius:4px; color:#cbd5e1;">
+                    <div style="margin-bottom:6px; font-size:11px; background:var(--tint); border:1px solid var(--border); padding:6px 9px; border-radius:4px; color:var(--text);">
                         <b>Correlated Signals (${ev.merged_events.length} merged events${ev.time_delta_seconds !== undefined ? `, &Delta;t=${ev.time_delta_seconds}s` : ''}):</b>
-                        ${ev.merged_events.map(me => `<div style="margin-top:2px; font-family:var(--mono); font-size:10.5px; color:#94a3b8;">&bull; [${escapeHtml(me.source || me.alert_type || 'signal')}] ${escapeHtml(me.title || me.description || '')}</div>`).join('')}
+                        ${ev.merged_events.map(me => `<div style="margin-top:2px; font-family:var(--mono); font-size:10.5px; color:var(--muted);">&bull; [${escapeHtml(me.source || me.alert_type || 'signal')}] ${escapeHtml(me.title || me.description || '')}</div>`).join('')}
                     </div>
                 ` : ''}
 
                 <div style="color:var(--text); margin-bottom:4px"><b>Why it fired:</b> ${escapeHtml(ev.why_it_fired || inc.description || inc.title)}</div>
-                ${ev.matched_value ? `<div style="font-size:11px; color:#38bdf8; margin:3px 0;"><b>Matched vs Threshold:</b> Observed: <code style="color:#f8fafc; background:rgba(255,255,255,0.08); padding:1px 4px; border-radius:3px;">${escapeHtml(ev.matched_value)}</code> | Threshold: <code style="color:#94a3b8; background:rgba(255,255,255,0.08); padding:1px 4px; border-radius:3px;">${escapeHtml(ev.threshold_value || 'Strict Match')}</code></div>` : ''}
-                ${ev.raw_log_redacted ? `<div style="font-size:10.5px; font-family:var(--mono); color:#94a3b8; background:rgba(0,0,0,0.4); padding:6px 8px; border-radius:3px; margin:4px 0; overflow-x:auto;"><b>Raw Log:</b> ${escapeHtml(ev.raw_log_redacted)}</div>` : ''}
+                ${ev.matched_value ? `<div style="font-size:11px; color:var(--green-1); margin:3px 0;"><b>Matched vs Threshold:</b> Observed: <code style="color:var(--navy); background:var(--card-2); border:1px solid var(--border); padding:1px 4px; border-radius:3px;">${escapeHtml(ev.matched_value)}</code> | Threshold: <code style="color:var(--muted); background:var(--card-2); border:1px solid var(--border); padding:1px 4px; border-radius:3px;">${escapeHtml(ev.threshold_value || 'Strict Match')}</code></div>` : ''}
+                ${ev.raw_log_redacted ? `<div class="inc-raw-log"><b>Raw Log:</b> ${escapeHtml(ev.raw_log_redacted)}</div>` : ''}
                 ${ev.false_positive_indicators ? `<div style="font-size:11.5px; color:var(--amber); margin-top:4px"><b>Potential False Positive:</b> ${escapeHtml(ev.false_positive_indicators)}</div>` : ''}
                 ${ev.recommended_action ? `<div style="font-size:11.5px; color:var(--text2); margin-top:3px"><b>Recommended Action:</b> ${escapeHtml(ev.recommended_action)}</div>` : ''}
             </div>`;
         }
 
         const closedInfo = (st === 'closed' || st === 'resolved') ? `
-            <div style="margin-top:8px; font-size:11.5px; color:var(--text3); background:rgba(34,197,94,0.08); border-left:3px solid var(--green); padding:6px 10px; border-radius:3px">
+            <div style="margin-top:8px; font-size:11.5px; color:var(--text2); background:var(--green-tint); border-left:3px solid var(--green); padding:6px 10px; border-radius:3px">
                 <b>Closed By:</b> ${escapeHtml(inc.closed_by || 'system')} 
                 ${inc.closed_at ? `on ${new Date(inc.closed_at).toLocaleString()}` : ''}
                 ${inc.closed_note ? ` &mdash; <i>"${escapeHtml(inc.closed_note)}"</i>` : ''}
@@ -849,7 +849,7 @@
         <div>
             <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:10px; gap:16px;">
                 <div style="flex:1; min-width:0;">
-                    <h4 style="font-size:15px; font-weight:700; color:var(--text); margin:0 0 4px 0; line-height:1.35;">${escapeHtml(inc.title || 'Security Incident')}</h4>
+                    <h4 style="font-size:15px; font-weight:700; color:var(--navy); margin:0 0 4px 0; line-height:1.35;">${escapeHtml(inc.title || 'Security Incident')}</h4>
                     <p style="font-size:13px; color:var(--text2); line-height:1.5; margin:0">${escapeHtml(inc.description || 'No description provided')}</p>
                 </div>
                 <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; flex-shrink:0;">
@@ -857,8 +857,8 @@
                         ${inc.is_read ? 'Mark as Unread' : 'Mark as Read'}
                     </button>
                     ${(st === 'closed' || st === 'resolved') 
-                        ? `<button class="btn btn-glass" onclick="reopenSingle(${inc.id})" style="font-size:11px; padding:4px 8px; color:var(--cyan)">↺ Reopen</button>`
-                        : `<button class="btn btn-glass" onclick="openCloseModalSingle(${inc.id})" style="font-size:11px; padding:4px 8px; color:#f87171">✕ Close</button>`
+                        ? `<button class="btn btn-glass" onclick="reopenSingle(${inc.id})" style="font-size:11px; padding:4px 8px; color:var(--green-1)">↺ Reopen</button>`
+                        : `<button class="btn btn-glass" onclick="openCloseModalSingle(${inc.id})" style="font-size:11px; padding:4px 8px; color:var(--red)">✕ Close</button>`
                     }
                     <button class="btn btn-glass" onclick="submitVerdict('incident', ${inc.id}, 'true_positive', '${safeTitle}')" style="font-size:11px; padding:4px 8px; color:var(--green)" title="Confirm True Positive">✓ True Pos</button>
                     <button class="btn btn-glass" onclick="promptFalsePositive('incident', ${inc.id}, '${safeTitle}')" style="font-size:11px; padding:4px 8px; color:var(--amber)" title="Mark as False Positive">✕ False Pos</button>
@@ -868,9 +868,9 @@
 
             ${evBox}
             ${closedInfo}
-            <div style="display:flex; gap:20px; flex-wrap:wrap; font-size:11.5px; color:var(--text3); margin-top:10px; border-top:1px solid rgba(255,255,255,0.06); padding-top:8px">
-                <span>Target: <b style="color:var(--text)">${escapeHtml(inc.hostname || 'Unknown')}</b></span>
-                ${(ev && (ev.public_ip || inc.server_public_ip)) ? `<span>Public IP: <b style="color:#4ade80; font-family:var(--mono)">${escapeHtml((ev && ev.public_ip) || inc.server_public_ip)}</b></span>` : ''}
+            <div style="display:flex; gap:20px; flex-wrap:wrap; font-size:11.5px; color:var(--muted); margin-top:10px; border-top:1px solid var(--border); padding-top:8px">
+                <span>Target: <b style="color:var(--navy)">${escapeHtml(inc.hostname || 'Unknown')}</b></span>
+                ${(ev && (ev.public_ip || inc.server_public_ip)) ? `<span>Public IP: <b class="inc-code-green" style="font-family:var(--mono)">${escapeHtml((ev && ev.public_ip) || inc.server_public_ip)}</b></span>` : ''}
                 ${(inc.server_ip || (ev && ev.private_ip)) ? `<span>Asset / VPN IP: <b style="color:var(--text); font-family:var(--mono)">${escapeHtml((ev && ev.private_ip) || inc.server_ip)}</b></span>` : ''}
                 <span>Assigned: <b style="color:var(--text)">${escapeHtml(inc.assigned_to || 'Unassigned')}</b></span>
                 ${occ > 1 ? `<span>Occurrences: <b style="color:var(--cyan)">${occ}</b></span>` : ''}

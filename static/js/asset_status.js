@@ -369,7 +369,7 @@ function renderCompactAssetCard(s, opts = {}) {
     const isWin = osLow.includes('windows');
 
     let typeLabel = 'LINUX SERVER';
-    let nodeIcon = renderSpAssetChassisIcon('#60a5fa');
+    let nodeIcon = renderSpAssetChassisIcon('#1D63F0');
     if (isDb) {
         typeLabel = 'DATABASE';
         nodeIcon = renderSpDatabaseIcon('#a78bfa');
