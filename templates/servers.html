@@ -2741,35 +2741,35 @@ function renderModalIncidentsList(rawAlerts, srv, filterSev) {
         const isHigh = sev === 'high';
         const isMed = sev === 'warning' || sev === 'medium';
 
-        let sevColor = '#38bdf8';
-        let sevBg = 'rgba(56, 189, 248, 0.15)';
-        let sevFg = '#38bdf8';
+        let sevColor = 'var(--blue)';
+        let sevBg = 'var(--blue-tint)';
+        let sevFg = 'var(--blue)';
         let sevLabel = 'INFO';
 
         if (isCrit) {
-            sevColor = '#ef4444';
-            sevBg = 'rgba(239, 68, 68, 0.2)';
-            sevFg = '#f87171';
+            sevColor = 'var(--red)';
+            sevBg = 'var(--red-tint)';
+            sevFg = 'var(--red)';
             sevLabel = 'CRITICAL';
         } else if (isHigh || isMed) {
-            sevColor = '#f59e0b';
-            sevBg = 'rgba(245, 158, 11, 0.2)';
-            sevFg = '#fbbf24';
+            sevColor = 'var(--amber)';
+            sevBg = 'var(--amber-tint)';
+            sevFg = 'var(--amber)';
             sevLabel = 'WARNING';
         }
 
         const st = (inc.status || (inc.is_resolved ? 'closed' : 'open')).toLowerCase();
         const isClosed = st === 'closed' || st === 'resolved';
-        let stBg = 'rgba(239, 68, 68, 0.15)';
-        let stFg = '#f87171';
+        let stBg = 'var(--red-tint)';
+        let stFg = 'var(--red)';
         if (isClosed) {
-            stBg = 'rgba(16, 185, 129, 0.15)';
-            stFg = '#34d399';
+            stBg = 'var(--green-tint)';
+            stFg = 'var(--green)';
         }
 
         const isRead = inc.is_read === true;
         const occ = parseInt(inc.occurrences) || 1;
-        const occBadge = occ > 1 ? `<span class="badge" style="background:rgba(255,255,255,0.12); color:#e2e8f0; font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; font-family:var(--font-mono, monospace)" title="Deduplicated: Seen ${occ} times">x${occ}</span>` : '';
+        const occBadge = occ > 1 ? `<span class="badge" style="background:var(--card-2); color:var(--navy); border:1px solid var(--border); font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; font-family:var(--font-mono, monospace)" title="Deduplicated: Seen ${occ} times">x${occ}</span>` : '';
 
         const fullDate = inc.created_at ? new Date(inc.created_at).toLocaleString() : 'recently';
         const relTime = formatModalRelativeTime(inc.last_seen || inc.created_at);
@@ -2797,7 +2797,7 @@ function renderModalIncidentsList(rawAlerts, srv, filterSev) {
                 <span class="badge" style="background:${stBg}; color:${stFg}; font-size:10px; font-weight:600; padding:2px 6px; border-radius:4px">${st.toUpperCase()}</span>
                 ${occBadge}
 
-                <span style="font-size:11px; color:var(--text3); font-family:var(--mono, monospace); flex-shrink:0">#INC-${inc.id}</span>
+                <span style="font-size:11px; color:var(--muted); font-family:var(--mono, monospace); flex-shrink:0">#INC-${inc.id}</span>
                 
                 <div class="inc-title-col" title="${escapeHtml(tooltipText)}">
                     <span class="${titleClass}">${escapeHtml(titleText)}</span>
@@ -2808,11 +2808,11 @@ function renderModalIncidentsList(rawAlerts, srv, filterSev) {
                     🖥️ ${incTarget}
                 </span>
 
-                <span style="font-size:11px; color:var(--text3); white-space:nowrap; max-width:100px; overflow:hidden; text-overflow:ellipsis; flex-shrink:0" title="Assigned: ${assigned}">
+                <span style="font-size:11px; color:var(--muted); white-space:nowrap; max-width:100px; overflow:hidden; text-overflow:ellipsis; flex-shrink:0" title="Assigned: ${assigned}">
                     👤 ${assigned}
                 </span>
 
-                <span style="font-size:11px; color:var(--text3); font-family:var(--mono, monospace); white-space:nowrap; flex-shrink:0" title="Logged: ${fullDate}">
+                <span style="font-size:11px; color:var(--muted); font-family:var(--mono, monospace); white-space:nowrap; flex-shrink:0" title="Logged: ${fullDate}">
                     ${relTime}
                 </span>
 
@@ -2840,15 +2840,15 @@ function renderModalIncidentDetails(inc, ev, targetName, fullDate) {
     let evBox = '';
     if (ev && Object.keys(ev).length > 0) {
         evBox = `
-        <div style="background:rgba(15,23,42,0.85); border:1px solid rgba(255,255,255,0.08); border-left:3px solid var(--cyan); border-radius:4px; padding:12px 14px; margin:10px 0; font-size:12px">
+        <div class="inc-evidence-box">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
-                <span style="font-weight:700; color:var(--cyan); letter-spacing:0.5px; font-size:11px">
-                    EVIDENCE &amp; CORROBORATING SIGNALS <span style="color:#64748b; font-weight:normal; font-size:10px;">(Rule ${ev.rule_id || 'DET-NET-010'})</span>
+                <span style="font-weight:700; color:var(--green-1); letter-spacing:0.5px; font-size:11px">
+                    EVIDENCE &amp; CORROBORATING SIGNALS <span style="color:var(--muted); font-weight:normal; font-size:10px;">(Rule ${ev.rule_id || 'DET-NET-010'})</span>
                 </span>
             </div>
             ${(ev.process_name || ev.owning_process) ? `
-                <div style="margin-bottom:6px; font-size:11.5px; background:rgba(0,0,0,0.3); padding:5px 8px; border-radius:4px">
-                    <b>Owning Process:</b> <code style="color:#38bdf8">${escapeHtml(ev.process_name || ev.owning_process)}</code> ${ev.process_pid ? `(PID: <code>${ev.process_pid}</code>)` : ''} ${ev.listening_address ? `| Address: <code>${escapeHtml(ev.listening_address)}</code>` : ''}
+                <div class="inc-attr-bar">
+                    <b>Owning Process:</b> <code class="inc-code-blue">${escapeHtml(ev.process_name || ev.owning_process)}</code> ${ev.process_pid ? `(PID: <code>${ev.process_pid}</code>)` : ''} ${ev.listening_address ? `| Address: <code>${escapeHtml(ev.listening_address)}</code>` : ''}
                 </div>
             ` : ''}
             <div style="color:var(--text); margin-bottom:4px">
@@ -2863,22 +2863,22 @@ function renderModalIncidentDetails(inc, ev, targetName, fullDate) {
     <div style="margin-bottom:10px;">
         <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:10px; gap:16px;">
             <div style="flex:1; min-width:0;">
-                <div style="font-size:15px; font-weight:700; color:var(--text); margin-bottom:4px; line-height:1.35;">${escapeHtml(titleText)}</div>
+                <div style="font-size:15px; font-weight:700; color:var(--navy); margin-bottom:4px; line-height:1.35;">${escapeHtml(titleText)}</div>
                 <div style="font-size:12.5px; color:var(--text2); line-height:1.5;">${escapeHtml(descText)}</div>
-                ${occ > 1 ? `<div style="font-size:11px; color:#38bdf8; margin-top:6px; font-weight:600;">🔄 Aggregated: Occurred ${occ} times between ${inc.first_seen ? new Date(inc.first_seen).toLocaleTimeString() : 'start'} and ${inc.last_seen ? new Date(inc.last_seen).toLocaleTimeString() : 'now'}</div>` : ''}
+                ${occ > 1 ? `<div style="font-size:11px; color:var(--green-1); margin-top:6px; font-weight:600;">🔄 Aggregated: Occurred ${occ} times between ${inc.first_seen ? new Date(inc.first_seen).toLocaleTimeString() : 'start'} and ${inc.last_seen ? new Date(inc.last_seen).toLocaleTimeString() : 'now'}</div>` : ''}
             </div>
             <div style="display:flex; gap:6px; flex-wrap:wrap; flex-shrink:0;">
                 ${!isClosed ? `
-                    <button class="btn btn-glass" onclick="resolveModalSingleAlert(${inc.id})" style="font-size:11px; padding:4px 10px; color:#34d399; border-color:rgba(52,211,153,0.4)">✓ Mark Closed</button>
-                    <button class="btn btn-glass" onclick="triageModalSingleAlert(${inc.id}, 'false_positive')" style="font-size:11px; padding:4px 10px; color:#94a3b8; border-color:rgba(148,163,184,0.3)">False Positive</button>
-                    <button class="btn btn-glass" onclick="triageModalSingleAlert(${inc.id}, 'true_positive')" style="font-size:11px; padding:4px 10px; color:#f87171; border-color:rgba(239,68,68,0.4)">True Positive</button>
+                    <button class="btn btn-glass" onclick="resolveModalSingleAlert(${inc.id})" style="font-size:11px; padding:4px 10px; color:var(--green); border-color:var(--green)">✓ Mark Closed</button>
+                    <button class="btn btn-glass" onclick="triageModalSingleAlert(${inc.id}, 'false_positive')" style="font-size:11px; padding:4px 10px; color:var(--muted); border-color:var(--border2)">False Positive</button>
+                    <button class="btn btn-glass" onclick="triageModalSingleAlert(${inc.id}, 'true_positive')" style="font-size:11px; padding:4px 10px; color:var(--red); border-color:var(--red)">True Positive</button>
                 ` : `
-                    <button class="btn btn-glass" onclick="reopenModalAlert(${inc.id})" style="font-size:11px; padding:4px 10px; color:var(--cyan); border-color:rgba(56,189,248,0.4)">Reopen</button>
+                    <button class="btn btn-glass" onclick="reopenModalAlert(${inc.id})" style="font-size:11px; padding:4px 10px; color:var(--green-1); border-color:var(--green-1)">Reopen</button>
                 `}
             </div>
         </div>
         ${evBox}
-        <div style="display:flex; gap:20px; font-size:11.5px; color:var(--text3); border-top:1px solid rgba(255,255,255,0.06); padding-top:8px; margin-bottom:8px;">
+        <div style="display:flex; gap:20px; font-size:11.5px; color:var(--muted); border-top:1px solid var(--border); padding-top:8px; margin-bottom:8px;">
             <span>Assigned: <strong style="color:var(--text2)">${escapeHtml(inc.assigned_to || 'Unassigned')}</strong></span>
             <span>Target: <strong style="color:var(--text2)">${targetName}</strong></span>
             <span>Logged: <span style="font-family:var(--mono, monospace)">${fullDate}</span></span>

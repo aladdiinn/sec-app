@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>{% block title %}BSmart SOC{% endblock %} — SOC Command Center</title>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Nunito+Sans:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet"/>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23114577'><path d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/></svg>" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%230B4CE0'><path d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/></svg>" />
     <link rel="stylesheet" href="/static/css/main.css?v=2" />
     <!-- Theme init: run before paint to prevent flash -->
     <script>
@@ -19,8 +19,8 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     {% block extra_css %}{% endblock %}
-    <script src="/static/js/asset_status.js?v=2.8"></script>
-    <link rel="stylesheet" href="/static/css/theme.css?v=13" />
+    <script src="/static/js/asset_status.js?v=2.9"></script>
+    <link rel="stylesheet" href="/static/css/theme.css?v=14" />
     <style>
         /* Sidebar Navigation Dividers */
         .sb-divider {
@@ -38,41 +38,41 @@
             <!-- Brand -->
             <a href="/dashboard" onclick="goToMainDashboard(event)" class="sb-brand" style="justify-content: space-between; text-decoration: none; cursor: pointer; color: inherit; display: flex;" title="Go to Main Dashboard">
                   <div style="display:flex; align-items:center; gap:9px;">
-                      <div style="display:flex; align-items:center; justify-content:center; width:38px; height:38px; border:1px solid rgba(29,120,216,0.35); border-radius:8px; background:rgba(29,120,216,0.08); margin-right:4px;">
+                      <div style="display:flex; align-items:center; justify-content:center; width:38px; height:38px; border:1px solid rgba(21,87,236,0.42); border-radius:8px; background:rgba(21,87,236,0.10); margin-right:4px;">
           <div style="width:30px; height:30px; display:flex; align-items:center; justify-content:center;">
             <svg viewBox="0 0 100 100" style="width: 100%; height: 100%;">
     <defs>
         <linearGradient id="padlockGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stop-color="#38bdf8" />
-            <stop offset="100%" stop-color="#1d78d8" />
+            <stop offset="0%" stop-color="#3B82F6" />
+            <stop offset="100%" stop-color="#093BC2" />
         </linearGradient>
     </defs>
-    <circle cx="50" cy="50" r="44" fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="8 4 2 4 12 4" stroke-linecap="round" stroke-opacity="0.55">
+    <circle cx="50" cy="50" r="44" fill="none" stroke="#246BFD" stroke-width="1.5" stroke-dasharray="8 4 2 4 12 4" stroke-linecap="round" stroke-opacity="0.65">
         <animateTransform attributeName="transform" type="rotate" from="0 50 50" to="360 50 50" dur="20s" repeatCount="indefinite" />
     </circle>
-    <circle cx="50" cy="50" r="37" fill="none" stroke="#1d78d8" stroke-width="0.9" stroke-opacity="0.45"></circle>
-    <circle cx="50" cy="50" r="31" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-dasharray="20 10 40 10" stroke-linecap="round" stroke-opacity="0.8">
+    <circle cx="50" cy="50" r="37" fill="none" stroke="#0B4CE0" stroke-width="0.95" stroke-opacity="0.50"></circle>
+    <circle cx="50" cy="50" r="31" fill="none" stroke="#246BFD" stroke-width="2.2" stroke-dasharray="20 10 40 10" stroke-linecap="round" stroke-opacity="0.85">
         <animateTransform attributeName="transform" type="rotate" from="360 50 50" to="0 50 50" dur="15s" repeatCount="indefinite" />
     </circle>
-    <circle cx="50" cy="13" r="2" fill="#38bdf8"><animate attributeName="opacity" values="0.2;1;0.2" dur="3s" repeatCount="indefinite"/></circle>
-    <circle cx="87" cy="50" r="2" fill="#38bdf8"><animate attributeName="opacity" values="0.2;1;0.2" dur="4s" repeatCount="indefinite"/></circle>
-    <circle cx="13" cy="50" r="2" fill="#38bdf8"><animate attributeName="opacity" values="0.2;1;0.2" dur="5s" repeatCount="indefinite"/></circle>
+    <circle cx="50" cy="13" r="2.2" fill="#4B8EFF"><animate attributeName="opacity" values="0.2;1;0.2" dur="3s" repeatCount="indefinite"/></circle>
+    <circle cx="87" cy="50" r="2.2" fill="#4B8EFF"><animate attributeName="opacity" values="0.2;1;0.2" dur="4s" repeatCount="indefinite"/></circle>
+    <circle cx="13" cy="50" r="2.2" fill="#4B8EFF"><animate attributeName="opacity" values="0.2;1;0.2" dur="5s" repeatCount="indefinite"/></circle>
     <path d="M37 45 V 36 A 13 13 0 0 1 63 36 V 45" fill="none" stroke="url(#padlockGrad)" stroke-width="7" stroke-linecap="round"></path>
     <rect x="27" y="44" width="46" height="34" rx="7" ry="7" fill="url(#padlockGrad)"></rect>
-    <circle cx="50" cy="55" r="4.5" fill="var(--bg, #17191d)"></circle>
-    <path d="M48 57 L46 66 L54 66 L52 57 Z" fill="var(--bg, #17191d)"></path>
+    <circle cx="50" cy="55" r="4.5" fill="var(--bg, #14171D)"></circle>
+    <path d="M48 57 L46 66 L54 66 L52 57 Z" fill="var(--bg, #14171D)"></path>
 </svg>
           </div>
       </div>
       <div style="display:flex; flex-direction:column; justify-content:center; line-height:1.05;">
           <div style="font-family:var(--font-sans); font-size:16px; font-weight:800; letter-spacing:-0.02em;">
-              <span style="color:#1D78D8;">B</span><span style="color:var(--navy);">Smart</span>
+              <span style="color:var(--royal-b, #0B4CE0);">B</span><span style="color:var(--navy);">Smart</span>
           </div>
-          <div style="font-family:var(--font-sans); font-size:10px; font-weight:700; color:#38BDF8; letter-spacing:1.1px; margin-top:2px;">
+          <div style="font-family:var(--font-sans); font-size:10px; font-weight:700; color:var(--green-2, #1D63F0); letter-spacing:1.1px; margin-top:2px;">
               SOC
           </div>
           <div style="font-family:var(--font-sans); font-size:7.5px; font-weight:600; color:var(--muted); letter-spacing:0.35px; margin-top:4px; white-space:normal; line-height:1.25;">
-              BY BCITS SMARTER SOLUTIONS <span id="sb-app-version" style="font-family:var(--font-mono); font-weight:700; color:#4AA8E8; margin-left:2px;">v2.1.8</span>
+              BY BCITS SMARTER SOLUTIONS <span id="sb-app-version" style="font-family:var(--font-mono); font-weight:700; color:var(--green-1); margin-left:2px;">v2.1.8</span>
             </div>
         </div>
                     </div>
@@ -174,7 +174,7 @@
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
                         <span>SERVER APPROVALS</span>
                     </div>
-                    <span id="pending-approvals-badge" class="badge" style="display:none; background:var(--cyan); color:#000; font-size:9.5px; font-weight:800; padding:1px 6px; border-radius:10px;">0</span>
+                    <span id="pending-approvals-badge" class="badge" style="display:none; background:var(--green-1); color:#fff; font-size:9.5px; font-weight:800; padding:1px 6px; border-radius:10px;">0</span>
                 </a>
                 {% endif %}
 
@@ -303,21 +303,21 @@
 
     <!-- Global Setup Script Modal -->
     <div id="global-setup-modal-overlay" onclick="closeSetupScriptModal()" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.85); z-index:9998; backdrop-filter:blur(6px)"></div>
-    <div id="global-setup-modal" class="glass" style="display:none; position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); padding:30px; border-radius:12px; z-index:9999; width:640px; max-width:92vw; border:1px solid var(--cyan); box-shadow:0 0 50px rgba(0,212,255,0.25)">
+    <div id="global-setup-modal" class="glass" style="display:none; position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); padding:30px; border-radius:12px; z-index:9999; width:640px; max-width:92vw; border:1px solid var(--green-1); box-shadow:0 20px 50px rgba(15,23,42,0.35)">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; border-bottom:1px solid var(--border); padding-bottom:12px">
             <div style="display:flex; align-items:center; gap:12px">
                 <span style="font-size:24px">🚀</span>
                 <div>
-                    <h3 id="gsm-title" style="margin:0; font-family:var(--font-sans); font-size:14px; font-weight:700; color:var(--cyan); letter-spacing:0.5px">TARGET SERVER SETUP SCRIPT</h3>
+                    <h3 id="gsm-title" style="margin:0; font-family:var(--font-sans); font-size:14px; font-weight:700; color:var(--green-1); letter-spacing:0.5px">TARGET SERVER SETUP SCRIPT</h3>
                     <p id="gsm-sub" style="margin:3px 0 0 0; font-size:11px; color:var(--text3)">Run this 1-line command on your targeted server to authorize SSH key & log streaming</p>
                 </div>
             </div>
             <button class="btn btn-glass" onclick="closeSetupScriptModal()" style="padding:4px 8px; font-size:12px">✕</button>
         </div>
 
-        <div style="background:#060a12; border:1px solid var(--cyan); border-radius:6px; padding:16px; margin-bottom:20px">
-            <div style="font-family:var(--mono); font-size:10px; color:var(--text3); margin-bottom:8px; text-transform:uppercase; letter-spacing:1px">Copy-Paste One-Liner Bash Command:</div>
-            <code id="gsm-command" style="font-family:var(--mono); color:var(--green); font-size:12px; word-break:break-all; display:block; line-height:1.5; background:rgba(17,69,119,0.08); padding:12px; border-radius:4px; border:1px dashed rgba(17,69,119,0.4)">
+        <div style="background:var(--card-2); border:1px solid var(--border); border-radius:8px; padding:16px; margin-bottom:20px">
+            <div style="font-family:var(--mono); font-size:10px; color:var(--muted); margin-bottom:8px; text-transform:uppercase; letter-spacing:1px">Copy-Paste One-Liner Bash Command:</div>
+            <code id="gsm-command" style="font-family:var(--mono); color:var(--green-1); font-size:12px; word-break:break-all; display:block; line-height:1.5; background:var(--input); padding:12px; border-radius:6px; border:1px dashed var(--border2)">
                 curl -sSL "http://..." | sudo bash
             </code>
             <div style="margin-top:12px; display:flex; justify-content:flex-end">
@@ -604,8 +604,8 @@
                 if (res && res.count > 0) {
                     badge.innerText = res.count;
                     badge.style.display = 'inline-block';
-                    badge.style.background = '#f59e0b';
-                    badge.style.color = '#000';
+                    badge.style.background = 'var(--green-1)';
+                    badge.style.color = '#ffffff';
                     badge.style.fontWeight = '800';
                 } else {
                     badge.style.display = 'none';
