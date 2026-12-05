@@ -461,9 +461,11 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         self.assertEqual(page.inner_text("#sum-apps").strip(), "1")
         self.assertEqual(page.inner_text("#sum-monitored").strip(), "2")
         header_text = page.inner_text(".noc-header-grid")
-        self.assertIn("SERVERS", header_text)
+        self.assertIn("ASSETS", header_text)
+        self.assertNotIn("SERVERS", header_text)
         self.assertIn("WEBSITES", header_text)
         self.assertNotIn("APPLICATIONS", header_text)
+        self.assertEqual(page.inner_text("#sum-servers-sub").strip(), "1 online")
 
         # 2. All 3 panels sit on ONE horizontal row and Monitor Status takes the most space
         boxes = page.evaluate(
@@ -477,6 +479,31 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         self.assertLess(abs(boxes[1]["y"] - boxes[2]["y"]), 5)
         self.assertGreater(boxes[0]["w"], boxes[1]["w"])
         self.assertGreater(boxes[1]["w"], boxes[2]["w"])
+
+        # 2b. Healthy % ring is enlarged and pushed right; version status tag is smaller and right-aligned
+        layout_checks = page.evaluate(
+            """() => {
+                const ring = document.querySelector('.noc-ring-healthy');
+                const ringRect = ring ? ring.getBoundingClientRect() : null;
+                const healthyLbl = document.querySelector('.noc-healthy-stack');
+                const lblRect = healthyLbl ? healthyLbl.getBoundingClientRect() : null;
+                const verTag = document.querySelector('.sp-asset-card .sp-sub-ver span:last-child');
+                const verRect = verTag ? verTag.getBoundingClientRect() : null;
+                const subRow = document.querySelector('.sp-asset-card .sp-card-sub');
+                const subRect = subRow ? subRow.getBoundingClientRect() : null;
+                return {
+                    ringW: ringRect ? ringRect.width : 0,
+                    ringX: ringRect ? ringRect.x : 0,
+                    lblRight: lblRect ? lblRect.right : 0,
+                    verFontPx: verTag ? parseFloat(getComputedStyle(verTag).fontSize) : 99,
+                    verRightGap: (verRect && subRect) ? Math.abs(subRect.right - verRect.right) : 999,
+                };
+            }"""
+        )
+        self.assertGreaterEqual(layout_checks["ringW"], 48)
+        self.assertGreater(layout_checks["ringX"], layout_checks["lblRight"])
+        self.assertLess(layout_checks["verFontPx"], 10.0)
+        self.assertLess(layout_checks["verRightGap"], 6.0)
 
         # 3. Interactive UI clicks: filter items, select 'all', toggle list/grid, kebab menu, asset modal, and theme toggle
         page.locator(".noc-circle-item").first.click()
@@ -503,6 +530,70 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         self.assertEqual(page.evaluate("() => document.documentElement.getAttribute('data-theme')"), "dark")
 
         self._assert_clean_page(ctx, page, errs, s500, "/dashboard interactive UI")
+
+    def test_09_maintenance_mode_filter_and_online_count(self):
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        # Seed a critical alert on smoke-srv-01 (id=1) so it stays Critical until Maintenance takes priority
+        db_file = os.path.join(self.temp_dir, "smoke.db")
+        conn = sqlite3.connect(db_file)
+        try:
+            conn.execute(
+                """INSERT INTO alerts (server_id, alert_type, title, message, severity, status, is_resolved)
+                   VALUES (1, 'TEST_CRIT', 'Critical Auth Anomaly', 'Simulated critical alert', 'critical', 'open', 0);"""
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        page.goto(f"{self.base_url}/dashboard", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => document.getElementById('sum-servers-sub')?.innerText.includes('1 online')", timeout=10000)
+        # Online asset count stays 1 online (100%) even when server has open critical alert
+        self.assertEqual(page.inner_text("#sum-servers-sub").strip(), "1 online")
+        self.assertEqual(page.inner_text("#sum-servers-pct").strip(), "100%")
+
+        # Enable maintenance via /maintenance UI endpoint (Indefinite) and verify dashboard Maint + filter
+        patch_res = page.evaluate(
+            """async () => {
+                const r = await fetch('/api/servers/1', {
+                    method: 'PATCH',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({is_maintenance: true})
+                });
+                return r.json();
+            }"""
+        )
+        self.assertTrue(patch_res["ok"])
+        self.assertTrue(bool(patch_res["server"]["is_maintenance"]))
+
+        page.reload(wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => document.getElementById('noc-c-maint')?.innerText.trim() === '1'", timeout=10000)
+        page.select_option("#srv-filter-select", "maint")
+        page.wait_for_function("() => document.body.innerText.includes('smoke-srv-01')", timeout=5000)
+
+        # Verify /maintenance lists it, and stop maintenance works even with maintenance_hours: 0 legacy payload
+        page.goto(f"{self.base_url}/maintenance", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => document.body.innerText.includes('smoke-srv-01')", timeout=5000)
+        stop_res = page.evaluate(
+            """async () => {
+                const r = await fetch('/api/servers/1', {
+                    method: 'PATCH',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({is_maintenance: false, maintenance_hours: 0})
+                });
+                return r.json();
+            }"""
+        )
+        self.assertFalse(bool(stop_res["server"]["is_maintenance"]))
+
+        # Clean up seeded test alert
+        conn = sqlite3.connect(db_file)
+        try:
+            conn.execute("DELETE FROM alerts WHERE alert_type = 'TEST_CRIT';")
+            conn.commit()
+        finally:
+            conn.close()
+
+        self._assert_clean_page(ctx, page, errs, s500, "/maintenance and maint filter")
 
 
 if __name__ == "__main__":

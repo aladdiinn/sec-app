@@ -41,7 +41,7 @@
 /* Monitor Status Row */
 .noc-circles-row {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(125px, 1.55fr);
+    grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(145px, 1.85fr);
     gap: 8px;
     align-items: center;
 }
@@ -58,9 +58,10 @@
 }
 .noc-circle-item.noc-healthy-item {
     flex-direction: row;
-    justify-content: center;
-    gap: 20px;
-    padding: 4px 12px;
+    justify-content: flex-start;
+    width: 100%;
+    gap: 14px;
+    padding: 4px 2px 4px 12px;
 }
 .noc-healthy-stack {
     display: flex;
@@ -103,6 +104,15 @@
 .noc-ring-wrap.noc-ring-lg {
     width: 44px;
     height: 44px;
+}
+.noc-ring-wrap.noc-ring-healthy {
+    width: 52px;
+    height: 52px;
+    margin-left: auto;
+}
+.noc-ring-wrap.noc-ring-healthy .noc-ring-txt {
+    font-size: 11px;
+    font-weight: 800;
 }
 .noc-ring-svg {
     width: 100%;
@@ -539,7 +549,7 @@
                         <div class="noc-stat-num" style="color:var(--ok);" id="noc-c-up">0</div>
                         <div class="noc-stat-lbl">Healthy</div>
                     </div>
-                    <div class="noc-ring-wrap" style="margin-left:4px;">
+                    <div class="noc-ring-wrap noc-ring-healthy">
                         <svg viewBox="0 0 36 36" class="noc-ring-svg">
                             <circle class="noc-ring-bg" cx="18" cy="18" r="15"/>
                             <circle id="noc-healthy-ring" class="noc-ring-fg" cx="18" cy="18" r="15" pathLength="100" stroke="var(--ok)" stroke-dasharray="0 100"/>
@@ -550,12 +560,12 @@
             </div>
         </div>
 
-        <!-- 2. SERVERS & WEBSITES SUMMARY (No Duplicate Apps Box) -->
+        <!-- 2. ASSETS & WEBSITES SUMMARY (No Duplicate Apps Box) -->
         <div class="noc-panel">
             <div class="nodes-summary-row">
-                <div class="noc-split-col noc-split-divider" onclick="window.location.href='/servers'" title="View All Infrastructure Servers">
+                <div class="noc-split-col noc-split-divider" onclick="window.location.href='/servers'" title="View All Infrastructure Assets">
                     <div style="min-width:0;">
-                        <div class="noc-kpi-lbl">SERVERS</div>
+                        <div class="noc-kpi-lbl">ASSETS</div>
                         <div class="noc-kpi-val" id="sum-servers">0</div>
                         <div class="noc-kpi-sub" id="sum-servers-sub">0 online</div>
                     </div>
@@ -1186,6 +1196,11 @@ function applyCounts(counts) {
     if (document.getElementById('noc-c-up')) document.getElementById('noc-c-up').innerText = upCnt;
 
     if (document.getElementById('sum-servers')) document.getElementById('sum-servers').innerText = totalServers;
+    if (!(globalServersList && globalServersList.length > 0)) {
+        const estOnline = Math.max(0, totalServers - downCnt);
+        if (document.getElementById('sum-servers-sub')) document.getElementById('sum-servers-sub').innerText = `${estOnline} online`;
+        setNocRing('sum-servers-ring', 'sum-servers-pct', totalServers > 0 ? (estOnline / totalServers) * 100 : 0);
+    }
     if (document.getElementById('sum-apps')) document.getElementById('sum-apps').innerText = totalApps;
     if (document.getElementById('sum-monitored')) document.getElementById('sum-monitored').innerText = totalMonitored;
     if (document.getElementById('sum-active-issues')) document.getElementById('sum-active-issues').innerText = critCnt + troubleCnt;
@@ -1452,10 +1467,13 @@ function renderServicesGrid() {
     setNocRing('noc-healthy-ring', 'noc-healthy-pct', allItems.length > 0 ? (cUp / allItems.length) * 100 : 0);
 
     if (serverItems.length > 0 || window._dashServersLoaded) {
-        const sUp = serverItems.filter(i => i.computedStatus === 'UP').length;
+        const sOnline = serverItems.filter(i => {
+            const rawSt = String((i.raw && i.raw.status) || '').trim().toLowerCase();
+            return rawSt !== 'offline' && rawSt !== 'down' && rawSt !== 'rejected' && rawSt !== 'isolated';
+        }).length;
         if (document.getElementById('sum-servers')) document.getElementById('sum-servers').innerText = serverItems.length;
-        if (document.getElementById('sum-servers-sub')) document.getElementById('sum-servers-sub').innerText = `${sUp} online`;
-        setNocRing('sum-servers-ring', 'sum-servers-pct', serverItems.length > 0 ? (sUp / serverItems.length) * 100 : 0);
+        if (document.getElementById('sum-servers-sub')) document.getElementById('sum-servers-sub').innerText = `${sOnline} online`;
+        setNocRing('sum-servers-ring', 'sum-servers-pct', serverItems.length > 0 ? (sOnline / serverItems.length) * 100 : 0);
     }
     if (appItems.length > 0 || window._dashAppsLoaded) {
         const aUp = appItems.filter(i => i.computedStatus === 'UP').length;
