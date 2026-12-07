@@ -4105,6 +4105,14 @@ def _create_alert_dedup(server_id, alert_type, severity, title, message):
     now = time.time()
     last_time = _dedup_alerts_cache.get(cache_key, 0)
     dedup_window = 86400 if 'DANGEROUS_PORT' in alert_type else (300 if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR") else 15)
+    if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR") and not cmd_sub:
+        sid_int = int(server_id) if server_id else 0
+        recent_sourced = max(
+            (ts for k, ts in _dedup_alerts_cache.items() if isinstance(k, tuple) and len(k) >= 2 and k[0] == sid_int and k[1] == str(alert_type)),
+            default=0,
+        )
+        if recent_sourced > last_time:
+            last_time = recent_sourced
     if now - last_time < dedup_window:
         return
     _dedup_alerts_cache[cache_key] = now
@@ -5293,17 +5301,35 @@ def _extract_tomcat_instance_and_source(raw_source: str) -> tuple[str, str]:
 
 def _analyze_application_and_db_logs(server_id, data):
     """Detection: Application (Tomcat, nohup) fatal error & outage anomalies (PostgreSQL SOAR log alerts retired)."""
+    from collections import Counter
     raw_logs = data.get("logs", []) or []
     raw_lines = data.get("log_lines", []) or []
 
     all_items = []
+    structured_line_counts = Counter()
     for item in raw_logs:
         if isinstance(item, dict):
             all_items.append(item)
+            ln = str(item.get("line") or item.get("message") or "").strip()
+            if ln:
+                structured_line_counts[ln] += 1
         elif isinstance(item, str):
             all_items.append({"line": item, "source": "", "log_type": ""})
+            ln = item.strip()
+            if ln:
+                structured_line_counts[ln] += 1
     for l in raw_lines:
-        if isinstance(l, str):
+        if isinstance(l, dict):
+            ln = str(l.get("line") or l.get("message") or "").strip()
+            if ln and structured_line_counts[ln] > 0:
+                structured_line_counts[ln] -= 1
+                continue
+            all_items.append(l)
+        elif isinstance(l, str):
+            ln = l.strip()
+            if ln and structured_line_counts[ln] > 0:
+                structured_line_counts[ln] -= 1
+                continue
             all_items.append({"line": l, "source": "", "log_type": ""})
 
     for item in all_items:

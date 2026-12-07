@@ -890,6 +890,26 @@ class TestAuditdCoverageAndDedup(unittest.TestCase):
         self.assertIn("Application Fatal Error Alert — jasper / apache-tomcat-9", titles_14)
         self.assertIn("Application Fatal Error Alert — jasper-filter / apache-tomcat-9", titles_14)
 
+    def test_duplicate_unsourced_log_lines_suppressed_when_structured_logs_present(self):
+        """Agent payloads send both structured `logs` (with source) and mirror `log_lines` (no source): only the sourced alert should fire."""
+        app_module._dedup_alerts_cache.clear()
+        line = '05-Dec-2026 21:26:53.938 SEVERE [main] java.lang.OutOfMemoryError: Java heap space in org.apache.catalina.startup'
+        with patch.object(app_module, "_is_rule_enabled", return_value=True):
+            app_module._analyze_application_and_db_logs(15, {
+                "logs": [
+                    {
+                        "line": line,
+                        "source": "/application/jasper_filter/apache-tomcat-9.0.98/logs/catalina.out",
+                        "log_type": "tomcat",
+                    },
+                ],
+                "log_lines": [line],
+            })
+        incs_15 = self._fetch_open_incidents(15)
+        self.assertEqual(len(incs_15), 1, f"Expected single sourced incident without old duplicate alert, got {incs_15}")
+        self.assertEqual(incs_15[0]["title"], "Application Fatal Error Alert — jasper_filter / apache-tomcat-9.0.98")
+        self.assertIn("[Log Source: /application/jasper_filter/apache-tomcat-9.0.98/logs/catalina.out]", incs_15[0]["description"])
+
     def test_readonly_crontab_list_and_option2_system_daemon_filters(self):
         """
         Verify Option 2 system daemon policy + read-only crontab filter:
