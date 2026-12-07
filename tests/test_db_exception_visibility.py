@@ -119,8 +119,8 @@ class TestDbExceptionVisibilityAndDashboardStatus(unittest.TestCase):
         self.assertIn("T1190", exp["why_flagged"])
         self.assertIn("PostgreSQL", exp["recommended_action"])
 
-    def test_api_app_events_creates_incident_and_email_for_db_exception(self):
-        cur = _DummyCursor(fetchone_seq=[None, {"id": 555}])
+    def test_api_app_events_enriches_db_exception_without_incident_or_high_email(self):
+        cur = _DummyCursor(fetchone_seq=[])
         conn = _DummyConn(cur)
         req = MagicMock()
         req.headers = {"X-Enrollment-Token": "tok-1"}
@@ -141,7 +141,8 @@ class TestDbExceptionVisibilityAndDashboardStatus(unittest.TestCase):
              patch.object(app_module, "get_cached_component_by_token", return_value=({"id": 12, "application_id": 7, "project_id": 1}, None)), \
              patch.object(app_module.db, "get_db_connection", return_value=conn), \
              patch.object(app_module.psycopg2.extras, "execute_values") as mock_bulk, \
-             patch.object(app_module, "trigger_critical_app_incident_email") as mock_mail:
+             patch.object(app_module, "trigger_critical_app_incident_email") as mock_mail, \
+             patch.object(app_siem_db, "increment_application_threat_counts") as mock_inc:
             res = app_module.api_app_events(req, payload)
 
         self.assertEqual(res["status"], "success")
@@ -153,16 +154,24 @@ class TestDbExceptionVisibilityAndDashboardStatus(unittest.TestCase):
         self.assertEqual(bulk_rows[0][9], "/application/ncms/tomcat/logs/catalina.out")
         self.assertIn("PSQLException", bulk_rows[0][16])
 
-        self.assertEqual(mock_mail.call_count, 1)
-        mail_args = mock_mail.call_args[0]
-        self.assertEqual(mail_args[0], 7)
-        self.assertEqual(mail_args[1], 555)
-        self.assertEqual(mail_args[3], "DB_EXCEPTION")
-        self.assertEqual(mail_args[4], "high")
-        self.assertIn("/application/ncms/tomcat/logs/catalina.out", mail_args[7])
+        # Original workflow preserved: DB_EXCEPTION does not create incidents or send HIGH emails
+        incident_inserts = [s for s, _ in cur.executed if "INSERT INTO app_incidents" in s]
+        self.assertEqual(len(incident_inserts), 0)
+        self.assertEqual(mock_mail.call_count, 0)
 
+        # Cached O(1) application counters & TROUBLE status updated without clearing global cache
+        mock_inc.assert_called_once_with(conn, 7, crit_cnt=0, high_cnt=1, sec_cnt=1)
         status_updates = [s for s, _ in cur.executed if "UPDATE applications SET status = 'TROUBLE'" in s]
         self.assertEqual(len(status_updates), 1)
+
+    def test_trigger_critical_app_incident_email_blocks_high_severity(self):
+        with patch("ses_mailer.send_smart_alert_email") as mock_send, \
+             patch.object(app_module.db, "is_app_or_node_in_maintenance", return_value=False), \
+             patch.object(app_module.db, "is_server_in_maintenance", return_value=False):
+            app_module.trigger_critical_app_incident_email(
+                7, 25, "High Alert", "DB_EXCEPTION", "high", "10.0.0.1", None, "sample", "node-1", "web"
+            )
+            self.assertEqual(mock_send.call_count, 0)
 
     def test_get_applications_surfaces_high_open_security_events_as_trouble(self):
         cur = _DummyCursor(fetchall_seq=[[
@@ -203,8 +212,8 @@ class TestDbExceptionVisibilityAndDashboardStatus(unittest.TestCase):
         self.assertEqual(app_row["high_events"], 1)
         self.assertIn("HIGH", app_row["status_desc"])
         sql_executed = cur.executed[0][0]
-        self.assertIn("open_security_events", sql_executed)
-        self.assertIn("sec_stats.high_security_events", sql_executed)
+        self.assertIn("a.open_security_events_cnt", sql_executed)
+        self.assertNotIn("30 days", sql_executed)
 
 
 if __name__ == "__main__":

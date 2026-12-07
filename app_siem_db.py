@@ -1,4 +1,6 @@
+import os
 import logging
+import threading
 from datetime import datetime, timezone, timedelta
 import psycopg2
 import psycopg2.extras
@@ -89,7 +91,10 @@ def init_app_siem_schema(conn, schema_snapshot=None):
             ("created_at", "TIMESTAMPTZ DEFAULT NOW()"),
             ("updated_at", "TIMESTAMPTZ DEFAULT NOW()"),
             ("is_read", "BOOLEAN DEFAULT FALSE"),
-            ("read_at", "TIMESTAMPTZ")
+            ("read_at", "TIMESTAMPTZ"),
+            ("open_high_events", "INTEGER DEFAULT 0"),
+            ("open_critical_events", "INTEGER DEFAULT 0"),
+            ("open_security_events_cnt", "INTEGER DEFAULT 0")
         ], schema_snapshot=schema_snapshot)
 
         # 2. application_components table
@@ -484,9 +489,121 @@ def init_app_siem_schema(conn, schema_snapshot=None):
             ("expires_at", "TIMESTAMPTZ"),
         ], schema_snapshot=schema_snapshot)
     logger.info("Application SIEM database schema initialized successfully.")
-    
+    if os.environ.get("TESTING") != "1" and hasattr(conn, "info"):
+        start_app_threat_backfill_async()
 
     return True
+
+
+_APP_THREAT_BACKFILL_LOCK = threading.Lock()
+_APP_THREAT_BACKFILL_STARTED = False
+
+
+def increment_application_threat_counts(conn, app_id: int, crit_cnt: int = 0, high_cnt: int = 0, sec_cnt: int = 0):
+    """Atomically increment cached open threat counters on applications without scanning app_events."""
+    if not conn or not app_id or (crit_cnt <= 0 and high_cnt <= 0 and sec_cnt <= 0):
+        return
+    has_pg = hasattr(conn, "info")
+    with conn.cursor() as cur:
+        try:
+            if has_pg:
+                cur.execute("SAVEPOINT sp_app_threat_cnt;")
+            cur.execute("""
+                UPDATE applications
+                SET open_critical_events = COALESCE(open_critical_events, 0) + %s,
+                    open_high_events = COALESCE(open_high_events, 0) + %s,
+                    open_security_events_cnt = COALESCE(open_security_events_cnt, 0) + %s
+                WHERE id = %s;
+            """, (int(crit_cnt), int(high_cnt), int(sec_cnt), int(app_id)))
+            if has_pg:
+                cur.execute("RELEASE SAVEPOINT sp_app_threat_cnt;")
+        except Exception:
+            if has_pg:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_app_threat_cnt;")
+                except Exception:
+                    pass
+
+
+def refresh_application_threat_counts(conn, app_id: int = None, timeout_ms: int = 2500):
+    """
+    Recompute cached open security event counters on applications using exact lowercase
+    severity equality (leveraging idx_app_events_sev) over the last 7 days.
+    Safe for per-app event close/reopen and background startup backfill.
+    """
+    if not conn:
+        return
+    is_pg = hasattr(conn, "info")
+    try:
+        with conn.cursor() as cur:
+            if app_id is not None:
+                app_ids = [int(app_id)]
+            else:
+                cur.execute("SELECT id FROM applications ORDER BY id ASC;")
+                app_ids = [int(r["id"] if isinstance(r, dict) else r[0]) for r in (cur.fetchall() or [])]
+
+            for aid in app_ids:
+                try:
+                    if is_pg and timeout_ms:
+                        cur.execute(f"SET LOCAL statement_timeout = '{int(timeout_ms)}ms';")
+                    cur.execute("""
+                        SELECT
+                            COUNT(*) FILTER (WHERE severity = 'critical') AS crit_cnt,
+                            COUNT(*) FILTER (WHERE severity = 'high') AS high_cnt,
+                            COUNT(*) AS sec_cnt
+                        FROM app_events
+                        WHERE application_id = %s
+                          AND event_time >= NOW() - INTERVAL '7 days'
+                          AND severity IN ('critical', 'high', 'medium')
+                          AND (status IS NULL OR status = 'open' OR status = '');
+                    """, (aid,))
+                    row = cur.fetchone() or {}
+                    crit_c = int((row.get("crit_cnt") if isinstance(row, dict) else row[0]) or 0)
+                    high_c = int((row.get("high_cnt") if isinstance(row, dict) else row[1]) or 0)
+                    sec_c = int((row.get("sec_cnt") if isinstance(row, dict) else row[2]) or 0)
+                    cur.execute("""
+                        UPDATE applications
+                        SET open_critical_events = %s,
+                            open_high_events = %s,
+                            open_security_events_cnt = %s
+                        WHERE id = %s;
+                    """, (crit_c, high_c, sec_c, aid))
+                    conn.commit()
+                except Exception as ex_aid:
+                    logger.debug(f"App threat counter refresh skipped for app {aid}: {ex_aid}")
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+    except Exception as ex_ref:
+        logger.debug(f"refresh_application_threat_counts skipped: {ex_ref}")
+
+
+def start_app_threat_backfill_async():
+    """Run one-time non-blocking background sync of open_high_events/open_critical_events."""
+    global _APP_THREAT_BACKFILL_STARTED
+    with _APP_THREAT_BACKFILL_LOCK:
+        if _APP_THREAT_BACKFILL_STARTED:
+            return
+        _APP_THREAT_BACKFILL_STARTED = True
+
+    def _worker():
+        conn_bg = None
+        try:
+            import database as db
+            conn_bg = db.get_db_connection()
+            if conn_bg and hasattr(conn_bg, "info"):
+                refresh_application_threat_counts(conn_bg, app_id=None, timeout_ms=2500)
+        except Exception as ex_bg:
+            logger.debug(f"Background app threat backfill note: {ex_bg}")
+        finally:
+            if conn_bg:
+                try:
+                    conn_bg.close()
+                except Exception:
+                    pass
+
+    threading.Thread(target=_worker, daemon=True, name="app-threat-backfill").start()
 
 
 def purge_expired_app_events_partitions(conn, retention_days=90):
@@ -766,9 +883,9 @@ def get_applications(conn, project_id=None, status_filter=None):
                     FROM app_incidents inc3 
                     WHERE inc3.application_id = a.id AND LOWER(inc3.status) IN ('open', 'investigating')
                 ) as high_incidents,
-                COALESCE(sec_stats.open_security_events, 0) as open_security_events,
-                COALESCE(sec_stats.critical_security_events, 0) as critical_security_events,
-                COALESCE(sec_stats.high_security_events, 0) as high_security_events,
+                COALESCE(a.open_security_events_cnt, 0) as open_security_events,
+                COALESCE(a.open_critical_events, 0) as critical_security_events,
+                COALESCE(a.open_high_events, 0) as high_security_events,
                 COALESCE(ROUND(ev_stats.ev_cnt::numeric / 5.0, 0), 0) as events_per_min
             FROM applications a
             LEFT JOIN projects p ON a.project_id = p.id
@@ -779,20 +896,8 @@ def get_applications(conn, project_id=None, status_filter=None):
                 WHERE event_time >= NOW() - INTERVAL '5 minutes'
                 GROUP BY application_id
             ) ev_stats ON ev_stats.application_id = a.id
-            LEFT JOIN (
-                SELECT
-                    application_id,
-                    COUNT(*) AS open_security_events,
-                    COUNT(*) FILTER (WHERE LOWER(severity) = 'critical') AS critical_security_events,
-                    COUNT(*) FILTER (WHERE LOWER(severity) = 'high') AS high_security_events
-                FROM app_events
-                WHERE event_time >= NOW() - INTERVAL '30 days'
-                  AND (status IS NULL OR LOWER(status) = 'open' OR status = '')
-                  AND LOWER(severity) IN ('medium', 'high', 'critical')
-                GROUP BY application_id
-            ) sec_stats ON sec_stats.application_id = a.id
             WHERE {" AND ".join(where_clauses)}
-            GROUP BY a.id, p.name, ev_stats.ev_cnt, sec_stats.open_security_events, sec_stats.critical_security_events, sec_stats.high_security_events
+            GROUP BY a.id, p.name, ev_stats.ev_cnt
             ORDER BY a.name ASC;
         """
         try:
@@ -815,14 +920,14 @@ def get_applications(conn, project_id=None, status_filter=None):
         now_utc = datetime.now(timezone.utc)
         for r in rows:
             item = dict(r)
-            total_comp = item.get("total_components", 0)
-            rep_comp = item.get("reporting_components", 0)
-            crit_inc = int(item.get("critical_incidents", 0) or 0)
-            high_inc = int(item.get("high_incidents", 0) or 0)
-            open_inc = int(item.get("open_incidents", 0) or 0)
-            open_sec_ev = int(item.get("open_security_events", 0) or 0)
-            crit_sec = int(item.get("critical_security_events", 0) or 0)
-            high_sec = int(item.get("high_security_events", 0) or 0)
+            total_comp = int(item.get("total_components") or 0)
+            rep_comp = int(item.get("reporting_components") or 0)
+            crit_inc = int(item.get("critical_incidents") or 0)
+            high_inc = int(item.get("high_incidents") or 0)
+            open_inc = int(item.get("open_incidents") or 0)
+            open_sec_ev = int(item.get("open_security_events") if item.get("open_security_events") is not None else (item.get("open_security_events_cnt") or 0))
+            crit_sec = int(item.get("critical_security_events") if item.get("critical_security_events") is not None else (item.get("open_critical_events") or 0))
+            high_sec = int(item.get("high_security_events") if item.get("high_security_events") is not None else (item.get("open_high_events") or 0))
             item["open_security_events"] = open_sec_ev
             item["critical_events"] = crit_sec
             item["high_events"] = high_sec
@@ -837,7 +942,7 @@ def get_applications(conn, project_id=None, status_filter=None):
                 item["last_event_formatted"] = "never"
 
             item["components_ratio"] = f"{rep_comp}/{total_comp}"
-            item["events_per_min"] = int(item.get("events_per_min", 0))
+            item["events_per_min"] = int(item.get("events_per_min") or 0)
             item["open_incidents"] = open_inc
 
             # Stale check (> 5 mins since last event)
@@ -850,7 +955,9 @@ def get_applications(conn, project_id=None, status_filter=None):
                 is_stale = (now_utc - last_ev_tz).total_seconds() > 300
 
             # Evaluate Unified Status & Telemetry Banner
-            settings = item.get("settings") or {}
+            settings = item.get("settings")
+            if not isinstance(settings, dict):
+                settings = {}
             is_maint = settings.get("maintenance_mode", False) or item.get("status") == "MAINT"
 
             if crit_inc > 0 or crit_sec > 0:
