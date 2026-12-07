@@ -906,8 +906,11 @@ async function confirmCloseModal() {
         }
         if (isSuccess) {
             clearTabSelection(tab);
-            if (tab === 'events') loadAppEvents(activeModalAppId);
-            else if (tab === 'incidents') {
+            if (tab === 'events') {
+                loadAppEvents(activeModalAppId);
+                if (typeof loadAppOverviewCounts === 'function') loadAppOverviewCounts(activeModalAppId);
+                if (typeof loadDashboardData === 'function') loadDashboardData();
+            } else if (tab === 'incidents') {
                 loadAppIncidents(activeModalAppId);
                 // Also refresh app open incident counts on modal and dashboard
                 if (typeof loadAppOverviewCounts === 'function') loadAppOverviewCounts(activeModalAppId);
@@ -965,8 +968,11 @@ async function batchReopenRows(tab, singleId = null) {
         }
         if (isSuccess) {
             clearTabSelection(tab);
-            if (tab === 'events') loadAppEvents(activeModalAppId);
-            else if (tab === 'incidents') {
+            if (tab === 'events') {
+                loadAppEvents(activeModalAppId);
+                if (typeof loadAppOverviewCounts === 'function') loadAppOverviewCounts(activeModalAppId);
+                if (typeof loadDashboardData === 'function') loadDashboardData();
+            } else if (tab === 'incidents') {
                 loadAppIncidents(activeModalAppId);
                 if (typeof loadAppOverviewCounts === 'function') loadAppOverviewCounts(activeModalAppId);
                 if (typeof loadDashboardData === 'function') loadDashboardData();
@@ -1039,7 +1045,7 @@ async function loadAppEvents(appId, silent = false) {
                         <th style="padding:8px 12px">SEVERITY</th>
                         <th style="padding:8px 12px">SOURCE / NODE</th>
                         <th style="padding:8px 12px">CLIENT IP</th>
-                        <th style="padding:8px 12px">REQUEST / PATH</th>
+                        <th style="padding:8px 12px">REQUEST / PATH &amp; DETAIL</th>
                         <th style="padding:8px 12px">STATUS</th>
                         <th style="padding:8px 12px; text-align:right">REVIEW</th>
                     </tr>
@@ -1054,7 +1060,28 @@ async function loadAppEvents(appId, silent = false) {
 
                         const isClosed = ev.status === 'closed';
                         const timeStr = ev.event_time ? new Date(ev.event_time).toLocaleTimeString() : 'now';
-                        const safePath = redactClientParams(ev.url_path || '-');
+                        const hasUrlPath = Boolean(ev.url_path && ev.url_path !== '-');
+                        const safePath = hasUrlPath ? redactClientParams(ev.url_path) : '';
+                        const safeLogFile = ev.log_file || '';
+                        const safeDetail = ev.detail_summary || ev.statement_excerpt || '';
+                        const safeWhy = ev.why_flagged || '';
+                        const hasInspectInfo = Boolean(safeWhy || ev.statement_excerpt || safeLogFile);
+
+                        let pathCellHtml = '<span style="color:var(--text3)">-</span>';
+                        if (hasUrlPath) {
+                            pathCellHtml = `
+                                <div style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${escapeHtml(safePath)}">
+                                    <b style="color:var(--text3)">${escapeHtml(ev.method || '')}</b>
+                                    <span style="font-family:var(--font-mono), monospace">${escapeHtml(safePath)}</span>
+                                </div>
+                                ${safeDetail && safeDetail !== safePath ? `<div style="font-size:10.5px; color:var(--text3); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:2px" title="${escapeHtml(safeDetail)}">${escapeHtml(safeDetail)}</div>` : ''}
+                            `;
+                        } else if (safeDetail || safeLogFile) {
+                            pathCellHtml = `
+                                ${safeLogFile ? `<div style="font-family:var(--font-mono), monospace; font-size:10.5px; color:var(--cyan); overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${escapeHtml(safeLogFile)}">${escapeHtml(safeLogFile)}</div>` : ''}
+                                ${safeDetail ? `<div style="font-size:10.5px; color:var(--text2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:${safeLogFile ? '2px' : '0'}" title="${escapeHtml(safeDetail)}">${escapeHtml(safeDetail)}</div>` : ''}
+                            `;
+                        }
 
                         return `
                         <tr style="border-bottom:1px solid var(--border); transition:background 0.15s; ${isSelected ? 'background:rgba(2,132,199,0.1);' : ''}" class="table-row-hover">
@@ -1074,14 +1101,18 @@ async function loadAppEvents(appId, silent = false) {
                                 ${ev.geo_city ? `<div style="font-size:10px; color:var(--text3); font-weight:normal">${escapeHtml(ev.geo_city)}</div>` : ''}
                                 ${ev.user_name && ev.user_name !== '-' && ev.user_name !== 'Anonymous' ? `<div style="font-size:10.5px; color:#F59E0B; font-weight:700; margin-top:2px">👤 ${escapeHtml(ev.user_name)}</div>` : ''}
                             </td>
-                            <td style="padding:8px 12px; max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${escapeHtml(safePath)}">
-                                <b style="color:var(--text3)">${escapeHtml(ev.method || '')}</b> 
-                                <span style="font-family:var(--font-mono), monospace">${escapeHtml(safePath)}</span>
+                            <td style="padding:8px 12px; max-width:320px;">
+                                ${pathCellHtml}
                             </td>
                             <td style="padding:8px 12px; font-family:var(--font-mono), monospace">
                                 <span style="color:${ev.status_code >= 400 ? 'var(--amber)' : ev.status_code ? 'var(--green)' : 'var(--text3)'}">${ev.status_code || '-'}</span>
                             </td>
-                            <td style="padding:8px 12px; text-align:right">
+                            <td style="padding:8px 12px; text-align:right; white-space:nowrap">
+                                ${hasInspectInfo ? `
+                                    <button class="btn btn-ghost" onclick="toggleEventDetailRow(${ev.id})" style="padding:2px 7px; font-size:9.5px; color:var(--cyan); margin-right:4px" title="Inspect alert reason and full exception/log detail">
+                                        Why
+                                    </button>
+                                ` : ''}
                                 ${isClosed ? `
                                     <span class="badge" title="Closed by ${escapeHtml(ev.closed_by || 'user')}${ev.closed_note ? ': ' + escapeHtml(ev.closed_note) : ''}" style="background:rgba(16,185,129,0.15); color:var(--green); border:1px solid rgba(16,185,129,0.3); font-size:9px; cursor:pointer" onclick="batchReopenRows('events', ${ev.id})">
                                         ✓ CLOSED (Reopen)
@@ -1093,11 +1124,28 @@ async function loadAppEvents(appId, silent = false) {
                                 `}
                             </td>
                         </tr>
+                        ${hasInspectInfo ? `
+                        <tr id="ev-detail-row-${ev.id}" style="display:none; border-bottom:1px solid var(--border); background:rgba(15,23,42,0.55)">
+                            <td colspan="9" style="padding:10px 18px 12px 46px; font-size:11px; line-height:1.5">
+                                ${safeWhy ? `<div style="color:var(--text); margin-bottom:4px"><b style="color:var(--cyan)">Why it alerted:</b> ${escapeHtml(safeWhy)}</div>` : ''}
+                                ${safeLogFile ? `<div style="color:var(--text3); margin-bottom:4px"><b>Log Source:</b> <code style="color:var(--amber)">${escapeHtml(safeLogFile)}</code></div>` : ''}
+                                ${ev.statement_excerpt ? `<div style="color:var(--text2); background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:7px 10px; font-family:var(--font-mono), monospace; font-size:10.5px; white-space:pre-wrap; word-break:break-all">${escapeHtml(ev.statement_excerpt)}</div>` : ''}
+                            </td>
+                        </tr>
+                        ` : ''}
                         `;
                     }).join('')}
                 </tbody>
             </table>
             `;
+
+            if (!window.toggleEventDetailRow) {
+                window.toggleEventDetailRow = function(evId) {
+                    const row = document.getElementById(`ev-detail-row-${evId}`);
+                    if (!row) return;
+                    row.style.display = (row.style.display === 'none' || !row.style.display) ? 'table-row' : 'none';
+                };
+            }
 
             if (footer) {
                 footer.innerHTML = `
@@ -1552,7 +1600,11 @@ async function generateTabReport(tab, isPreview=false) {
                                     <td style="padding:6px 8px; font-weight:bold; white-space:nowrap; vertical-align:top">${escapeHtml(ev.event_type || 'HTTP')}</td>
                                     <td style="padding:6px 8px; white-space:nowrap; vertical-align:top"><span style="padding:1px 6px; border-radius:3px; font-size:9.5px; font-weight:bold; text-transform:uppercase; background:${sevBg}; color:${sevFg}">${escapeHtml(ev.severity)}</span></td>
                                     <td style="padding:6px 8px; font-family:monospace; white-space:nowrap; vertical-align:top">${escapeHtml(ev.client_ip || '-')} ${ev.user_name ? `(${escapeHtml(ev.user_name)})` : ''}</td>
-                                    <td style="padding:6px 8px; font-family:monospace; white-space:normal; word-break:break-all; overflow-wrap:anywhere; line-height:1.4; min-width:220px; vertical-align:top">${escapeHtml(ev.method || '')} ${escapeHtml(ev.url_path || '-')}</td>
+                                    <td style="padding:6px 8px; font-family:monospace; white-space:normal; word-break:break-all; overflow-wrap:anywhere; line-height:1.4; min-width:220px; vertical-align:top">
+                                        <div>${escapeHtml(ev.method || '')} ${escapeHtml(ev.url_path || ev.log_file || '-')}</div>
+                                        ${ev.detail_summary || ev.statement_excerpt ? `<div style="font-size:10px; color:#475569; margin-top:2px">${escapeHtml(ev.detail_summary || ev.statement_excerpt)}</div>` : ''}
+                                        ${ev.why_flagged ? `<div style="font-size:10px; color:#0369a1; margin-top:2px">Why: ${escapeHtml(ev.why_flagged)}</div>` : ''}
+                                    </td>
                                     <td style="padding:6px 8px; font-family:monospace; white-space:nowrap; vertical-align:top">${ev.status_code || '-'}</td>
                                     <td style="padding:6px 8px; white-space:nowrap; vertical-align:top"><span style="color:${ev.status === 'closed' ? '#059669' : '#dc2626'}; font-weight:bold; font-size:10px">${(ev.status || 'open').toUpperCase()}</span></td>
                                 </tr>
