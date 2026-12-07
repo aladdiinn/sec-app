@@ -25,7 +25,7 @@ body {
   margin: 0 !important;
   padding: 0 !important;
   font-family: 'Nunito Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif !important;
-  background: var(--panel) !important;
+  background: var(--bg) !important;
   color: var(--text) !important;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -46,158 +46,474 @@ body {
   height: 100vh;
   overflow: hidden;
   position: relative;
-  background: var(--panel);
+  background: var(--bg);
 }
 
-/* ── LEFT PANEL (~52% BRAND AREA) ── */
+/* ── LEFT PANEL (~54% FIGMA + BLENDER 3D KINETIC SHOWCASE) ── */
 .login-left {
   position: relative;
-  flex: 0 0 52%;
-  max-width: 52%;
+  flex: 0 0 54%;
+  max-width: 54%;
   height: 100vh;
-  background: linear-gradient(145deg, var(--lp1), var(--lp2) 55%, var(--lp3));
-  overflow: hidden;
-  color: #ffffff;
+  padding: 20px 0 20px 20px;
   display: flex;
   align-items: center;
   justify-content: center;
   user-select: none;
 }
 
-/* Angular decorative polygon shapes */
-.login-shape {
-  position: absolute;
-  pointer-events: none;
-}
-.login-shape.s1 {
-  width: 620px;
-  height: 100vh;
-  left: -120px;
-  top: 0;
-  clip-path: polygon(35% 0, 100% 0, 62% 100%, 0 100%);
-  background: rgba(255, 255, 255, 0.07);
-}
-.login-shape.s2 {
-  width: 540px;
-  height: 640px;
-  right: -80px;
-  top: -60px;
-  clip-path: polygon(40% 0, 100% 0, 100% 100%, 0 70%);
-  background: rgba(255, 255, 255, 0.06);
-}
-.login-shape.s3 {
-  width: 720px;
-  height: 440px;
-  left: 100px;
-  bottom: -120px;
-  clip-path: polygon(0 60%, 70% 0, 100% 40%, 60% 100%, 0 100%);
-  background: rgba(0, 0, 0, 0.12);
-}
-
-/* Concentric rings in left panel */
-.login-rings {
-  position: absolute;
-  left: 50%;
-  top: 45%;
-  transform: translate(-50%, -50%);
-  opacity: 0.55;
-  pointer-events: none;
-}
-
-/* 4 Corner Tech Metadata */
-.corner-tag {
-  position: absolute;
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 2px;
-  color: rgba(255, 255, 255, 0.75);
-  z-index: 5;
-  text-transform: uppercase;
-}
-.corner-tag.lt {
-  left: 44px;
-  top: 40px;
-}
-.corner-tag.lt2 {
-  right: 44px;
-  top: 40px;
-}
-.corner-tag.lf {
-  left: 44px;
-  bottom: 36px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  color: rgba(255, 255, 255, 0.88);
-}
-.corner-tag.lr {
-  right: 44px;
-  bottom: 36px;
-}
-.status-glow-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #60A5FA;
-  box-shadow: 0 0 0 4px rgba(96, 165, 250, 0.28);
-  animation: pulseDot 2s ease-in-out infinite;
-}
-@keyframes pulseDot {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.7; transform: scale(0.9); }
-}
-
-/* Center Brand Block */
-.brand-center {
+.showcase-frame {
   position: relative;
-  text-align: center;
-  z-index: 5;
-  transform: translateY(-8px);
-}
-
-/* Frosted rounded square logo box */
-.brand-logo-box {
-  width: 148px;
-  height: 148px;
-  margin: 0 auto 24px;
-  border-radius: 36px;
-  background: rgba(255, 255, 255, 0.14);
-  border: 1px solid rgba(255, 255, 255, 0.35);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  width: 100%;
+  height: 100%;
+  border-radius: 28px;
+  overflow: hidden;
+  background: radial-gradient(circle at 54% 50%, #FFFFFF 0%, #F3F6FC 54%, #E8EFFA 100%);
+  border: 1px solid rgba(11, 76, 224, 0.14);
+  box-shadow:
+    0 24px 60px rgba(7, 25, 72, 0.10),
+    0 2px 10px rgba(7, 25, 72, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.18);
-  position: relative;
+  transform-origin: center center;
+  animation: frameReveal 0.85s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
-.brand-title {
-  font-size: 80px;
-  font-weight: 800;
-  letter-spacing: -1px;
-  line-height: 1;
-  color: #ffffff;
+[data-theme="dark"] .showcase-frame {
+  background: radial-gradient(circle at 54% 50%, #0F1D3D 0%, #091227 56%, #050914 100%);
+  border: 1px solid rgba(75, 142, 255, 0.22);
+  box-shadow:
+    0 28px 70px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(147, 197, 253, 0.12);
 }
-.brand-title b {
-  color: #60A5FA;
+
+@keyframes frameReveal {
+  0% {
+    opacity: 0;
+    transform: scale(0.94);
+    border-radius: 40px;
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    border-radius: 28px;
+  }
+}
+
+/* Subtle architectural grid lines inside showcase */
+.showcase-grid-bg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    radial-gradient(circle at 54% 50%, rgba(11, 76, 224, 0.06) 0%, transparent 62%),
+    linear-gradient(to right, rgba(11, 76, 224, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(11, 76, 224, 0.035) 1px, transparent 1px);
+  background-size: 100% 100%, 56px 56px, 56px 56px;
+  opacity: 0.7;
+}
+[data-theme="dark"] .showcase-grid-bg {
+  background-image:
+    radial-gradient(circle at 54% 50%, rgba(29, 99, 240, 0.16) 0%, transparent 62%),
+    linear-gradient(to right, rgba(96, 165, 250, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(96, 165, 250, 0.05) 1px, transparent 1px);
+}
+
+/* Figma Swiss Corner Typography Overlay */
+.sc-meta {
+  position: relative;
+  z-index: 6;
+  pointer-events: none;
+}
+
+.sc-top-left {
+  position: absolute;
+  top: 38px;
+  left: 42px;
+  z-index: 8;
+  animation: textSlideIn 0.9s cubic-bezier(0.16, 1, 0.3, 1) 0.18s both;
+}
+.sc-brand-tag {
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.4px;
+  color: #0D1628;
+  line-height: 1;
+  margin-bottom: 18px;
+}
+.sc-brand-tag b {
+  color: #0B4CE0;
   font-weight: 900;
 }
-.brand-soc {
-  font-size: 32px;
-  font-weight: 700;
-  letter-spacing: 14px;
-  margin-top: 8px;
-  padding-left: 14px;
-  color: #ffffff;
-}
-.brand-by {
-  margin-top: 22px;
-  font-size: 12.5px;
-  letter-spacing: 5px;
-  color: rgba(255, 255, 255, 0.85);
+.sc-brand-tag .sc-slash {
+  color: #0B4CE0;
   font-weight: 600;
+  margin-left: 1px;
+}
+[data-theme="dark"] .sc-brand-tag {
+  color: #F8FAFC;
+}
+[data-theme="dark"] .sc-brand-tag b,
+[data-theme="dark"] .sc-brand-tag .sc-slash {
+  color: #4B8EFF;
+}
+
+.sc-hero-metric {
+  font-size: clamp(54px, 4.8vw, 76px);
+  font-weight: 800;
+  line-height: 0.92;
+  letter-spacing: -2.5px;
+  color: #0B1528;
+  font-variant-numeric: tabular-nums;
+}
+[data-theme="dark"] .sc-hero-metric {
+  color: #FFFFFF;
+}
+
+.sc-hero-sub {
+  margin-top: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  color: #475569;
+}
+[data-theme="dark"] .sc-hero-sub {
+  color: #94A3B8;
+}
+
+.sc-top-right {
+  position: absolute;
+  top: 38px;
+  right: 42px;
+  z-index: 8;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.3px;
+  color: #0D1628;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  animation: textSlideIn 0.9s cubic-bezier(0.16, 1, 0.3, 1) 0.24s both;
+}
+.sc-top-right .slash {
+  color: #0B4CE0;
+}
+[data-theme="dark"] .sc-top-right {
+  color: #F1F5F9;
+}
+[data-theme="dark"] .sc-top-right .slash {
+  color: #4B8EFF;
+}
+
+.sc-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  background: rgba(11, 76, 224, 0.08);
+  border: 1px solid rgba(11, 76, 224, 0.20);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.4px;
+  color: #0B4CE0;
   text-transform: uppercase;
+  margin-left: 8px;
+}
+[data-theme="dark"] .sc-live-pill {
+  background: rgba(75, 142, 255, 0.14);
+  border-color: rgba(75, 142, 255, 0.30);
+  color: #93C5FD;
+}
+.sc-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #0B4CE0;
+  box-shadow: 0 0 0 3px rgba(11, 76, 224, 0.22);
+  animation: pulseDot 2s ease-in-out infinite;
+}
+[data-theme="dark"] .sc-live-dot {
+  background: #60A5FA;
+  box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.28);
+}
+
+.sc-bottom-left {
+  position: absolute;
+  left: 42px;
+  bottom: 36px;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: textSlideIn 0.9s cubic-bezier(0.16, 1, 0.3, 1) 0.30s both;
+}
+.sc-aperture-mark {
+  width: 28px;
+  height: 28px;
+  color: #0B4CE0;
+}
+[data-theme="dark"] .sc-aperture-mark {
+  color: #4B8EFF;
+}
+.sc-desc {
+  font-size: 14px;
+  line-height: 1.38;
+  font-weight: 600;
+  color: #334155;
+  max-width: 240px;
+}
+.sc-desc strong {
+  color: #0B1528;
+  font-weight: 800;
+}
+[data-theme="dark"] .sc-desc {
+  color: #94A3B8;
+}
+[data-theme="dark"] .sc-desc strong {
+  color: #F8FAFC;
+}
+
+.sc-bottom-right {
+  position: absolute;
+  right: 42px;
+  bottom: 36px;
+  z-index: 8;
+  text-align: right;
+  animation: textSlideIn 0.9s cubic-bezier(0.16, 1, 0.3, 1) 0.36s both;
+}
+.sc-br-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #0B4CE0;
+  letter-spacing: 0.4px;
+  margin-bottom: 2px;
+}
+.sc-br-val {
+  font-size: 32px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -1px;
+  color: #0D1628;
+  font-variant-numeric: tabular-nums;
+}
+.sc-br-sub {
+  margin-top: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1.4px;
+  color: #475569;
+  text-transform: uppercase;
+}
+[data-theme="dark"] .sc-br-label {
+  color: #60A5FA;
+}
+[data-theme="dark"] .sc-br-val {
+  color: #FFFFFF;
+}
+[data-theme="dark"] .sc-br-sub {
+  color: #94A3B8;
+}
+
+@keyframes textSlideIn {
+  0% {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ── 3D VOLUMETRIC CANVAS SPHERE + CORE LOCK STAGE ── */
+.soc-3d-stage {
+  position: relative;
+  width: min(560px, 86%);
+  height: min(560px, 86%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 4;
+  perspective: 1100px;
+}
+
+#soc-3d-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+/* Inner Glowing Sapphire Core Aperture (Replaces video's 'open'/brain circle cleanly with permanent live 3D SOC lock) */
+.soc-core-portal {
+  position: relative;
+  width: 176px;
+  height: 176px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform-style: preserve-3d;
+  perspective: 900px;
+  background: radial-gradient(circle at 38% 32%, #1D63F0 0%, #0B4CE0 32%, #051F75 68%, #020B2B 100%);
+  box-shadow:
+    0 0 0 1px rgba(147, 197, 253, 0.35),
+    0 0 42px rgba(11, 76, 224, 0.55),
+    0 18px 48px rgba(3, 16, 62, 0.55),
+    inset 0 6px 20px rgba(255, 255, 255, 0.25),
+    inset 0 -14px 28px rgba(2, 8, 30, 0.8);
+  animation: portalBloom 1.05s cubic-bezier(0.16, 1, 0.3, 1) 0.12s both;
+  transition: box-shadow 0.35s ease, transform 0.35s ease;
+}
+
+.soc-3d-stage:hover .soc-core-portal,
+.soc-3d-stage.auth-focus .soc-core-portal {
+  box-shadow:
+    0 0 0 1.5px rgba(191, 219, 254, 0.60),
+    0 0 64px rgba(29, 99, 240, 0.78),
+    0 22px 54px rgba(3, 16, 62, 0.65),
+    inset 0 8px 24px rgba(255, 255, 255, 0.35),
+    inset 0 -16px 32px rgba(2, 8, 30, 0.85);
+}
+
+@keyframes portalBloom {
+  0% {
+    opacity: 0;
+    transform: scale(0.12) translateZ(-120px);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.04) translateZ(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateZ(0);
+  }
+}
+
+/* Counter-rotating 3D Orbital Gyroscope Rings around the Core Lock */
+.gyro-ring {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+  transform-style: preserve-3d;
+}
+.gyro-ring.r1 {
+  inset: -16px;
+  border: 1.5px solid rgba(147, 197, 253, 0.55);
+  border-top-color: #FFFFFF;
+  border-bottom-color: transparent;
+  box-shadow: 0 0 18px rgba(75, 142, 255, 0.35);
+  animation: gyroOrbit1 9s linear infinite;
+}
+.gyro-ring.r2 {
+  inset: -28px;
+  border: 1px dashed rgba(96, 165, 250, 0.45);
+  border-left-color: #FFFFFF;
+  animation: gyroOrbit2 14s linear infinite;
+}
+.gyro-ring.r3 {
+  inset: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-right-color: rgba(147, 197, 253, 0.85);
+  animation: spinRing 6s linear infinite reverse;
+}
+
+@keyframes gyroOrbit1 {
+  0%   { transform: rotateX(64deg) rotateY(-18deg) rotateZ(0deg); }
+  100% { transform: rotateX(64deg) rotateY(-18deg) rotateZ(360deg); }
+}
+@keyframes gyroOrbit2 {
+  0%   { transform: rotateX(-58deg) rotateY(26deg) rotateZ(360deg); }
+  100% { transform: rotateX(-58deg) rotateY(26deg) rotateZ(0deg); }
+}
+
+/* True Extruded 3D SOC Padlock Assembly */
+.lock-3d-gimbal {
+  position: relative;
+  width: 96px;
+  height: 110px;
+  transform-style: preserve-3d;
+  transition: transform 0.16s ease-out;
+  animation: lockFloat3D 6s ease-in-out infinite;
+}
+
+@keyframes lockFloat3D {
+  0%, 100% {
+    transform: rotateY(-12deg) rotateX(6deg) translateY(0px);
+  }
+  50% {
+    transform: rotateY(12deg) rotateX(-5deg) translateY(-5px);
+  }
+}
+
+.lock-layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform-style: preserve-3d;
+  pointer-events: none;
+}
+.lock-layer.back-shadow {
+  transform: translateZ(-12px);
+  filter: blur(4px);
+  opacity: 0.55;
+}
+.lock-layer.depth-3 { transform: translateZ(-8px); opacity: 0.88; }
+.lock-layer.depth-2 { transform: translateZ(-4px); opacity: 0.94; }
+.lock-layer.depth-1 { transform: translateZ(0px); }
+.lock-layer.front-face { transform: translateZ(6px); }
+.lock-layer.front-glass { transform: translateZ(12px); }
+
+/* Keyway Core Radiance Pulse */
+.keyhole-beacon {
+  animation: keyholePulse 2.4s ease-in-out infinite;
+}
+@keyframes keyholePulse {
+  0%, 100% { opacity: 0.75; filter: drop-shadow(0 0 6px #60A5FA); }
+  50% { opacity: 1; filter: drop-shadow(0 0 14px #FFFFFF); }
+}
+
+/* Floating SOC hardware pill below core sphere */
+.soc-lock-caption {
+  position: absolute;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid rgba(11, 76, 224, 0.18);
+  box-shadow: 0 8px 24px rgba(7, 25, 72, 0.10);
+  backdrop-filter: blur(8px);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 1.8px;
+  color: #0B4CE0;
+  text-transform: uppercase;
+  white-space: nowrap;
+  z-index: 8;
+}
+[data-theme="dark"] .soc-lock-caption {
+  background: rgba(15, 29, 61, 0.82);
+  border-color: rgba(75, 142, 255, 0.34);
+  color: #BFDBFE;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
+@keyframes pulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.65; transform: scale(0.86); }
 }
 
 /* ── RIGHT PANEL (FORM AREA) ── */
@@ -210,6 +526,7 @@ body {
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  padding: 20px;
 }
 
 /* Soft ambient radial glow */
@@ -219,18 +536,17 @@ body {
   width: 520px;
   height: 520px;
   border-radius: 50%;
-  background: radial-gradient(circle, var(--tint), transparent 70%);
-  right: -100px;
-  top: -120px;
-  opacity: 0.9;
+  background: radial-gradient(circle, rgba(11, 76, 224, 0.09), transparent 70%);
+  right: -110px;
+  top: -130px;
   pointer-events: none;
 }
 
 /* Top Right Theme Toggle */
 .login-theme-toggle {
   position: absolute !important;
-  top: 32px !important;
-  right: 36px !important;
+  top: 30px !important;
+  right: 34px !important;
   z-index: 25 !important;
   background: var(--card) !important;
   border: 1px solid var(--line) !important;
@@ -247,13 +563,16 @@ body {
   margin-bottom: 24px;
 }
 .mobile-brand .brand-logo-box {
-  width: 84px;
-  height: 84px;
+  width: 82px;
+  height: 82px;
   border-radius: 22px;
   margin: 0 auto 12px;
-  background: linear-gradient(135deg, var(--lp1), var(--lp2));
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  box-shadow: 0 10px 24px rgba(17, 69, 119, 0.2);
+  background: linear-gradient(145deg, #04195E, #0B4CE0 60%, #1D63F0);
+  border: 1px solid rgba(147, 197, 253, 0.35);
+  box-shadow: 0 12px 28px rgba(11, 76, 224, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 .mobile-brand .mb-title {
   font-size: 26px;
@@ -280,11 +599,23 @@ body {
   box-sizing: border-box !important;
   background: var(--card);
   border-radius: 24px;
-  padding: 44px 42px 40px;
+  padding: 42px 40px 36px;
   box-shadow: var(--shadow);
   border: 1px solid var(--line);
   z-index: 10;
   transition: opacity 0.4s ease, transform 0.4s ease;
+  animation: cardReveal 0.85s cubic-bezier(0.16, 1, 0.3, 1) 0.1s both;
+}
+
+@keyframes cardReveal {
+  0% {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 /* Card Header */
@@ -292,8 +623,8 @@ body {
   display: flex;
   align-items: center;
   gap: 16px;
-  margin-bottom: 30px;
-  padding-bottom: 24px;
+  margin-bottom: 28px;
+  padding-bottom: 22px;
   border-bottom: 1px solid var(--line);
 }
 .card-mini-logo {
@@ -315,6 +646,14 @@ body {
 }
 .card-hd .t b {
   color: var(--g1);
+}
+[data-theme="dark"] .card-hd .t b,
+[data-theme="dark"] .fg-link,
+[data-theme="dark"] .card-sec-foot .foot-status {
+  color: #60A5FA !important;
+}
+[data-theme="dark"] .card-sec-foot .foot-dot {
+  background: #60A5FA !important;
 }
 .card-hd .u {
   font-size: 10.5px;
@@ -351,7 +690,7 @@ body {
 }
 .input-wrap:focus-within {
   border-color: var(--g1);
-  box-shadow: 0 0 0 4px rgba(17, 69, 119, 0.16);
+  box-shadow: 0 0 0 4px rgba(11, 76, 224, 0.16);
   background: var(--card);
 }
 .input-wrap svg.input-icon {
@@ -365,20 +704,31 @@ body {
   stroke: var(--g1);
 }
 
+#login-form .input-wrap input[type="text"],
+#login-form .input-wrap input[type="password"],
 .input-wrap input {
   flex: 1;
   min-width: 0 !important;
   width: 100% !important;
-  height: 100%;
-  border: none !important;
+  height: 100% !important;
+  border: 0 !important;
+  border-width: 0 !important;
+  border-radius: 0 !important;
   background: transparent !important;
   outline: none !important;
   color: var(--text) !important;
   font-family: inherit;
   font-size: 14.5px;
   font-weight: 500;
-  padding: 0;
+  padding: 0 !important;
+  margin: 0 !important;
   box-shadow: none !important;
+}
+.input-wrap input:-webkit-autofill,
+.input-wrap input:-webkit-autofill:focus {
+  -webkit-box-shadow: 0 0 0 1000px var(--input) inset !important;
+  -webkit-text-fill-color: var(--text) !important;
+  caret-color: var(--text);
 }
 .input-wrap input::placeholder {
   color: var(--muted);
@@ -513,13 +863,13 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 14px 28px rgba(17, 69, 119, 0.32);
+  box-shadow: 0 14px 28px rgba(11, 76, 224, 0.28);
   cursor: pointer;
   transition: transform 0.2s ease, box-shadow 0.2s ease, opacity 0.2s ease;
 }
 .access-btn:hover {
   transform: translateY(-1px);
-  box-shadow: 0 18px 36px rgba(17, 69, 119, 0.40);
+  box-shadow: 0 18px 36px rgba(11, 76, 224, 0.36);
 }
 .access-btn:active {
   transform: translateY(0);
@@ -532,6 +882,32 @@ body {
   opacity: 0.65;
   cursor: not-allowed;
   transform: none;
+}
+
+.card-sec-foot {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+.card-sec-foot .foot-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--g1);
+}
+.card-sec-foot .foot-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--g1);
 }
 
 /* Button Spinner */
@@ -548,7 +924,7 @@ body {
   to { transform: rotate(360deg); }
 }
 
-/* ── POST-LOGIN ANIMATION: HIGH CONTRAST DARK GREEN THEME ── */
+/* ── POST-LOGIN ANIMATION: ROYAL BLUE & WHITE HIGH-CONTRAST OVERLAY ── */
 .login-success {
   position: fixed;
   inset: 0;
@@ -561,7 +937,7 @@ body {
   justify-content: center;
   opacity: 0;
   pointer-events: none;
-  background: radial-gradient(circle at 50% 45%, #0B2440 0%, #051424 70%, #020810 100%);
+  background: radial-gradient(circle at 50% 45%, #0A2563 0%, #051132 70%, #020817 100%);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   transition: opacity 0.5s cubic-bezier(0.16, 1, 0.3, 1);
@@ -571,7 +947,7 @@ body {
   pointer-events: all;
 }
 
-/* Floating Mint Particles */
+/* Floating Particles */
 .ls-particles {
   position: absolute;
   inset: 0;
@@ -615,13 +991,13 @@ body {
 }
 .ls-avatar-wrap::before {
   inset: -12px;
-  border: 1.5px solid #206EAF;
-  box-shadow: 0 0 18px rgba(32, 110, 175, 0.35);
+  border: 1.5px solid #3B82F6;
+  box-shadow: 0 0 18px rgba(59, 130, 246, 0.4);
   animation: spinRing 4s linear infinite;
 }
 .ls-avatar-wrap::after {
   inset: -24px;
-  border: 1px dashed rgba(32, 110, 175, 0.45);
+  border: 1px dashed rgba(147, 197, 253, 0.45);
   animation: spinRing 8s linear infinite reverse;
 }
 @keyframes spinRing {
@@ -633,17 +1009,17 @@ body {
   width: 90px;
   height: 90px;
   border-radius: 50%;
-  background: rgba(32, 110, 175, 0.14);
-  border: 2px solid #2575BC;
+  background: rgba(29, 99, 240, 0.16);
+  border: 2px solid #4B8EFF;
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 0 32px rgba(32, 110, 175, 0.5);
+  box-shadow: 0 0 32px rgba(29, 99, 240, 0.5);
 }
 .ls-avatar svg {
   width: 42px;
   height: 42px;
-  stroke: #2575BC;
+  stroke: #93C5FD;
   fill: none;
   stroke-width: 2;
 }
@@ -653,10 +1029,10 @@ body {
   font-size: 13px;
   font-weight: 800;
   letter-spacing: 5px;
-  color: #38BDF8;
+  color: #60A5FA;
   text-transform: uppercase;
   margin-bottom: 8px;
-  text-shadow: 0 0 18px rgba(56, 189, 248, 0.7);
+  text-shadow: 0 0 18px rgba(96, 165, 250, 0.7);
 }
 .ls-username {
   font-size: 26px;
@@ -673,8 +1049,8 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
-  background: rgba(32, 110, 175, 0.14);
-  border: 1px solid rgba(32, 110, 175, 0.38);
+  background: rgba(29, 99, 240, 0.18);
+  border: 1px solid rgba(96, 165, 250, 0.4);
   border-radius: 9999px;
   padding: 7px 18px;
 }
@@ -682,18 +1058,31 @@ body {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #38BDF8;
-  box-shadow: 0 0 10px #38BDF8;
+  background: #60A5FA;
+  box-shadow: 0 0 10px #60A5FA;
   animation: pulseDot 1.5s ease-in-out infinite;
 }
 .ls-stxt {
   font-size: 11px;
   font-weight: 700;
-  color: #7CF2BE;
+  color: #DBEAFE;
   letter-spacing: 2px;
 }
 
 /* ── RESPONSIVE RULES ── */
+@media (max-width: 1120px) {
+  .login-left {
+    flex: 0 0 50%;
+    max-width: 50%;
+    padding: 14px 0 14px 14px;
+  }
+  .sc-top-left, .sc-bottom-left { left: 28px; }
+  .sc-top-right, .sc-bottom-right { right: 28px; }
+  .sc-hero-metric { font-size: 52px; }
+  .soc-3d-stage { width: 420px; height: 420px; }
+  .soc-core-portal { width: 152px; height: 152px; }
+}
+
 @media (max-width: 900px) {
   html, body, .page-container {
     overflow-x: hidden !important;
@@ -781,65 +1170,139 @@ body {
 
 {% block content %}
 <div class="login-split">
-  <!-- ── LEFT BRAND PANEL (~52%) ── -->
+  <!-- ── LEFT SHOWCASE PANEL (~54% FIGMA + BLENDER 3D KINETIC SPHERE) ── -->
   <div class="login-left">
-    <!-- Angular Polygon Shapes -->
-    <div class="login-shape s1"></div>
-    <div class="login-shape s2"></div>
-    <div class="login-shape s3"></div>
+    <div class="showcase-frame" id="showcase-frame">
+      <div class="showcase-grid-bg"></div>
 
-    <!-- Concentric Technical Rings -->
-    <svg class="login-rings" width="760" height="760" viewBox="0 0 760 760" fill="none" stroke="#ffffff">
-      <circle cx="380" cy="380" r="150" stroke-opacity=".25"/>
-      <circle cx="380" cy="380" r="230" stroke-opacity=".18"/>
-      <circle cx="380" cy="380" r="310" stroke-opacity=".12" stroke-dasharray="3 9"/>
-      <circle cx="380" cy="380" r="375" stroke-opacity=".08"/>
-    </svg>
-
-    <!-- 4 Corner Technical Tags -->
-    <div class="corner-tag lt">SYS_AUTH v2.4</div>
-    <div class="corner-tag lt2">STATUS: ONLINE</div>
-    <div class="corner-tag lf">
-      <span class="status-glow-dot"></span>
-      SECURE CONNECTION ESTABLISHED
-    </div>
-    <div class="corner-tag lr">ENC: AES-256 &nbsp;|&nbsp; v2.4.1</div>
-
-    <!-- Center Brand Showcase -->
-    <div class="brand-center">
-      <div class="brand-logo-box">
-        <!-- Project Padlock SVG (White / Mint Theme for Green Brand Panel) -->
-        <svg viewBox="0 0 100 100" width="88" height="88" style="filter: drop-shadow(0 0 12px rgba(96, 165, 250, 0.4));">
-          <defs>
-            <linearGradient id="padlockGradLeft" x1="0%" y1="0%" x2="0%" y2="100%">
-              <stop offset="0%" stop-color="#ffffff" />
-              <stop offset="100%" stop-color="#EAF2FA" />
-            </linearGradient>
-          </defs>
-          <circle cx="50" cy="50" r="44" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-dasharray="8 4 2 4 12 4" stroke-linecap="round" stroke-opacity="0.55">
-            <animateTransform attributeName="transform" type="rotate" from="0 50 50" to="360 50 50" dur="20s" repeatCount="indefinite" />
-          </circle>
-          <circle cx="50" cy="50" r="37" fill="none" stroke="#60A5FA" stroke-width="0.8" stroke-opacity="0.45"></circle>
-          <circle cx="50" cy="50" r="31" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-dasharray="20 10 40 10" stroke-linecap="round" stroke-opacity="0.75">
-            <animateTransform attributeName="transform" type="rotate" from="360 50 50" to="0 50 50" dur="15s" repeatCount="indefinite" />
-          </circle>
-          <circle cx="50" cy="13" r="2.2" fill="#60A5FA"><animate attributeName="opacity" values="0.3;1;0.3" dur="3s" repeatCount="indefinite"/></circle>
-          <circle cx="87" cy="50" r="2.2" fill="#60A5FA"><animate attributeName="opacity" values="0.3;1;0.3" dur="4s" repeatCount="indefinite"/></circle>
-          <circle cx="13" cy="50" r="2.2" fill="#60A5FA"><animate attributeName="opacity" values="0.3;1;0.3" dur="5s" repeatCount="indefinite"/></circle>
-          <path d="M37 45 V 36 A 13 13 0 0 1 63 36 V 45" fill="none" stroke="url(#padlockGradLeft)" stroke-width="7" stroke-linecap="round"></path>
-          <rect x="27" y="44" width="46" height="34" rx="7" ry="7" fill="url(#padlockGradLeft)"></rect>
-          <circle cx="50" cy="55" r="4.2" fill="#04195E"></circle>
-          <path d="M48 57 L46 66 L54 66 L52 57 Z" fill="#04195E"></path>
-        </svg>
+      <!-- Top-Left Editorial Hero Block (Reference-matched Figma Typography) -->
+      <div class="sc-top-left">
+        <div class="sc-brand-tag"><b>B</b>Smart<span class="sc-slash">/</span></div>
+        <div class="sc-hero-metric">24/7</div>
+        <div class="sc-hero-sub">active threat telemetry</div>
       </div>
 
-      <div class="brand-title"><b>B</b>Smart</div>
-      <div class="brand-soc">SOC</div>
-      <div class="brand-by">BY BCITS SMARTER SOLUTIONS</div>
+      <!-- Top-Right Tag -->
+      <div class="sc-top-right">
+        <span><span class="slash">/</span>SOC</span>
+        <span class="sc-live-pill"><span class="sc-live-dot"></span>ONLINE</span>
+      </div>
+
+      <!-- Centerpiece: Blender-Style 3D Royal Blue Volumetric Sphere + Live 3D SOC Padlock -->
+      <div class="soc-3d-stage" id="soc-3d-stage">
+        <canvas id="soc-3d-canvas"></canvas>
+
+        <!-- Glowing Sapphire Inner Core With Live Multi-Layer 3D SOC Lock (Immediate motion, no click barrier) -->
+        <div class="soc-core-portal" id="soc-core-portal">
+          <div class="gyro-ring r1"></div>
+          <div class="gyro-ring r2"></div>
+          <div class="gyro-ring r3"></div>
+
+          <div class="lock-3d-gimbal" id="lock-3d-gimbal">
+            <!-- Back Shadow Layer -->
+            <div class="lock-layer back-shadow">
+              <svg viewBox="0 0 100 110" width="94" height="104">
+                <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 48" fill="none" stroke="#020B2B" stroke-width="10" stroke-linecap="round"/>
+                <rect x="20" y="47" width="60" height="45" rx="11" ry="11" fill="#020B2B"/>
+              </svg>
+            </div>
+            <!-- Deep Cobalt Extrusion Layer 3 -->
+            <div class="lock-layer depth-3">
+              <svg viewBox="0 0 100 110" width="94" height="104">
+                <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 48" fill="none" stroke="#1D4ED8" stroke-width="9.5" stroke-linecap="round"/>
+                <rect x="20" y="47" width="60" height="45" rx="11" ry="11" fill="#1E40AF"/>
+              </svg>
+            </div>
+            <!-- Mid Metallic Layer 2 -->
+            <div class="lock-layer depth-2">
+              <svg viewBox="0 0 100 110" width="94" height="104">
+                <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 48" fill="none" stroke="#60A5FA" stroke-width="9" stroke-linecap="round"/>
+                <rect x="20" y="47" width="60" height="45" rx="11" ry="11" fill="#2563EB"/>
+              </svg>
+            </div>
+            <!-- Bright Bevel Edge Layer 1 -->
+            <div class="lock-layer depth-1">
+              <svg viewBox="0 0 100 110" width="94" height="104">
+                <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 48" fill="none" stroke="#BFDBFE" stroke-width="8.5" stroke-linecap="round"/>
+                <rect x="20" y="47" width="60" height="45" rx="11" ry="11" fill="#93C5FD"/>
+              </svg>
+            </div>
+            <!-- Front Brushed-White & Ice-Blue Padlock Face -->
+            <div class="lock-layer front-face">
+              <svg viewBox="0 0 100 110" width="94" height="104">
+                <defs>
+                  <linearGradient id="lockShackle3D" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stop-color="#FFFFFF"/>
+                    <stop offset="55%" stop-color="#E2ECFF"/>
+                    <stop offset="100%" stop-color="#93C5FD"/>
+                  </linearGradient>
+                  <linearGradient id="lockBody3D" x1="15%" y1="0%" x2="85%" y2="100%">
+                    <stop offset="0%" stop-color="#FFFFFF"/>
+                    <stop offset="52%" stop-color="#EDF3FF"/>
+                    <stop offset="100%" stop-color="#C7DAFF"/>
+                  </linearGradient>
+                  <linearGradient id="keywayGlow" x1="0%" y1="0%" x2="0%" y2="100%">
+                    <stop offset="0%" stop-color="#1D63F0"/>
+                    <stop offset="100%" stop-color="#051F75"/>
+                  </linearGradient>
+                </defs>
+                <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 48" fill="none" stroke="url(#lockShackle3D)" stroke-width="8" stroke-linecap="round"/>
+                <rect x="20" y="47" width="60" height="45" rx="11" ry="11" fill="url(#lockBody3D)" stroke="#FFFFFF" stroke-width="1.2"/>
+                <!-- Precision inner bezel groove -->
+                <rect x="25" y="52" width="50" height="35" rx="7.5" ry="7.5" fill="none" stroke="#0B4CE0" stroke-opacity="0.22" stroke-width="1.2"/>
+                <!-- Glowing Keyhole Shield Core -->
+                <g class="keyhole-beacon">
+                  <circle cx="50" cy="64.5" r="5.4" fill="url(#keywayGlow)"/>
+                  <path d="M47.6 67.5 L45.8 78.5 L54.2 78.5 L52.4 67.5 Z" fill="url(#keywayGlow)"/>
+                </g>
+              </svg>
+            </div>
+            <!-- Specular Glass Highlight Sheen (Rounded-rect clipped) -->
+            <div class="lock-layer front-glass">
+              <svg viewBox="0 0 100 110" width="94" height="104">
+                <defs>
+                  <clipPath id="lockBodyClip3D">
+                    <rect x="20" y="47" width="60" height="45" rx="11" ry="11"/>
+                  </clipPath>
+                </defs>
+                <path d="M20 47 L76 47 L46 92 L20 92 Z" fill="rgba(255,255,255,0.28)" clip-path="url(#lockBodyClip3D)"/>
+              </svg>
+            </div>
+          </div>
+        </div>
+
+        <div class="soc-lock-caption">
+          <span class="sc-live-dot"></span>
+          <span>SYS_AUTH // ZERO-TRUST LOCK</span>
+        </div>
+      </div>
+
+      <!-- Bottom-Left Editorial Copy -->
+      <div class="sc-bottom-left">
+        <svg class="sc-aperture-mark" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="16" cy="16" r="12" stroke-opacity="0.35"/>
+          <circle cx="16" cy="16" r="7" stroke-dasharray="6 4"/>
+          <circle cx="16" cy="16" r="2.2" fill="currentColor"/>
+          <line x1="16" y1="1" x2="16" y2="6"/>
+          <line x1="16" y1="26" x2="16" y2="31"/>
+          <line x1="1" y1="16" x2="6" y2="16"/>
+          <line x1="26" y1="16" x2="31" y2="16"/>
+        </svg>
+        <div class="sc-desc">
+          A unified <strong>SOC command platform</strong> for real-time infrastructure defense.
+        </div>
+      </div>
+
+      <!-- Bottom-Right Security Telemetry Metric -->
+      <div class="sc-bottom-right">
+        <div class="sc-br-label">Security Standard</div>
+        <div class="sc-br-val">AES-256</div>
+        <div class="sc-br-sub">BY BCITS SMARTER SOLUTIONS &bull; V2.4.1</div>
+      </div>
     </div>
   </div>
 
-  <!-- ── RIGHT FORM AREA (~48%) ── -->
+  <!-- ── RIGHT FORM AREA (~46%) ── -->
   <div class="login-right">
     <!-- Sun / Moon Theme Switch Component -->
     <button id="theme-toggle-btn" class="theme-toggle-btn login-theme-toggle" onclick="toggleTheme()" type="button" title="Switch Theme (Light / Dark)" aria-label="Switch Theme">
@@ -939,11 +1402,16 @@ body {
           <span id="login-btn-txt">ACCESS</span>
         </button>
       </form>
+
+      <div class="card-sec-foot">
+        <span class="foot-status"><span class="foot-dot"></span> SECURE CONNECTION</span>
+        <span>SYS_AUTH v2.4</span>
+      </div>
     </div>
   </div>
 </div>
 
-<!-- ── SUCCESS ANIMATION OVERLAY (DARK GREEN HIGH-CONTRAST) ── -->
+<!-- ── SUCCESS ANIMATION OVERLAY ── -->
 <div class="login-success" id="login-success">
   <div class="ls-particles">
     <div class="ls-pt"></div>
@@ -980,6 +1448,311 @@ body {
     if (p === 'dark' || p === 'light') {
       document.documentElement.setAttribute('data-theme', p);
     }
+  })();
+
+  // ── 3D VOLUMETRIC BLENDER-STYLE KINETIC ROYAL BLUE SPHERE + GIMBAL PARALLAX ──
+  (function initSoc3DSphere() {
+    const canvas = document.getElementById('soc-3d-canvas');
+    const stage = document.getElementById('soc-3d-stage');
+    const frame = document.getElementById('showcase-frame');
+    const gimbal = document.getElementById('lock-3d-gimbal');
+    if (!canvas || !stage) return;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const STRAND_COUNT = 1650;
+    const MOTE_COUNT = 28;
+    const strands = [];
+    const motes = [];
+    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+
+    // Coherent Blender-style plush fur clump distribution on layered spherical shells
+    for (let i = 0; i < STRAND_COUNT; i++) {
+      const y = 1 - (i / (STRAND_COUNT - 1)) * 2;
+      const rSlice = Math.sqrt(Math.max(0, 1 - y * y));
+      const theta = goldenAngle * i;
+      const x = Math.cos(theta) * rSlice;
+      const z = Math.sin(theta) * rSlice;
+
+      const len = Math.sqrt(x * x + y * y) || 1;
+      const t1x = -y / len;
+      const t1y = x / len;
+      const t1z = 0;
+      const t2x = y * t1z - z * t1y;
+      const t2y = z * t1x - x * t1z;
+      const t2z = x * t1y - y * t1x;
+
+      // Regional clump swirl so nearby hair tufts flow organically together instead of stiff spikes
+      const clumpAngle = Math.sin(x * 3.8 + z * 2.9) * 1.4 + Math.cos(y * 4.1) * 1.1;
+      const tier = (i % 5);
+      strands.push({
+        nx: x, ny: y, nz: z,
+        t1x, t1y, t1z, t2x, t2y, t2z,
+        phase: (i * 0.23) % (Math.PI * 2),
+        clumpAngle,
+        freq: 0.75 + (i % 6) * 0.14,
+        innerFrac: 0.34 + (i % 5) * 0.045,
+        outerFrac: 0.66 + ((i * 19) % 100) / 100 * 0.21,
+        curlAmp: 0.16 + ((i * 11) % 10) * 0.015,
+        bendAmp: 0.12 + ((i * 7) % 8) * 0.015,
+        width: tier === 0 ? 2.6 : (tier <= 2 ? 1.85 : 1.25),
+        hueShift: (i * 17) % 100,
+      });
+    }
+
+    for (let j = 0; j < MOTE_COUNT; j++) {
+      const a = (j / MOTE_COUNT) * Math.PI * 2;
+      const yM = Math.sin(j * 1.7) * 0.85;
+      const rad = 0.76 + (j % 5) * 0.07;
+      motes.push({
+        ang: a,
+        yFrac: yM,
+        radFrac: rad,
+        speed: 0.25 + (j % 4) * 0.12,
+        size: 1.2 + (j % 3) * 0.9,
+      });
+    }
+
+    let width = 560, height = 560, dpr = 1;
+    function resize() {
+      const rect = stage.getBoundingClientRect();
+      width = Math.max(280, rect.width || 560);
+      height = Math.max(280, rect.height || 560);
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    resize();
+    window.addEventListener('resize', resize);
+
+    let targetRotX = 0.06, targetRotY = 0.0;
+    let curRotX = 0.06, curRotY = 0.0;
+    let hovering = false;
+    let hoverBoost = 0;
+
+    if (frame) {
+      frame.addEventListener('mousemove', function(e) {
+        const rect = frame.getBoundingClientRect();
+        const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+        const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
+        targetRotY = nx * 0.42;
+        targetRotX = -ny * 0.34;
+        hovering = true;
+        if (gimbal) {
+          gimbal.style.transform = `rotateY(${(nx * 20).toFixed(2)}deg) rotateX(${(-ny * 15).toFixed(2)}deg)`;
+        }
+      });
+      frame.addEventListener('mouseleave', function() {
+        hovering = false;
+        targetRotY = 0;
+        targetRotX = 0.06;
+        if (gimbal) gimbal.style.transform = '';
+      });
+    }
+
+    const pwInput = document.getElementById('password');
+    const userInput = document.getElementById('username');
+    [pwInput, userInput].forEach(inp => {
+      if (!inp) return;
+      inp.addEventListener('focus', () => stage.classList.add('auth-focus'));
+      inp.addEventListener('blur', () => stage.classList.remove('auth-focus'));
+    });
+
+    const startTime = performance.now();
+    const projected = new Array(STRAND_COUNT);
+
+    function drawFrame(nowMs) {
+      const elapsed = (nowMs - startTime) * 0.001;
+      // Entrance bloom from dot -> full volumetric sphere (matches video 00:01 -> 00:02)
+      const pRaw = Math.min(1, elapsed / 0.95);
+      const introScale = 1 - Math.pow(1 - pRaw, 3);
+
+      curRotY += (targetRotY - curRotY) * 0.07;
+      curRotX += (targetRotX - curRotX) * 0.07;
+      hoverBoost += ((hovering || stage.classList.contains('auth-focus') ? 1 : 0) - hoverBoost) * 0.08;
+
+      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+      ctx.clearRect(0, 0, width, height);
+
+      const cx = width * 0.5;
+      const cy = height * 0.5;
+      const R = Math.min(width, height) * 0.45 * introScale;
+      if (R < 4) {
+        requestAnimationFrame(drawFrame);
+        return;
+      }
+
+      // Soft ambient volumetric aura behind the Royal Blue sphere
+      const auraGrad = ctx.createRadialGradient(cx, cy, R * 0.25, cx, cy, R * 1.16);
+      if (isDark) {
+        auraGrad.addColorStop(0, 'rgba(29, 99, 240, 0.50)');
+        auraGrad.addColorStop(0.55, 'rgba(11, 76, 224, 0.24)');
+        auraGrad.addColorStop(1, 'rgba(5, 9, 20, 0)');
+      } else {
+        auraGrad.addColorStop(0, 'rgba(11, 76, 224, 0.28)');
+        auraGrad.addColorStop(0.60, 'rgba(59, 130, 246, 0.13)');
+        auraGrad.addColorStop(1, 'rgba(244, 247, 252, 0)');
+      }
+      ctx.fillStyle = auraGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, R * 1.16, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Plush radial velvet body under-sphere (creates dense Blender fur volume silhouette)
+      const bodyGrad = ctx.createRadialGradient(cx - R * 0.08, cy - R * 0.08, R * 0.18, cx, cy, R * 0.78);
+      if (isDark) {
+        bodyGrad.addColorStop(0, 'rgba(29, 99, 240, 0.75)');
+        bodyGrad.addColorStop(0.55, 'rgba(6, 36, 126, 0.85)');
+        bodyGrad.addColorStop(0.84, 'rgba(3, 18, 68, 0.55)');
+        bodyGrad.addColorStop(1, 'rgba(5, 9, 20, 0)');
+      } else {
+        bodyGrad.addColorStop(0, 'rgba(11, 76, 224, 0.62)');
+        bodyGrad.addColorStop(0.56, 'rgba(5, 31, 117, 0.76)');
+        bodyGrad.addColorStop(0.84, 'rgba(7, 41, 138, 0.38)');
+        bodyGrad.addColorStop(1, 'rgba(244, 247, 252, 0)');
+      }
+      ctx.fillStyle = bodyGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, R * 0.78, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Rotation angles (smooth continuous turntable + pointer tilt)
+      const ry = elapsed * (0.20 + hoverBoost * 0.14) + curRotY;
+      const rx = curRotX + Math.sin(elapsed * 0.35) * 0.08;
+      const cosY = Math.cos(ry), sinY = Math.sin(ry);
+      const cosX = Math.cos(rx), sinX = Math.sin(rx);
+      const fov = 720;
+
+      // Project all 3D curved filaments with organic tuft bending
+      for (let i = 0; i < STRAND_COUNT; i++) {
+        const s = strands[i];
+        const tWave = elapsed * (1.05 + hoverBoost * 0.65) * s.freq + s.phase;
+        const cFlow = s.clumpAngle + Math.sin(tWave) * 0.45;
+        const swirl1 = Math.cos(cFlow) * s.curlAmp * (1 + hoverBoost * 0.25);
+        const swirl2 = Math.sin(cFlow) * s.curlAmp * (1 + hoverBoost * 0.25);
+
+        const r1 = R * s.innerFrac;
+        const r2 = R * (s.outerFrac + Math.sin(tWave * 0.55) * 0.025);
+
+        const ox = s.nx * r1;
+        const oy = s.ny * r1;
+        const oz = s.nz * r1;
+
+        const tx = s.nx * r2 + (s.t1x * swirl1 + s.t2x * swirl2) * r2;
+        const ty = s.ny * r2 + (s.t1y * swirl1 + s.t2y * swirl2) * r2;
+        const tz = s.nz * r2 + (s.t1z * swirl1 + s.t2z * swirl2) * r2;
+
+        // Rotate start & tip in 3D space (Ry then Rx)
+        const ox1 = ox * cosY - oz * sinY;
+        const oz1 = ox * sinY + oz * cosY;
+        const oy2 = oy * cosX - oz1 * sinX;
+        const oz2 = oy * sinX + oz1 * cosX;
+
+        const tx1 = tx * cosY - tz * sinY;
+        const tz1 = tx * sinY + tz * cosY;
+        const ty2 = ty * cosX - tz1 * sinX;
+        const tz2 = ty * sinX + tz1 * cosX;
+
+        // Pronounced organic curve bow at midpoint so hair reads lush and furry rather than rigid spikes
+        const bend = s.bendAmp * R * 0.48;
+        const mxRaw = (ox + tx) * 0.5 + (s.t1x * Math.cos(cFlow + 0.9) + s.t2x * Math.sin(cFlow + 0.9)) * bend;
+        const myRaw = (oy + ty) * 0.5 + (s.t1y * Math.cos(cFlow + 0.9) + s.t2y * Math.sin(cFlow + 0.9)) * bend;
+        const mzRaw = (oz + tz) * 0.5 + (s.t1z * Math.cos(cFlow + 0.9) + s.t2z * Math.sin(cFlow + 0.9)) * bend;
+        const mx1 = mxRaw * cosY - mzRaw * sinY;
+        const mz1 = mxRaw * sinY + mzRaw * cosY;
+        const my2 = myRaw * cosX - mz1 * sinX;
+        const mz2 = myRaw * sinX + mz1 * cosX;
+
+        const p1 = fov / (fov - oz2);
+        const p2 = fov / (fov - tz2);
+        const pm = fov / (fov - mz2);
+
+        projected[i] = {
+          z: (oz2 + tz2) * 0.5,
+          x1: cx + ox1 * p1,
+          y1: cy + oy2 * p1,
+          xm: cx + mx1 * pm,
+          ym: cy + my2 * pm,
+          x2: cx + tx1 * p2,
+          y2: cy + ty2 * p2,
+          w: s.width * p2,
+          hue: s.hueShift,
+        };
+      }
+
+      // Depth-sort back-to-front so foreground strands occlude background strands realistically
+      projected.sort((a, b) => a.z - b.z);
+
+      const halfDraw = Math.floor(STRAND_COUNT * 0.52);
+      ctx.lineCap = 'round';
+
+      // 1) Draw rear hemisphere strands (deep sapphire core shadow)
+      for (let i = 0; i < halfDraw; i++) {
+        const p = projected[i];
+        const depthNorm = Math.max(0, Math.min(1, (p.z / R + 1) * 0.5));
+        ctx.strokeStyle = isDark
+          ? `rgba(${Math.round(8 + depthNorm * 24)}, ${Math.round(40 + depthNorm * 70)}, ${Math.round(145 + depthNorm * 80)}, ${0.22 + depthNorm * 0.36})`
+          : `rgba(${Math.round(4 + depthNorm * 14)}, ${Math.round(28 + depthNorm * 58)}, ${Math.round(128 + depthNorm * 88)}, ${0.25 + depthNorm * 0.38})`;
+        ctx.lineWidth = p.w;
+        ctx.beginPath();
+        ctx.moveTo(p.x1, p.y1);
+        ctx.quadraticCurveTo(p.xm, p.ym, p.x2, p.y2);
+        ctx.stroke();
+      }
+
+      // Inner dark sapphire rim shading around the padlock portal for real 3D cavity depth
+      const cavityGrad = ctx.createRadialGradient(cx, cy, R * 0.22, cx, cy, R * 0.56);
+      cavityGrad.addColorStop(0, 'rgba(3, 14, 52, 0.92)');
+      cavityGrad.addColorStop(0.75, 'rgba(6, 36, 126, 0.55)');
+      cavityGrad.addColorStop(1, 'rgba(11, 76, 224, 0)');
+      ctx.fillStyle = cavityGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, R * 0.56, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 2) Draw front hemisphere strands (electric Royal Official Blue + Ice-White kinetic tips)
+      for (let i = halfDraw; i < STRAND_COUNT; i++) {
+        const p = projected[i];
+        const depthNorm = Math.max(0, Math.min(1, (p.z / R + 1) * 0.5));
+        const alpha = 0.28 + depthNorm * 0.58;
+        if (p.hue > 86 && depthNorm > 0.65) {
+          ctx.strokeStyle = `rgba(219, 234, 254, ${(alpha * 0.9).toFixed(2)})`;
+        } else if (p.hue > 60 && depthNorm > 0.55) {
+          ctx.strokeStyle = `rgba(75, 142, 255, ${alpha.toFixed(2)})`;
+        } else {
+          ctx.strokeStyle = `rgba(11, 76, 224, ${alpha.toFixed(2)})`;
+        }
+        ctx.lineWidth = p.w;
+        ctx.beginPath();
+        ctx.moveTo(p.x1, p.y1);
+        ctx.quadraticCurveTo(p.xm, p.ym, p.x2, p.y2);
+        ctx.stroke();
+      }
+
+      // Subtle orbiting luminous bokeh motes in outer halo
+      for (let m = 0; m < motes.length; m++) {
+        const mt = motes[m];
+        const a = mt.ang + elapsed * mt.speed;
+        const rOrbit = R * mt.radFrac;
+        const mx = Math.cos(a) * rOrbit;
+        const mz = Math.sin(a) * rOrbit;
+        const my = mt.yFrac * R * 0.58;
+        const pm = fov / (fov - mz);
+        const px = cx + mx * pm;
+        const py = cy + my * pm;
+        const alphaM = mz > 0 ? 0.65 : 0.22;
+        ctx.fillStyle = (m % 3 === 0) ? `rgba(255, 255, 255, ${alphaM})` : `rgba(96, 165, 250, ${alphaM})`;
+        ctx.beginPath();
+        ctx.arc(px, py, mt.size * pm, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      requestAnimationFrame(drawFrame);
+    }
+
+    requestAnimationFrame(drawFrame);
   })();
 
   // Clear stale tokens when login page loads
@@ -1032,8 +1805,7 @@ body {
   function showSuccess(fullName, redirectUrl) {
     const nameStr = (fullName || 'SYSTEM ADMIN').toString();
     const targetUrl = redirectUrl || '/dashboard';
-    
-    // Fade out form card
+
     const card = document.getElementById('login-card');
     if (card) {
       card.style.opacity = '0';
@@ -1041,19 +1813,15 @@ body {
       card.style.pointerEvents = 'none';
     }
 
-    // Show high-contrast dark green success overlay
     const success = document.getElementById('login-success');
     if (success) {
       success.classList.add('visible');
-
-      // Glitch-reveal the username
       const usernameEl = document.getElementById('ls-username');
       if (usernameEl) {
         glitchReveal(usernameEl, nameStr.toUpperCase(), 800);
       }
     }
 
-    // Redirect automatically after short delay unless previewing
     if (targetUrl !== '#') {
       setTimeout(() => {
         window.location.href = targetUrl;
@@ -1099,7 +1867,6 @@ body {
       }
       if (!res.ok) throw new Error(data.error || data.message || 'Authentication failed');
 
-      // Store tokens
       if (data.access_token) {
         localStorage.setItem('sp_token', data.access_token);
       } else {
@@ -1110,7 +1877,6 @@ body {
         full_name: data.full_name || 'System Administrator', is_admin: true,
       }));
 
-      // Trigger success animation and clean redirect
       showSuccess((data.user && data.user.username) || data.full_name || data.username || 'admin', data.redirect_url || '/dashboard');
 
     } catch (ex) {
