@@ -14250,9 +14250,9 @@ TOMCAT_ACCESS_RE = re.compile(
 )
 
 def trigger_critical_app_incident_email(app_id: int, inc_id: int, title: str, event_type: str, severity: str, client_ip: str, user_name: str, payload_sample: str, node_name: str, role: str):
-    """Dispatches asynchronous LLM-analyzed email alert for CRITICAL & HIGH application threats via AWS SES."""
+    """Dispatches asynchronous LLM-analyzed email alert strictly for CRITICAL application threats via AWS SES."""
     sev_upper = (severity or "CRITICAL").upper()
-    if sev_upper not in ("CRITICAL", "HIGH"):
+    if sev_upper != "CRITICAL":
         return
     try:
         if db.is_app_or_node_in_maintenance(application_id=app_id) or (node_name and db.is_server_in_maintenance(hostname=node_name)):
@@ -15531,7 +15531,12 @@ def api_app_events(request: Request, payload: dict = Body(...)):
             None, None, cat_excerpt
         ))
 
-        if sev in ("medium", "high", "critical") and (cat_ip or cat_user or ev_type in ("TOMCAT_CRITICAL_ERROR", "DB_EXCEPTION")):
+        if sev == "critical":
+            highest_severity = "critical"
+        elif sev == "high" and highest_severity != "critical":
+            highest_severity = "high"
+
+        if sev in ("medium", "high", "critical") and (cat_ip or cat_user or ev_type == "TOMCAT_CRITICAL_ERROR"):
             app_oom_src_note = ""
             app_oom_inst_key = ""
             if ev_type == "TOMCAT_CRITICAL_ERROR":
@@ -15542,15 +15547,9 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                     app_oom_inst_key = re.sub(r'[^a-z0-9]+', '_', inst_lbl.lower()).strip('_')[:40]
                 if clean_app_src:
                     app_oom_src_note += f"[Log Source: {clean_app_src}] "
-            elif ev_type == "DB_EXCEPTION" and cat_ctx:
-                app_oom_inst_key = cat_ctx.get("inst_key") or ""
 
-            if ev_type == "DB_EXCEPTION":
-                att_key = f"ip:{cat_ip}" if cat_ip else (f"user:{cat_user}" if cat_user else f"db_exc:{node_name or comp_id}:{app_oom_inst_key or 'default'}")
-                inc_summary = f"{cat_ctx['summary']} | Why: {cat_ctx['reason']}" if cat_ctx else redact_sensitive_params(raw_line)[:240]
-            else:
-                att_key = f"ip:{cat_ip}" if cat_ip else (f"user:{cat_user}" if cat_user else f"node_oom:{node_name or comp_id}:{app_oom_inst_key or 'default'}")
-                inc_summary = f"{app_oom_src_note}{redact_sensitive_params(raw_line)}"[:240]
+            att_key = f"ip:{cat_ip}" if cat_ip else (f"user:{cat_user}" if cat_user else f"node_oom:{node_name or comp_id}:{app_oom_inst_key or 'default'}")
+            inc_summary = f"{app_oom_src_note}{redact_sensitive_params(raw_line)}"[:240]
 
             security_incidents_to_process.append({
                 "type": "catalina",
@@ -15565,8 +15564,6 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 "raw_line": redact_sensitive_params(raw_line),
                 "event_type": ev_type
             })
-            if sev == "critical": highest_severity = "critical"
-            elif sev == "high" and highest_severity != "critical": highest_severity = "high"
 
     try:
         with conn.cursor() as cur:
@@ -15629,9 +15626,9 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                             except Exception: existing_tactics = []
                         all_tactics = list(set(existing_tactics) | tactics_set)
 
-                        # ANTI-SPAM: Send email ONLY if newly escalated to critical/high and alert not yet dispatched
+                        # ANTI-SPAM: Send email ONLY if newly escalated to critical and alert not yet dispatched
                         already_dispatched = existing_inc.get("alert_dispatched") or False
-                        if calc_sev in ("critical", "high") and not already_dispatched:
+                        if calc_sev == "critical" and not already_dispatched:
                             should_send_email = True
 
                         cur.execute("""
@@ -15643,7 +15640,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                         """, (new_count, calc_sev, psycopg2.extras.Json(all_tactics), should_send_email, inc_id))
                     else:
                         inc_title = sample.get("rule_title") or f"Security incident from {attacker_key}"
-                        should_send_email = (inc_sev in ("critical", "high"))
+                        should_send_email = (inc_sev == "critical")
                         cur.execute("""
                             INSERT INTO app_incidents (
                                 application_id, title, attacker_key, attacker_type, client_ip, user_name,
@@ -15670,15 +15667,14 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                                 item.get("mitre_tag") or "", item.get("summary") or item.get("raw_line")[:200]
                             ))
 
-                        # ANTI-SPAM: Exactly ONE smart email alert per Critical / High Incident (never spammed per event)
+                        # ANTI-SPAM: Exactly ONE smart email alert per Critical Incident (never spammed per event)
                         if should_send_email:
-                            rep_item = next((x for x in inc_list if x.get("sev") in ("critical", "high")), sample)
-                            effective_sev = rep_item.get("sev") or ("critical" if any(x.get("sev") == "critical" for x in inc_list) else "high")
+                            rep_item = next((x for x in inc_list if x.get("sev") == "critical"), sample)
                             trigger_critical_app_incident_email(
                                 actual_app_id, inc_id,
-                                rep_item.get("rule_title") or f"{effective_sev.capitalize()} Application Threat Incident",
+                                rep_item.get("rule_title") or "Critical Application Exploit Incident",
                                 rep_item.get("event_type", "EXPLOIT"),
-                                effective_sev,
+                                "critical",
                                 sample.get("ip"), sample.get("user"),
                                 rep_item.get("raw_path") or rep_item.get("summary") or rep_item.get("raw_line", "")[:280],
                                 node_name, role
@@ -15696,9 +15692,16 @@ def api_app_events(request: Request, payload: dict = Body(...)):
             elif highest_severity == "high":
                 cur.execute("UPDATE applications SET status = 'TROUBLE', updated_at = NOW() WHERE id = %s AND status NOT IN ('CRITICAL', 'MAINT');", (actual_app_id,))
 
+            crit_ev_cnt = sum(1 for row in bulk_events if len(row) > 12 and row[12] == "critical")
+            high_ev_cnt = sum(1 for row in bulk_events if len(row) > 12 and row[12] == "high")
+            sec_ev_cnt = sum(1 for row in bulk_events if len(row) > 12 and row[12] in ("medium", "high", "critical"))
+            if sec_ev_cnt > 0:
+                import app_siem_db
+                app_siem_db.increment_application_threat_counts(
+                    conn, actual_app_id, crit_cnt=crit_ev_cnt, high_cnt=high_ev_cnt, sec_cnt=sec_ev_cnt
+                )
+
             conn.commit()
-            if security_incidents_to_process or highest_severity != "info":
-                _apps_cache.clear()
             return {"status": "success", "ingested": ingested_count, "highest_severity": highest_severity}
     except Exception as e:
         logger.error(f"Error in api_app_events: {e}")
@@ -16500,6 +16503,8 @@ def api_close_app_events(request: Request, app_id: int, payload: dict = Body(...
                 """, (app_id, int_ids))
             updated_count = cur.rowcount
             conn.commit()
+            import app_siem_db
+            app_siem_db.refresh_application_threat_counts(conn, app_id=app_id)
             _apps_cache.clear()
 
             client_ip = request.client.host if request.client else None
