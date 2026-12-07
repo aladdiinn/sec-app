@@ -67,17 +67,30 @@ html body div.page-container {
     #080E1B;
 }
 
-/* ── LEFT SHOWCASE PANEL WITH CURVED S-WAVE EDGE (~56%) ── */
+/* ── LEFT SHOWCASE PANEL WITH CURVED S-WAVE EDGE (~56% -> 100vw ON LOGIN) ── */
 .login-left-wrap {
-  position: relative;
-  flex: 0 0 56%;
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 56%;
   max-width: 56%;
   height: 100vh;
-  z-index: 4;
+  z-index: 14;
   filter: drop-shadow(14px 0 34px rgba(3, 18, 72, 0.26));
+  transition:
+    width 1.05s cubic-bezier(0.38, 0.08, 0.20, 1.0),
+    max-width 1.05s cubic-bezier(0.38, 0.08, 0.20, 1.0),
+    filter 0.85s ease;
+  will-change: width, max-width;
 }
 [data-theme="dark"] .login-left-wrap {
   filter: drop-shadow(16px 0 42px rgba(0, 0, 0, 0.72));
+}
+.login-split.auth-unlocking .login-left-wrap {
+  width: 100vw;
+  max-width: 100vw;
+  filter: drop-shadow(0 0 0 rgba(0, 0, 0, 0));
 }
 
 .login-left {
@@ -109,13 +122,18 @@ html body div.page-container {
   height: 100%;
   pointer-events: none;
   z-index: 8;
+  transition: opacity 0.45s ease 0.38s;
+}
+.login-split.auth-unlocking .wave-rim-svg {
+  opacity: 0;
 }
 
 #bg-soc-canvas {
   position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
   pointer-events: none;
   z-index: 1;
 }
@@ -125,10 +143,15 @@ html body div.page-container {
   position: relative;
   text-align: center;
   z-index: 6;
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
   transform: translate(-18px, -6px);
+  transition: transform 1.05s cubic-bezier(0.38, 0.08, 0.20, 1.0);
+}
+.login-split.auth-unlocking .brand-center {
+  transform: translate(0px, -12px);
 }
 
 .emblem-stage {
@@ -237,6 +260,36 @@ html body div.page-container {
     inset 0 2px 12px rgba(255, 255, 255, 0.65),
     inset 0 -12px 26px rgba(1, 8, 34, 0.72);
 }
+.emblem-stage.unlocked .glass-box {
+  animation: none;
+  border-color: rgba(186, 230, 253, 0.88);
+  box-shadow:
+    0 0 64px rgba(56, 189, 248, 0.78),
+    0 0 26px rgba(52, 211, 153, 0.28),
+    0 26px 56px rgba(1, 7, 28, 0.62),
+    inset 0 2px 14px rgba(255, 255, 255, 0.78),
+    inset 0 -12px 26px rgba(1, 8, 34, 0.66);
+  transform: scale(1.06) !important;
+  transition: transform 0.65s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.65s ease, border-color 0.55s ease;
+}
+.unlock-ring {
+  position: absolute;
+  width: 128px;
+  height: 128px;
+  border-radius: 50%;
+  border: 2px solid rgba(186, 230, 253, 0.85);
+  box-shadow: 0 0 26px rgba(56, 189, 248, 0.65);
+  opacity: 0;
+  transform: scale(0.92);
+  pointer-events: none;
+}
+.emblem-stage.unlocked .unlock-ring {
+  animation: unlockShockwave 1.0s cubic-bezier(0.16, 1, 0.3, 1) 0.20s both;
+}
+@keyframes unlockShockwave {
+  0%   { opacity: 0.92; transform: scale(0.94); }
+  100% { opacity: 0; transform: scale(2.25); }
+}
 @keyframes stageEnter {
   0%   { opacity: 0; transform: scale(0.22) rotateY(-24deg); }
   100% { opacity: 1; transform: scale(1) rotateY(0deg); }
@@ -249,10 +302,19 @@ html body div.page-container {
   height: 76px;
   transform-style: preserve-3d;
   animation: lockTilt 5.8s ease-in-out infinite;
+  transition: transform 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.emblem-stage.unlocked .lock-3d {
+  animation: lockUnlockHero 0.95s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 @keyframes lockTilt {
   0%, 100% { transform: rotateY(-13deg) rotateX(5deg) translateY(0px); }
   50%      { transform: rotateY(13deg) rotateX(-5deg) translateY(-3px); }
+}
+@keyframes lockUnlockHero {
+  0%   { transform: rotateY(-6deg) rotateX(4deg) translateY(0px) scale(1); }
+  35%  { transform: rotateY(10deg) rotateX(-4deg) translateY(-4px) scale(1.09); }
+  100% { transform: rotateY(-9deg) rotateX(5deg) translateY(2px) scale(1.06); }
 }
 .l-layer {
   position: absolute;
@@ -262,11 +324,32 @@ html body div.page-container {
   justify-content: center;
   pointer-events: none;
 }
+.l-layer svg {
+  overflow: visible;
+}
 .l-back  { transform: translateZ(-10px); opacity: 0.5; filter: blur(3px); }
 .l-mid   { transform: translateZ(-5px); }
 .l-edge  { transform: translateZ(0px); }
 .l-front { transform: translateZ(6px); }
 .l-sheen { transform: translateZ(10px); }
+.lock-shackle-lift {
+  transition: transform 0.50s cubic-bezier(0.34, 1.56, 0.64, 1) 0.16s;
+}
+.lock-shackle-pivot {
+  transition: transform 0.62s cubic-bezier(0.22, 1.32, 0.36, 1) 0.26s;
+}
+.emblem-stage.unlocked .lock-shackle-lift {
+  transform: translateY(-7px);
+}
+.emblem-stage.unlocked .lock-shackle-pivot {
+  transform: rotate(28deg);
+}
+.lock-keyhole {
+  transition: fill 0.48s ease 0.26s, filter 0.48s ease 0.26s;
+}
+.emblem-stage.unlocked .lock-keyhole {
+  fill: #0EA5E9;
+}
 .sheen-bar {
   animation: sheenSlide 3.8s ease-in-out infinite;
   transform-box: fill-box;
@@ -275,6 +358,44 @@ html body div.page-container {
   0%, 58% { opacity: 0.08; transform: translateX(-24px); }
   78%     { opacity: 0.44; }
   100%    { opacity: 0.08; transform: translateX(28px); }
+}
+
+/* Stacked Copy Stage: Idle Brand -> Unlocked Active Session (Zero Vertical Shift) */
+.brand-copy-stage {
+  display: grid;
+  place-items: start center;
+  width: 100%;
+  margin-top: 2px;
+}
+.brand-idle,
+.brand-session {
+  grid-area: 1 / 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+.brand-idle {
+  transition: opacity 0.36s ease, transform 0.44s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.login-split.auth-unlocking .brand-idle {
+  opacity: 0;
+  transform: translateY(-12px) scale(0.95);
+  pointer-events: none;
+}
+.brand-session {
+  opacity: 0;
+  transform: translateY(18px) scale(0.95);
+  pointer-events: none;
+  padding-top: 4px;
+  transition:
+    opacity 0.50s cubic-bezier(0.16, 1, 0.3, 1) 0.38s,
+    transform 0.62s cubic-bezier(0.22, 1, 0.36, 1) 0.38s;
+}
+.login-split.auth-unlocking .brand-session {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
 }
 
 /* Exact Image 3 Brand Block Below Emblem */
@@ -309,7 +430,9 @@ html body div.page-container {
 
 /* ── RIGHT FORM AREA (~44% — Transparent So Parent Surface Touches Curve Edge Seamlessly) ── */
 .login-right {
-  flex: 1;
+  margin-left: 56%;
+  width: 44%;
+  flex: 0 0 44%;
   height: 100vh;
   background: transparent;
   position: relative;
@@ -318,6 +441,23 @@ html body div.page-container {
   justify-content: center;
   overflow: hidden;
   padding: 20px 28px 20px 10px;
+}
+.login-split.auth-unlocking .login-right {
+  pointer-events: none;
+}
+.login-split.auth-unlocking .login-card {
+  animation: cardSlideExit 0.48s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+  pointer-events: none;
+}
+@keyframes cardSlideExit {
+  0%   { opacity: 1; transform: translateX(0) scale(1); }
+  100% { opacity: 0; transform: translateX(58px) scale(0.95); }
+}
+.login-split.auth-unlocking .login-theme-toggle {
+  opacity: 0 !important;
+  transform: translateY(-10px) scale(0.9) !important;
+  pointer-events: none !important;
+  transition: opacity 0.30s ease, transform 0.30s ease !important;
 }
 
 /* Top Right Theme Toggle */
@@ -668,115 +808,62 @@ html body div.page-container {
 }
 @keyframes spinBtn { to { transform: rotate(360deg); } }
 
-/* ── POST-LOGIN ANIMATION OVERLAY ── */
-.login-success {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  z-index: 9999;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  opacity: 0;
-  pointer-events: none;
-  background: radial-gradient(circle at 50% 45%, #0A2563 0%, #051132 70%, #020817 100%);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  transition: opacity 0.5s cubic-bezier(0.16, 1, 0.3, 1);
-}
-.login-success.visible {
-  opacity: 1;
-  pointer-events: all;
-}
-.ls-particles { position: absolute; inset: 0; pointer-events: none; }
-.ls-pt {
-  position: absolute;
-  width: 4px;
-  height: 4px;
-  background: #60A5FA;
-  border-radius: 50%;
-  box-shadow: 0 0 10px #60A5FA;
-  animation: ptfloat 3.5s ease-in-out infinite;
-}
-.ls-pt:nth-child(1) { left: 12%; top: 22%; animation-delay: 0s; }
-.ls-pt:nth-child(2) { left: 82%; top: 28%; animation-delay: 0.4s; }
-.ls-pt:nth-child(3) { left: 48%; top: 76%; animation-delay: 0.8s; }
-.ls-pt:nth-child(4) { left: 22%; top: 68%; animation-delay: 1.2s; }
-.ls-pt:nth-child(5) { left: 74%; top: 82%; animation-delay: 1.6s; }
-.ls-pt:nth-child(6) { left: 58%; top: 18%; animation-delay: 2.0s; }
-.ls-pt:nth-child(7) { left: 32%; top: 46%; animation-delay: 0.6s; }
-.ls-pt:nth-child(8) { left: 90%; top: 56%; animation-delay: 1.0s; }
-@keyframes ptfloat {
-  0%, 100% { transform: translateY(0); opacity: 0.6; }
-  50% { transform: translateY(-14px); opacity: 1; }
-}
-.ls-avatar-wrap { position: relative; width: 90px; height: 90px; margin-bottom: 22px; }
-.ls-avatar-wrap::before, .ls-avatar-wrap::after { content: ''; position: absolute; border-radius: 50%; }
-.ls-avatar-wrap::before {
-  inset: -12px;
-  border: 1.5px solid #3B82F6;
-  box-shadow: 0 0 18px rgba(59, 130, 246, 0.4);
-  animation: spinRing 4s linear infinite;
-}
-.ls-avatar-wrap::after {
-  inset: -24px;
-  border: 1px dashed rgba(147, 197, 253, 0.45);
-  animation: spinRing 8s linear infinite reverse;
-}
-@keyframes spinRing { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-.ls-avatar {
-  width: 90px;
-  height: 90px;
-  border-radius: 50%;
-  background: rgba(29, 99, 240, 0.16);
-  border: 2px solid #4B8EFF;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: 0 0 32px rgba(29, 99, 240, 0.5);
-}
-.ls-avatar svg { width: 42px; height: 42px; stroke: #93C5FD; fill: none; stroke-width: 2; }
+/* ── IN-STAGE SESSION ACTIVE COPY (Renders Directly Under Open 3D Padlock) ── */
 .ls-granted {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 800;
-  letter-spacing: 5px;
-  color: #60A5FA;
+  letter-spacing: 5.5px;
+  color: #93C5FD;
   text-transform: uppercase;
-  margin-bottom: 8px;
-  text-shadow: 0 0 18px rgba(96, 165, 250, 0.7);
+  margin-bottom: 10px;
+  text-shadow: 0 0 22px rgba(96, 165, 250, 0.72);
 }
 .ls-username {
-  font-size: 26px;
-  font-weight: 800;
+  font-size: 38px;
+  font-weight: 900;
   color: #ffffff;
-  letter-spacing: 2px;
-  margin-bottom: 16px;
-  min-height: 36px;
-  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.6);
+  letter-spacing: 3px;
+  line-height: 1.1;
+  margin-bottom: 18px;
+  min-height: 42px;
+  text-shadow: 0 6px 26px rgba(1, 8, 34, 0.65);
 }
 .ls-statusbar {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 10px;
-  background: rgba(29, 99, 240, 0.18);
-  border: 1px solid rgba(96, 165, 250, 0.4);
+  background: rgba(15, 48, 128, 0.46);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(147, 197, 253, 0.44);
   border-radius: 9999px;
-  padding: 7px 18px;
+  padding: 8px 20px;
+  box-shadow: 0 10px 28px rgba(1, 10, 42, 0.42);
 }
 .ls-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #60A5FA;
-  box-shadow: 0 0 10px #60A5FA;
+  background: #34D399;
+  box-shadow: 0 0 12px rgba(52, 211, 153, 0.92);
+  animation: pulseActiveDot 1.35s ease-in-out infinite;
 }
-.ls-stxt { font-size: 11px; font-weight: 700; color: #DBEAFE; letter-spacing: 2px; }
+@keyframes pulseActiveDot {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50%      { transform: scale(1.3); opacity: 0.72; }
+}
+.ls-stxt {
+  font-size: 11px;
+  font-weight: 800;
+  color: #EFF6FF;
+  letter-spacing: 2.6px;
+  text-transform: uppercase;
+}
 
 /* ── RESPONSIVE RULES ── */
 @media (max-width: 1120px) {
-  .login-left-wrap { flex: 0 0 52%; max-width: 52%; }
+  .login-left-wrap { width: 52%; max-width: 52%; }
+  .login-right { margin-left: 52%; width: 48%; flex: 0 0 48%; }
   .emblem-stage { width: 200px; height: 200px; }
   .brand-title { font-size: 54px; }
   .brand-soc { font-size: 21px; }
@@ -797,7 +884,26 @@ html body div.page-container {
     height: 100vh !important;
   }
   .login-left-wrap { display: none !important; }
+  .login-split.auth-unlocking .login-left-wrap {
+    display: block !important;
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100vw !important;
+    max-width: 100vw !important;
+    z-index: 40 !important;
+    animation: mobileStageIn 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  .login-split.auth-unlocking .login-left {
+    clip-path: none !important;
+    -webkit-clip-path: none !important;
+  }
+  @keyframes mobileStageIn {
+    from { opacity: 0; }
+    to   { opacity: 1; }
+  }
   .login-right {
+    margin-left: 0 !important;
+    flex: none !important;
     width: 100% !important;
     max-width: 100vw !important;
     min-height: 100vh !important;
@@ -823,17 +929,17 @@ html body div.page-container {
 {% endblock %}
 
 {% block content %}
-<div class="login-split">
+<div class="login-split" id="login-split">
   <!-- SVG Clip Definition for Graceful Curved Wave Divider -->
   <svg width="0" height="0" style="position:absolute; pointer-events:none;">
     <defs>
       <clipPath id="waveEdgeClip" clipPathUnits="objectBoundingBox">
-        <path d="M 0,0 L 0.91,0 C 1.00,0.30 0.83,0.68 0.95,1 L 0,1 Z" />
+        <path id="waveClipPath" d="M 0,0 L 0.91,0 C 1.00,0.30 0.83,0.68 0.95,1 L 0,1 Z" />
       </clipPath>
     </defs>
   </svg>
 
-  <!-- ── LEFT CURVED SOC BRAND PANEL (~56%) ── -->
+  <!-- ── LEFT CURVED SOC BRAND PANEL (~56% -> 100vw ON LOGIN) ── -->
   <div class="login-left-wrap">
     <div class="login-left" id="left-panel">
       <!-- Studio 3D SOC Defense Constellation + Hex Radar + Horizon Plane -->
@@ -841,10 +947,10 @@ html body div.page-container {
 
       <!-- Clean Specular Rim Trace Along Curved Edge -->
       <svg class="wave-rim-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
-        <path d="M 91,0 C 100,30 83,68 95,100" fill="none" stroke="rgba(219,234,254,0.48)" vector-effect="non-scaling-stroke" stroke-width="1.5" />
+        <path id="waveRimPath" d="M 91,0 C 100,30 83,68 95,100" fill="none" stroke="rgba(219,234,254,0.48)" vector-effect="non-scaling-stroke" stroke-width="1.5" />
       </svg>
 
-      <!-- Centered Emblem + Image 3 Branding Only -->
+      <!-- Centered Emblem + Branding -> Open Lock + Active Session Cross-Fade -->
       <div class="brand-center">
         <div class="emblem-stage" id="emblem-stage">
           <canvas id="orb-canvas"></canvas>
@@ -856,24 +962,31 @@ html body div.page-container {
 
           <div class="orbit-ring o1"></div>
           <div class="orbit-ring o2"></div>
+          <div class="unlock-ring"></div>
 
           <div class="glass-box" id="glass-box">
             <div class="lock-3d">
               <div class="l-layer l-back">
                 <svg viewBox="0 0 100 110" width="68" height="76">
-                  <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 48" fill="none" stroke="#01071C" stroke-width="10" stroke-linecap="round"/>
+                  <g class="lock-shackle-lift"><g transform="translate(68, 48)"><g class="lock-shackle-pivot"><g transform="translate(-68, -48)">
+                    <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 58" fill="none" stroke="#01071C" stroke-width="10" stroke-linecap="round"/>
+                  </g></g></g></g>
                   <rect x="20" y="47" width="60" height="45" rx="11" fill="#01071C"/>
                 </svg>
               </div>
               <div class="l-layer l-mid">
                 <svg viewBox="0 0 100 110" width="68" height="76">
-                  <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 48" fill="none" stroke="#2563EB" stroke-width="9.5" stroke-linecap="round"/>
+                  <g class="lock-shackle-lift"><g transform="translate(68, 48)"><g class="lock-shackle-pivot"><g transform="translate(-68, -48)">
+                    <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 58" fill="none" stroke="#2563EB" stroke-width="9.5" stroke-linecap="round"/>
+                  </g></g></g></g>
                   <rect x="20" y="47" width="60" height="45" rx="11" fill="#1D4ED8"/>
                 </svg>
               </div>
               <div class="l-layer l-edge">
                 <svg viewBox="0 0 100 110" width="68" height="76">
-                  <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 48" fill="none" stroke="#BFDBFE" stroke-width="8.5" stroke-linecap="round"/>
+                  <g class="lock-shackle-lift"><g transform="translate(68, 48)"><g class="lock-shackle-pivot"><g transform="translate(-68, -48)">
+                    <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 58" fill="none" stroke="#BFDBFE" stroke-width="8.5" stroke-linecap="round"/>
+                  </g></g></g></g>
                   <rect x="20" y="47" width="60" height="45" rx="11" fill="#93C5FD"/>
                 </svg>
               </div>
@@ -891,11 +1004,13 @@ html body div.page-container {
                       <stop offset="100%" stop-color="#C7DCFF"/>
                     </linearGradient>
                   </defs>
-                  <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 48" fill="none" stroke="url(#pShMain)" stroke-width="8" stroke-linecap="round"/>
+                  <g class="lock-shackle-lift"><g transform="translate(68, 48)"><g class="lock-shackle-pivot"><g transform="translate(-68, -48)">
+                    <path d="M32 48 V 33 A 18 18 0 0 1 68 33 V 58" fill="none" stroke="url(#pShMain)" stroke-width="8" stroke-linecap="round"/>
+                  </g></g></g></g>
                   <rect x="20" y="47" width="60" height="45" rx="11" fill="url(#pBoMain)" stroke="#FFFFFF" stroke-width="1.1"/>
                   <rect x="25" y="52" width="50" height="35" rx="7.5" fill="none" stroke="#0B4CE0" stroke-opacity="0.18" stroke-width="1"/>
-                  <circle cx="50" cy="64" r="5" fill="#05237A"/>
-                  <path d="M47.8 67 L46 78 L54 78 L52.2 67 Z" fill="#05237A"/>
+                  <circle class="lock-keyhole" cx="50" cy="64" r="5" fill="#05237A"/>
+                  <path class="lock-keyhole" d="M47.8 67 L46 78 L54 78 L52.2 67 Z" fill="#05237A"/>
                 </svg>
               </div>
               <div class="l-layer l-sheen">
@@ -912,9 +1027,21 @@ html body div.page-container {
           </div>
         </div>
 
-        <div class="brand-title"><b>B</b>Smart</div>
-        <div class="brand-soc">SOC</div>
-        <div class="brand-by">BY BCITS SMARTER SOLUTIONS</div>
+        <div class="brand-copy-stage">
+          <div class="brand-idle">
+            <div class="brand-title"><b>B</b>Smart</div>
+            <div class="brand-soc">SOC</div>
+            <div class="brand-by">BY BCITS SMARTER SOLUTIONS</div>
+          </div>
+          <div class="brand-session" id="login-success" aria-live="polite">
+            <div class="ls-granted">ACCESS GRANTED</div>
+            <div class="ls-username" id="ls-username"></div>
+            <div class="ls-statusbar">
+              <div class="ls-dot"></div>
+              <span class="ls-stxt">SESSION ACTIVE</span>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -1015,34 +1142,6 @@ html body div.page-container {
   </div>
 </div>
 
-<!-- ── SUCCESS ANIMATION OVERLAY ── -->
-<div class="login-success" id="login-success">
-  <div class="ls-particles">
-    <div class="ls-pt"></div>
-    <div class="ls-pt"></div>
-    <div class="ls-pt"></div>
-    <div class="ls-pt"></div>
-    <div class="ls-pt"></div>
-    <div class="ls-pt"></div>
-    <div class="ls-pt"></div>
-    <div class="ls-pt"></div>
-  </div>
-  <div class="ls-avatar-wrap">
-    <div class="ls-avatar">
-      <svg viewBox="0 0 24 24">
-        <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
-        <circle cx="12" cy="7" r="4"/>
-      </svg>
-    </div>
-  </div>
-  <div class="ls-granted">ACCESS GRANTED</div>
-  <div class="ls-username" id="ls-username"></div>
-  <div class="ls-statusbar">
-    <div class="ls-dot"></div>
-    <span class="ls-stxt">SESSION ACTIVE</span>
-  </div>
-</div>
-
 <script>
   (function() {
     var p = new URLSearchParams(window.location.search).get('theme');
@@ -1051,13 +1150,15 @@ html body div.page-container {
     }
   })();
 
-  // ── STUDIO 3D SOC TELEMETRY CONSTELLATION + SILK ORB ENGINE ──
+  // ── STUDIO 3D SOC TELEMETRY CONSTELLATION + SILK ORB + UNLOCK ENGINE ──
   (function initSocStudioScene() {
     const panel = document.getElementById('left-panel');
     const stage = document.getElementById('emblem-stage');
     const bgCanvas = document.getElementById('bg-soc-canvas');
     const orbCanvas = document.getElementById('orb-canvas');
     const glass = document.getElementById('glass-box');
+    const waveClipPath = document.getElementById('waveClipPath');
+    const waveRimPath = document.getElementById('waveRimPath');
     if (!panel || !bgCanvas || !orbCanvas) return;
 
     const bgCtx = bgCanvas.getContext('2d');
@@ -1065,13 +1166,12 @@ html body div.page-container {
     if (!bgCtx || !orbCtx) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    let bw = 800, bh = 900;
+    let vw = 1280, vh = 900;
     function resizeBg() {
-      const r = panel.getBoundingClientRect();
-      bw = Math.max(320, r.width || 800);
-      bh = Math.max(320, r.height || 900);
-      bgCanvas.width = Math.round(bw * dpr);
-      bgCanvas.height = Math.round(bh * dpr);
+      vw = Math.max(window.innerWidth || 0, 800);
+      vh = Math.max(window.innerHeight || 0, 600);
+      bgCanvas.width = Math.round(vw * dpr);
+      bgCanvas.height = Math.round(vh * dpr);
       bgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
     resizeBg();
@@ -1089,8 +1189,13 @@ html body div.page-container {
     resizeOrb();
     window.addEventListener('resize', resizeOrb);
 
+    let isUnlocking = false;
+    let unlockStart = 0;
+    let unlockDur = 900;
+
     let targetX = 0, targetY = 0, curX = 0, curY = 0;
     panel.addEventListener('mousemove', e => {
+      if (isUnlocking) return;
       const r = panel.getBoundingClientRect();
       targetX = ((e.clientX - r.left) / r.width - 0.5) * 2;
       targetY = ((e.clientY - r.top) / r.height - 0.5) * 2;
@@ -1111,6 +1216,16 @@ html body div.page-container {
       inp.addEventListener('focus', () => stage.classList.add('auth-focus'));
       inp.addEventListener('blur', () => stage.classList.remove('auth-focus'));
     });
+
+    window.__triggerSocUnlock = function(durationMs) {
+      if (isUnlocking) return;
+      isUnlocking = true;
+      unlockStart = performance.now();
+      unlockDur = durationMs || 900;
+      targetX = 0;
+      targetY = 0;
+      if (glass) glass.style.transform = '';
+    };
 
     // Multi-Depth SOC Telemetry Constellation
     const goldenAngle = Math.PI * (3 - Math.sqrt(5));
@@ -1167,19 +1282,28 @@ html body div.page-container {
     }
 
     function drawSocBackground(ctx, t) {
-      ctx.clearRect(0, 0, bw, bh);
+      ctx.clearRect(0, 0, vw, vh);
 
-      const coreX = bw * 0.468 + curX * 12;
-      const coreY = bh * 0.385 + curY * 9;
+      let anchorX = vw * 0.262;
+      let anchorY = vh * 0.385;
+      if (glass) {
+        const gr = glass.getBoundingClientRect();
+        if (gr.width > 0 && gr.height > 0) {
+          anchorX = gr.left + gr.width * 0.5;
+          anchorY = gr.top + gr.height * 0.5;
+        }
+      }
+      const coreX = anchorX + curX * 12;
+      const coreY = anchorY + curY * 9;
       const radarAng = t * 0.36;
 
-      // 1) Faint Zero-Trust Hex Shield Lattice
-      const hexR = Math.max(26, Math.round(Math.min(bw, bh) * 0.044));
+      // 1) Faint Zero-Trust Hex Shield Lattice Across Full World Space
+      const hexR = Math.max(26, Math.round(Math.min(vw * 0.56, vh) * 0.044));
       const dxStep = hexR * Math.sqrt(3);
       const dyStep = hexR * 1.5;
-      const maxHexDist = Math.min(bw, bh) * 0.70;
-      for (let row = 0; row * dyStep < bh + hexR; row++) {
-        for (let col = 0; col * dxStep < bw + hexR; col++) {
+      const maxHexDist = Math.max(vw, vh) * 0.56;
+      for (let row = 0; row * dyStep < vh + hexR; row++) {
+        for (let col = 0; col * dxStep < vw + hexR; col++) {
           const hx = col * dxStep + (row % 2 ? dxStep * 0.5 : 0);
           const hy = row * dyStep;
           const ddx = hx - coreX;
@@ -1200,7 +1324,7 @@ html body div.page-container {
       // 2) Serene Expanding Perimeter Defense Waves
       for (let p = 0; p < 2; p++) {
         const rProg = ((t * 0.20) + p * 0.5) % 1;
-        const rCur = 85 + rProg * (Math.min(bw, bh) * 0.36);
+        const rCur = 85 + rProg * (Math.min(vw, vh) * 0.36);
         const rAlpha = (1 - rProg) * 0.16;
         ctx.strokeStyle = `rgba(147, 197, 253, ${rAlpha.toFixed(3)})`;
         ctx.lineWidth = 1.2;
@@ -1219,38 +1343,38 @@ html body div.page-container {
         beam.addColorStop(1, 'rgba(96, 165, 250, 0)');
         ctx.fillStyle = beam;
         ctx.beginPath();
-        ctx.arc(coreX, coreY, Math.max(bw, bh) * 0.70, 0, Math.PI * 2);
+        ctx.arc(coreX, coreY, Math.max(vw, vh) * 0.72, 0, Math.PI * 2);
         ctx.fill();
       }
 
       // 4) Recessed 3D Horizon Telemetry Deck
-      const horizonY = bh * 0.72;
-      const vpY = bh * 0.36;
+      const horizonY = vh * 0.72;
+      const vpY = vh * 0.36;
       ctx.save();
       ctx.beginPath();
-      ctx.rect(0, horizonY - 12, bw, bh - horizonY + 12);
+      ctx.rect(0, horizonY - 12, vw, vh - horizonY + 12);
       ctx.clip();
-      for (let i = -8; i <= 8; i++) {
+      for (let i = -10; i <= 10; i++) {
         ctx.strokeStyle = 'rgba(147, 197, 253, 0.075)';
         ctx.lineWidth = 0.8;
         ctx.beginPath();
         ctx.moveTo(coreX + i * 24, vpY);
-        ctx.lineTo(coreX + i * 115, bh + 15);
+        ctx.lineTo(coreX + i * 115, vh + 15);
         ctx.stroke();
       }
       for (let row = 0; row < 9; row++) {
         const p = ((row / 9) + (t * 0.12)) % 1;
-        const yLine = horizonY + p * p * (bh - horizonY + 10);
+        const yLine = horizonY + p * p * (vh - horizonY + 10);
         ctx.strokeStyle = `rgba(147, 197, 253, ${(0.02 + p * 0.085).toFixed(3)})`;
         ctx.beginPath();
         ctx.moveTo(0, yLine);
-        ctx.lineTo(bw, yLine);
+        ctx.lineTo(vw, yLine);
         ctx.stroke();
       }
       ctx.restore();
 
       // 5) Depth-of-Field Global Defense Constellation
-      const Rmesh = Math.min(bw, bh) * 0.44;
+      const Rmesh = Math.min(vw * 0.56, vh) * 0.44;
       const ry = t * 0.14 + curX * 0.32;
       const rx = 0.28 + curY * 0.24;
       const cY = Math.cos(ry), sY = Math.sin(ry);
@@ -1339,8 +1463,14 @@ html body div.page-container {
     }
 
     const introStart = performance.now();
+    let prevNow = introStart;
+    let spinAccum = 0;
+    let waveSettled = false;
     const RIBBONS = 24;
+
     function frame(now) {
+      const dt = Math.min(0.05, Math.max(0, (now - prevNow) * 0.001));
+      prevNow = now;
       const t = (now - introStart) * 0.001;
       const pIntro = Math.min(1, t / 0.85);
       const sIntro = 1 - Math.pow(1 - pIntro, 3);
@@ -1348,14 +1478,36 @@ html body div.page-container {
       curX += (targetX - curX) * 0.08;
       curY += (targetY - curY) * 0.08;
 
+      let uPulse = 0;
+      let uBoost = 0;
+      if (isUnlocking) {
+        const uElapsed = Math.max(0, now - unlockStart);
+        const uSec = uElapsed * 0.001;
+        uPulse = Math.sin(Math.min(1, uSec / 0.90) * Math.PI);
+        uBoost = 0.95 * Math.exp(-uSec * 1.45);
+
+        if (!waveSettled && waveClipPath && waveRimPath) {
+          const wFrac = Math.min(1, uElapsed / unlockDur);
+          const wEase = Math.pow(1 - Math.pow(1 - wFrac, 3), 1.35);
+          const xTop = (0.91 + 0.09 * wEase).toFixed(4);
+          const xC1 = 1.0.toFixed(4);
+          const xC2 = (0.83 + 0.17 * wEase).toFixed(4);
+          const xBot = (0.95 + 0.05 * wEase).toFixed(4);
+          waveClipPath.setAttribute('d', `M 0,0 L ${xTop},0 C ${xC1},0.30 ${xC2},0.68 ${xBot},1 L 0,1 Z`);
+          waveRimPath.setAttribute('d', `M ${(parseFloat(xTop) * 100).toFixed(2)},0 C ${(parseFloat(xC1) * 100).toFixed(2)},30 ${(parseFloat(xC2) * 100).toFixed(2)},68 ${(parseFloat(xBot) * 100).toFixed(2)},100`);
+          if (wFrac >= 1) waveSettled = true;
+        }
+      }
+      spinAccum += dt * (0.42 + uBoost);
+
       drawSocBackground(bgCtx, t);
 
       orbCtx.clearRect(0, 0, ow, oh);
       const cx = ow * 0.5, cy = oh * 0.5;
-      const R = Math.min(ow, oh) * 0.37 * sIntro;
+      const R = Math.min(ow, oh) * 0.37 * sIntro * (1 + 0.10 * uPulse);
       if (R >= 3) {
         const gOuter = orbCtx.createRadialGradient(cx - R * 0.14, cy - R * 0.16, R * 0.12, cx, cy, R * 1.24);
-        gOuter.addColorStop(0, 'rgba(191, 219, 254, 0.58)');
+        gOuter.addColorStop(0, isUnlocking ? 'rgba(224, 242, 254, 0.72)' : 'rgba(191, 219, 254, 0.58)');
         gOuter.addColorStop(0.42, 'rgba(29, 99, 240, 0.44)');
         gOuter.addColorStop(0.76, 'rgba(7, 41, 138, 0.22)');
         gOuter.addColorStop(1, 'rgba(3, 19, 71, 0)');
@@ -1369,7 +1521,7 @@ html body div.page-container {
         for (let r = 0; r < RIBBONS; r++) {
           const frac = r / RIBBONS;
           const tilt = frac * Math.PI + curY * 0.38;
-          const spin = t * 0.42 + frac * Math.PI * 2 + curX * 0.55;
+          const spin = spinAccum + frac * Math.PI * 2 + curX * 0.55;
           const rad = R * (0.68 + Math.sin(frac * Math.PI) * 0.24);
 
           orbCtx.beginPath();
@@ -1394,7 +1546,7 @@ html body div.page-container {
           orbCtx.closePath();
           const isHero = (r % 6 === 0);
           orbCtx.strokeStyle = isHero
-            ? 'rgba(191, 219, 254, 0.28)'
+            ? (isUnlocking ? 'rgba(224, 242, 254, 0.36)' : 'rgba(191, 219, 254, 0.28)')
             : 'rgba(59, 130, 246, 0.15)';
           orbCtx.lineWidth = isHero ? 2.1 : 1.3;
           orbCtx.stroke();
@@ -1455,33 +1607,33 @@ html body div.page-container {
     const nameStr = (fullName || 'SYSTEM ADMIN').toString();
     const targetUrl = redirectUrl || '/dashboard';
 
-    const card = document.getElementById('login-card');
-    if (card) {
-      card.style.opacity = '0';
-      card.style.transform = 'scale(0.96)';
-      card.style.pointerEvents = 'none';
+    const split = document.getElementById('login-split');
+    const stage = document.getElementById('emblem-stage');
+    if (typeof window.__triggerSocUnlock === 'function') {
+      window.__triggerSocUnlock(1050);
     }
+    if (split) split.classList.add('auth-unlocking');
+    if (stage) stage.classList.add('unlocked');
 
-    const success = document.getElementById('login-success');
-    if (success) {
-      success.classList.add('visible');
-      const usernameEl = document.getElementById('ls-username');
-      if (usernameEl) {
-        glitchReveal(usernameEl, nameStr.toUpperCase(), 800);
-      }
+    const usernameEl = document.getElementById('ls-username');
+    if (usernameEl) {
+      usernameEl.textContent = '';
+      setTimeout(() => {
+        glitchReveal(usernameEl, nameStr.toUpperCase(), 740);
+      }, 460);
     }
 
     if (targetUrl !== '#') {
       setTimeout(() => {
         window.location.href = targetUrl;
-      }, 1100);
+      }, 2350);
     }
   }
 
   if (new URLSearchParams(window.location.search).get('preview_success')) {
     setTimeout(() => {
-      showSuccess('ADMIN', '#');
-    }, 100);
+      showSuccess('MANNAN', '#');
+    }, 650);
   }
 
   document.getElementById('login-form').addEventListener('submit', async function(e) {
