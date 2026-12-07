@@ -18,9 +18,10 @@ function getUnifiedAssetStatus(item) {
         const totalComp = a.total_components ?? (a.components ? a.components.length : 0);
         const repComp = a.reporting_components ?? 0;
         const critInc = Number(a.critical_incidents || 0);
-        const critEv = Number(a.critical_events || 0);
+        const critEv = Number(a.critical_events || a.critical_security_events || 0);
         const openInc = Number(a.open_incidents || 0);
         const highInc = Number(a.high_incidents || 0);
+        const highEv = Number(a.high_events || a.high_security_events || 0);
         const openSecEv = Number(a.open_security_events || 0);
         const settings = a.settings || {};
         const isMaint = settings.maintenance_mode || a.status === 'MAINT' || a.computed_status === 'MAINT';
@@ -31,12 +32,12 @@ function getUnifiedAssetStatus(item) {
         }
 
         // 1b. CRITICAL: open critical incident or critical exploit event
-        if (critInc > 0 || critEv > 0 || (a.status === 'CRITICAL' && (critInc > 0 || openInc > 0))) {
+        if (critInc > 0 || critEv > 0 || (a.status === 'CRITICAL' && (critInc > 0 || critEv > 0 || openInc > 0))) {
             return 'CRITICAL';
         }
 
         // 1c. TROUBLE: open incidents, high/medium attacks, open security events
-        if (openInc > 0 || highInc > 0 || openSecEv > 0 || (a.status === 'TROUBLE' && openInc > 0)) {
+        if (openInc > 0 || highInc > 0 || highEv > 0 || openSecEv > 0 || (a.status === 'TROUBLE' && (openInc > 0 || openSecEv > 0))) {
             return 'TROUBLE';
         }
 
@@ -268,7 +269,11 @@ function renderCompactWebsiteCard(a, opts = {}) {
     const status = opts.computedStatus || a.computed_status || a.status || 'WAITING';
     const compRatio = _spEsc(a.components_ratio || '0/0');
     const epm = Number(a.events_per_min || 0);
-    const inc = Number(a.open_incidents ?? a.open_security_events ?? 0);
+    const openIncCnt = Number(a.open_incidents || 0);
+    const openSecCnt = Number(a.open_security_events || 0);
+    const inc = openIncCnt > 0 ? openIncCnt : Number(a.open_threats_count || openSecCnt || 0);
+    const threatLbl = (openIncCnt === 0 && openSecCnt > 0) ? 'OPEN ALERTS' : 'OPEN INCIDENTS';
+    const incCls = inc > 0 ? (status === 'CRITICAL' ? 'sp-val-crit' : 'sp-val-warn') : '';
     const lastEv = _spEsc(a.last_event_formatted || (a.last_event_at ? 'Recent' : 'never'));
     const proj = _spEsc(a.project_name || 'No project');
     const isRead = a.is_read === true || a.is_read === 'true';
@@ -324,8 +329,8 @@ function renderCompactWebsiteCard(a, opts = {}) {
                 <span class="sp-metric-val">${epm}</span>
             </div>
             <div class="sp-metric-col">
-                <span class="sp-metric-lbl">OPEN INCIDENTS</span>
-                <span class="sp-metric-val ${inc > 0 ? 'sp-val-crit' : ''}">${inc}</span>
+                <span class="sp-metric-lbl">${threatLbl}</span>
+                <span class="sp-metric-val ${incCls}">${inc}</span>
             </div>
         </div>
 

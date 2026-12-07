@@ -1,0 +1,211 @@
+import json
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+import app as app_module
+import app_siem_db
+
+
+class _DummyCursor:
+    def __init__(self, fetchone_seq=None, fetchall_seq=None):
+        self.executed = []
+        self._fetchone_seq = list(fetchone_seq or [])
+        self._fetchall_seq = list(fetchall_seq or [])
+        self.rowcount = 1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql, params=None):
+        self.executed.append((str(sql), params))
+
+    def fetchone(self):
+        if self._fetchone_seq:
+            return self._fetchone_seq.pop(0)
+        return None
+
+    def fetchall(self):
+        if self._fetchall_seq:
+            return self._fetchall_seq.pop(0)
+        return []
+
+
+class _DummyConn:
+    def __init__(self, cur):
+        self._cur = cur
+        self.committed = False
+        self.closed = False
+
+    def cursor(self):
+        return self._cur
+
+    def commit(self):
+        self.committed = True
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class TestDbExceptionVisibilityAndDashboardStatus(unittest.TestCase):
+    def setUp(self):
+        with app_module._cross_log_lock:
+            app_module._recent_cross_log_db_errors.clear()
+            app_module._recent_cross_log_web_events.clear()
+        app_module._apps_cache.clear()
+
+    def test_extract_catalina_context_correlates_recent_http_error_and_parses_reason(self):
+        with app_module._cross_log_lock:
+            app_module._recent_cross_log_web_events.append(
+                (time.time(), 42, "10.20.30.40", "/ncms/search?pwd=secret123&id=1'", 500)
+            )
+        ev = {
+            "source": "tomcat_catalina",
+            "file": "/application/ncms/apache-tomcat-9.0.98/logs/catalina.out",
+            "line": "07-Dec-2026 13:20:00.123 SEVERE [http-nio-8080-exec-4] org.postgresql.util.PSQLException: ERROR: syntax error at or near \"'\"",
+        }
+        ctx = app_module._extract_catalina_context(ev["line"], ev, 42)
+        self.assertEqual(ctx["inst_lbl"], "ncms / apache-tomcat-9.0.98")
+        self.assertEqual(ctx["log_file"], "/application/ncms/apache-tomcat-9.0.98/logs/catalina.out")
+        self.assertEqual(ctx["client_ip"], "10.20.30.40")
+        self.assertEqual(ctx["status_code"], 500)
+        self.assertIn("pwd=******", ctx["url_path"])
+        self.assertNotIn("secret123", ctx["url_path"])
+        self.assertEqual(ctx["exc_cls"], "PSQLException")
+        self.assertIn("syntax error", ctx["reason"].lower())
+
+    def test_enrich_historical_db_exception_row_from_raw_json(self):
+        row = {
+            "id": 99,
+            "event_type": "DB_EXCEPTION",
+            "severity": "high",
+            "node": "JVVNL- NCMS -2",
+            "source_type": "tomcat_catalina",
+            "client_ip": None,
+            "user_name": None,
+            "method": None,
+            "url_path": None,
+            "status_code": None,
+            "statement_excerpt": None,
+            "raw": json.dumps({
+                "source": "tomcat_catalina",
+                "file": "/opt/tomcat/logs/catalina.out",
+                "line": "org.postgresql.util.PSQLException: Connection to 192.168.150.16:5432 refused",
+            }),
+        }
+        enriched = app_module._enrich_app_event_row(row)
+        self.assertEqual(enriched["log_file"], "/opt/tomcat/logs/catalina.out")
+        self.assertIn("PSQLException", enriched["detail_summary"])
+        self.assertIn("PostgreSQL", enriched["why_flagged"])
+        self.assertIn("Connection to", enriched["statement_excerpt"])
+
+    def test_explain_item_covers_db_exception(self):
+        exp = app_module.explainItem("event", {
+            "id": 101,
+            "event_type": "DB_EXCEPTION",
+            "severity": "high",
+            "node": "JVVNL-NCMS-2",
+            "log_file": "/opt/tomcat/logs/catalina.out",
+            "statement_excerpt": "java.sql.SQLException: ERROR: relation \"missing_tbl\" does not exist",
+        })
+        self.assertIn("DB_EXCEPTION", exp["title"])
+        self.assertIn("missing_tbl", exp["what_happened"])
+        self.assertIn("T1190", exp["why_flagged"])
+        self.assertIn("PostgreSQL", exp["recommended_action"])
+
+    def test_api_app_events_creates_incident_and_email_for_db_exception(self):
+        cur = _DummyCursor(fetchone_seq=[None, {"id": 555}])
+        conn = _DummyConn(cur)
+        req = MagicMock()
+        req.headers = {"X-Enrollment-Token": "tok-1"}
+
+        payload = {
+            "app_id": 7,
+            "node_name": "JVVNL- NCMS -2",
+            "role": "web",
+            "events": [
+                {
+                    "source": "tomcat_catalina",
+                    "file": "/application/ncms/tomcat/logs/catalina.out",
+                    "line": "07-Dec-2026 19:08:09 SEVERE org.postgresql.util.PSQLException: ERROR: syntax error at or near \"UNION\"",
+                }
+            ],
+        }
+        with patch.object(app_module, "get_client_ip", return_value="192.168.150.16"), \
+             patch.object(app_module, "get_cached_component_by_token", return_value=({"id": 12, "application_id": 7, "project_id": 1}, None)), \
+             patch.object(app_module.db, "get_db_connection", return_value=conn), \
+             patch.object(app_module.psycopg2.extras, "execute_values") as mock_bulk, \
+             patch.object(app_module, "trigger_critical_app_incident_email") as mock_mail:
+            res = app_module.api_app_events(req, payload)
+
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["highest_severity"], "high")
+        self.assertEqual(mock_bulk.call_count, 1)
+        bulk_rows = mock_bulk.call_args[0][2]
+        self.assertEqual(len(bulk_rows), 1)
+        self.assertEqual(bulk_rows[0][5], "DB_EXCEPTION")
+        self.assertEqual(bulk_rows[0][9], "/application/ncms/tomcat/logs/catalina.out")
+        self.assertIn("PSQLException", bulk_rows[0][16])
+
+        self.assertEqual(mock_mail.call_count, 1)
+        mail_args = mock_mail.call_args[0]
+        self.assertEqual(mail_args[0], 7)
+        self.assertEqual(mail_args[1], 555)
+        self.assertEqual(mail_args[3], "DB_EXCEPTION")
+        self.assertEqual(mail_args[4], "high")
+        self.assertIn("/application/ncms/tomcat/logs/catalina.out", mail_args[7])
+
+        status_updates = [s for s, _ in cur.executed if "UPDATE applications SET status = 'TROUBLE'" in s]
+        self.assertEqual(len(status_updates), 1)
+
+    def test_get_applications_surfaces_high_open_security_events_as_trouble(self):
+        cur = _DummyCursor(fetchall_seq=[[
+            {
+                "id": 9,
+                "name": "JVVNL-NCMS",
+                "primary_url": "https://jvvnl.ubsncms.com:8443/jvvnlpgrs/login",
+                "environment": "Production",
+                "description": "",
+                "status": "ACTIVE",
+                "project_id": 1,
+                "settings": {},
+                "created_by": "admin",
+                "created_at": None,
+                "updated_at": None,
+                "is_read": False,
+                "read_at": None,
+                "project_name": "JVVNL",
+                "total_components": 2,
+                "reporting_components": 2,
+                "last_seen_component": None,
+                "last_event_at": None,
+                "open_incidents": 0,
+                "critical_incidents": 0,
+                "high_incidents": 0,
+                "open_security_events": 1,
+                "critical_security_events": 0,
+                "high_security_events": 1,
+                "events_per_min": 0,
+            }
+        ]])
+        conn = _DummyConn(cur)
+        apps = app_siem_db.get_applications(conn)
+        self.assertEqual(len(apps), 1)
+        app_row = apps[0]
+        self.assertEqual(app_row["computed_status"], "TROUBLE")
+        self.assertEqual(app_row["open_threats_count"], 1)
+        self.assertEqual(app_row["high_events"], 1)
+        self.assertIn("HIGH", app_row["status_desc"])
+        sql_executed = cur.executed[0][0]
+        self.assertIn("open_security_events", sql_executed)
+        self.assertIn("sec_stats.high_security_events", sql_executed)
+
+
+if __name__ == "__main__":
+    unittest.main()

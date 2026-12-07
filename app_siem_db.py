@@ -766,8 +766,9 @@ def get_applications(conn, project_id=None, status_filter=None):
                     FROM app_incidents inc3 
                     WHERE inc3.application_id = a.id AND LOWER(inc3.status) IN ('open', 'investigating')
                 ) as high_incidents,
-                0 as open_security_events,
-                0 as critical_security_events,
+                COALESCE(sec_stats.open_security_events, 0) as open_security_events,
+                COALESCE(sec_stats.critical_security_events, 0) as critical_security_events,
+                COALESCE(sec_stats.high_security_events, 0) as high_security_events,
                 COALESCE(ROUND(ev_stats.ev_cnt::numeric / 5.0, 0), 0) as events_per_min
             FROM applications a
             LEFT JOIN projects p ON a.project_id = p.id
@@ -778,8 +779,20 @@ def get_applications(conn, project_id=None, status_filter=None):
                 WHERE event_time >= NOW() - INTERVAL '5 minutes'
                 GROUP BY application_id
             ) ev_stats ON ev_stats.application_id = a.id
+            LEFT JOIN (
+                SELECT
+                    application_id,
+                    COUNT(*) AS open_security_events,
+                    COUNT(*) FILTER (WHERE LOWER(severity) = 'critical') AS critical_security_events,
+                    COUNT(*) FILTER (WHERE LOWER(severity) = 'high') AS high_security_events
+                FROM app_events
+                WHERE event_time >= NOW() - INTERVAL '30 days'
+                  AND (status IS NULL OR LOWER(status) = 'open' OR status = '')
+                  AND LOWER(severity) IN ('medium', 'high', 'critical')
+                GROUP BY application_id
+            ) sec_stats ON sec_stats.application_id = a.id
             WHERE {" AND ".join(where_clauses)}
-            GROUP BY a.id, p.name, ev_stats.ev_cnt
+            GROUP BY a.id, p.name, ev_stats.ev_cnt, sec_stats.open_security_events, sec_stats.critical_security_events, sec_stats.high_security_events
             ORDER BY a.name ASC;
         """
         try:
@@ -804,12 +817,16 @@ def get_applications(conn, project_id=None, status_filter=None):
             item = dict(r)
             total_comp = item.get("total_components", 0)
             rep_comp = item.get("reporting_components", 0)
-            crit_inc = item.get("critical_incidents", 0)
-            high_inc = item.get("high_incidents", 0)
-            open_inc = int(item.get("open_incidents", 0))
+            crit_inc = int(item.get("critical_incidents", 0) or 0)
+            high_inc = int(item.get("high_incidents", 0) or 0)
+            open_inc = int(item.get("open_incidents", 0) or 0)
             open_sec_ev = int(item.get("open_security_events", 0) or 0)
+            crit_sec = int(item.get("critical_security_events", 0) or 0)
+            high_sec = int(item.get("high_security_events", 0) or 0)
             item["open_security_events"] = open_sec_ev
-            effective_threat_count = max(open_inc, open_sec_ev)
+            item["critical_events"] = crit_sec
+            item["high_events"] = high_sec
+            effective_threat_count = open_inc if open_inc > 0 else open_sec_ev
             item["open_threats_count"] = effective_threat_count
             last_ev = item.get("last_event_at")
             
@@ -836,17 +853,22 @@ def get_applications(conn, project_id=None, status_filter=None):
             settings = item.get("settings") or {}
             is_maint = settings.get("maintenance_mode", False) or item.get("status") == "MAINT"
 
-            crit_sec = int(item.get("critical_security_events", 0) or 0)
             if crit_inc > 0 or crit_sec > 0:
                 dyn_status = "CRITICAL"
                 status_color = "r"
-                status_desc = f"{max(crit_inc, crit_sec)} Open critical incident{'s' if max(crit_inc, crit_sec)>1 else ''}"
-                telemetry_banner = f"CRITICAL {max(crit_inc, crit_sec)} Threat(s) | Breach / Exploit Confirmed"
-            elif high_inc > 0 or open_inc > 0 or open_sec_ev > 0:
+                crit_cnt = max(crit_inc, crit_sec)
+                status_desc = f"{crit_cnt} Open critical threat{'s' if crit_cnt>1 else ''}"
+                telemetry_banner = f"CRITICAL {crit_cnt} Threat(s) | Breach / Exploit Confirmed"
+            elif high_inc > 0 or high_sec > 0 or open_inc > 0 or open_sec_ev > 0:
                 dyn_status = "TROUBLE"
                 status_color = "a"
-                status_desc = f"{effective_threat_count} Open Threat{'s' if effective_threat_count>1 else ''}"
-                telemetry_banner = f"TROUBLE Security Threat / Traversal Attack Detected"
+                high_cnt = max(high_inc, high_sec)
+                if high_cnt > 0:
+                    status_desc = f"{high_cnt} Open HIGH alert{'s' if high_cnt>1 else ''}"
+                    telemetry_banner = f"TROUBLE {high_cnt} Open HIGH Threat / Exception Alert(s)"
+                else:
+                    status_desc = f"{effective_threat_count} Open Threat{'s' if effective_threat_count>1 else ''}"
+                    telemetry_banner = "TROUBLE Security Threat / Anomaly Detected"
             elif is_maint:
                 dyn_status = "MAINT"
                 status_color = "b"

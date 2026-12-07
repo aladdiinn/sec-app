@@ -14423,6 +14423,169 @@ _recent_cross_log_web_events = deque(maxlen=500)
 _recent_cross_log_db_errors = deque(maxlen=500)
 _cross_log_lock = threading.Lock()
 
+
+def _summarize_db_exception(raw_line: str) -> tuple[str, str, str]:
+    """Return (short_exc_name, concise_detail, why_reason) for a DB/SQL exception log line."""
+    clean = redact_sensitive_params(raw_line or "").strip()
+    low = clean.lower()
+
+    m_cls = re.search(r'([A-Za-z0-9_.]*(?:PSQLException|JDBCException|SQLException))', clean)
+    exc_cls = m_cls.group(1).split(".")[-1] if m_cls else "SQL Exception"
+
+    m_msg = re.search(
+        r'(?:PSQLException|JDBCException|SQLException|ERROR|Caused by)\s*:\s*(.+)',
+        clean,
+        re.IGNORECASE,
+    )
+    detail = (m_msg.group(1).strip() if m_msg else clean)
+    detail = re.sub(r'\s+', ' ', detail)[:180]
+
+    if any(k in low for k in ("syntax error at or near", "unterminated quoted", "union select", "pg_sleep")):
+        reason = "Flagged because Tomcat logged a PostgreSQL/JDBC SQL syntax error, which commonly indicates either a SQL injection probe or a malformed query hitting the database."
+    elif any(k in low for k in ("relation ", "does not exist", "undefined column", "undefined table", "unknown column")):
+        reason = "Flagged because a database table, column, or function referenced by the application does not exist in PostgreSQL."
+    elif any(k in low for k in ("connection refused", "too many connections", "remaining connection slots", "i/o error", "timed out", "connection attempt failed", "closed")) or ("refused" in low and ("connection" in low or "connect" in low)):
+        reason = "Flagged because the application failed to acquire or maintain a PostgreSQL database connection (DB restart, timeout, or connection pool exhaustion)."
+    elif any(k in low for k in ("duplicate key", "violates", "constraint", "null value in column")):
+        reason = "Flagged due to a database integrity/constraint violation raised during query execution."
+    elif any(k in low for k in ("permission denied", "insufficient privilege")):
+        reason = "Flagged due to a PostgreSQL permission error blocking a query executed by the application."
+    else:
+        reason = f"Flagged because application logs recorded '{exc_cls}': {detail}"
+
+    return exc_cls, detail, reason
+
+
+def _extract_catalina_context(raw_line: str, ev: dict, app_id: Optional[int]) -> dict:
+    """Extract log path, Tomcat instance, embedded IP/URI, correlated web request, and reason."""
+    raw_file = (
+        ev.get("file") or ev.get("log_path") or ev.get("path") or ev.get("log_source") or ev.get("source") or ""
+    ).strip()
+    inst_lbl, clean_src = _extract_tomcat_instance_and_source(raw_file)
+    log_file = clean_src if clean_src and clean_src not in ("tomcat_catalina", "catalina") else ""
+    inst_key = re.sub(r'[^a-z0-9]+', '_', inst_lbl.lower()).strip('_')[:40] if inst_lbl else ""
+
+    found_ip = None
+    m_ip = re.search(
+        r'(?:from\s+ip:?|client_ip:?|remote(?:\s+addr)?:?|host:?|ip:?)\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})',
+        raw_line,
+        re.IGNORECASE,
+    )
+    if m_ip:
+        found_ip = m_ip.group(1).strip()
+
+    found_path = None
+    m_path = re.search(
+        r'(?:path|uri|url|request|endpoint)\s*[:=]\s*(/[^\s,;\]"\']+)',
+        raw_line,
+        re.IGNORECASE,
+    ) or re.search(r'"(?:GET|POST|PUT|DELETE|HEAD|PATCH)\s+([^"\s]+)', raw_line)
+    if m_path:
+        found_path = redact_sensitive_params(m_path.group(1).strip())
+
+    found_status = None
+    m_st = re.search(r'(?:HTTP/[0-9\.]+"\s+|status\s*[:=]\s*)([45]\d{2})\b', raw_line)
+    if m_st:
+        try:
+            found_status = int(m_st.group(1))
+        except Exception:
+            found_status = None
+
+    # Safely correlate with a recent error / attack web request on the SAME application within +/- 5s
+    if (not found_path or not found_ip) and app_id is not None:
+        now_t = time.time()
+        with _cross_log_lock:
+            candidates = list(_recent_cross_log_web_events)
+        for item in reversed(candidates):
+            t_w = item[0]
+            app_w = item[1]
+            ip_w = item[2]
+            path_w = item[3]
+            st_w = item[4] if len(item) > 4 else None
+            if app_w != app_id or abs(now_t - t_w) > 5.0:
+                continue
+            p_low = (path_w or "").lower()
+            is_err_or_probe = (st_w is not None and int(st_w) >= 400) or any(tok in p_low for tok in ("'", "union", "select", "../", "<script", "${jndi"))
+            if is_err_or_probe:
+                if not found_ip and ip_w:
+                    found_ip = ip_w
+                if not found_path and path_w:
+                    found_path = redact_sensitive_params(path_w)
+                if found_status is None and st_w is not None:
+                    found_status = st_w
+                break
+
+    exc_cls, detail, reason = _summarize_db_exception(raw_line)
+    src_tags = []
+    if inst_lbl:
+        src_tags.append(f"[Tomcat Instance: {inst_lbl}]")
+    if log_file:
+        src_tags.append(f"[Log Source: {log_file}]")
+    if found_path:
+        src_tags.append(f"[Request Path: {found_path}]")
+    src_prefix = f"{' '.join(src_tags)} " if src_tags else ""
+
+    return {
+        "inst_lbl": inst_lbl,
+        "inst_key": inst_key,
+        "log_file": log_file,
+        "client_ip": found_ip,
+        "url_path": found_path,
+        "status_code": found_status,
+        "exc_cls": exc_cls,
+        "detail": detail,
+        "reason": reason,
+        "excerpt": redact_sensitive_params(raw_line)[:500],
+        "summary": f"{src_prefix}{detail}"[:260],
+    }
+
+
+def _enrich_app_event_row(d: dict) -> dict:
+    """Ensure non-HTTP log events (e.g. DB_EXCEPTION) always surface log path, exception detail, and why."""
+    raw_blob = d.pop("raw", None)
+    raw_line = (d.pop("raw_line", None) or d.get("statement_excerpt") or "").strip()
+    log_file = (d.get("log_file") or "").strip()
+
+    if isinstance(raw_blob, str):
+        try:
+            raw_blob = json.loads(raw_blob)
+        except Exception:
+            raw_blob = None
+    if isinstance(raw_blob, dict):
+        if not raw_line:
+            raw_line = str(raw_blob.get("line") or raw_blob.get("message") or "").strip()
+        if not log_file:
+            log_file = str(raw_blob.get("file") or raw_blob.get("log_path") or raw_blob.get("source") or "").strip()
+
+    if log_file in ("tomcat_catalina", "catalina", "tomcat_access", "postgres"):
+        log_file = ""
+
+    d["url_path"] = redact_sensitive_params(d.get("url_path") or "")
+    redacted_excerpt = redact_sensitive_params(raw_line)[:500] if raw_line else ""
+    d["statement_excerpt"] = redacted_excerpt
+    d["log_file"] = log_file
+
+    ev_type = (d.get("event_type") or "").upper()
+    if ev_type in ("DB_EXCEPTION", "DB_SQL_ERROR", "TOMCAT_CRITICAL_ERROR", "APP_EXCEPTION", "ADMIN_ACCESS_ABUSE"):
+        exc_cls, detail, reason = _summarize_db_exception(raw_line or d.get("url_path") or ev_type)
+        if raw_line:
+            d["detail_summary"] = detail if exc_cls.lower() in detail.lower() else f"{exc_cls}: {detail}"
+        else:
+            d["detail_summary"] = log_file or ev_type
+        if ev_type == "TOMCAT_CRITICAL_ERROR":
+            d["why_flagged"] = f"Flagged because Tomcat logged a fatal JVM runtime error in {log_file or 'catalina.out'}: {detail}"
+        elif ev_type == "ADMIN_ACCESS_ABUSE":
+            d["why_flagged"] = "Flagged due to unauthorized access attempt against a restricted administrative route."
+        else:
+            d["why_flagged"] = reason
+    elif d.get("severity") in ("medium", "high", "critical"):
+        d["detail_summary"] = d["url_path"] or redacted_excerpt or ev_type
+        d["why_flagged"] = explainItem("event", d).get("why_flagged", "")
+    else:
+        d["detail_summary"] = d["url_path"] or redacted_excerpt
+        d["why_flagged"] = ""
+    return d
+
 def check_mass_scraping_detection(ip: str, user: str, path: str, method: str = "GET", raw_line: str = "", app_id: Optional[int] = None, body: str = "") -> tuple:
     """
     Universal high-precision detection of automated IDOR / record harvesting bots for ANY application:
@@ -15190,7 +15353,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
 
             sanitized_path = redact_sensitive_params(raw_path)
             with _cross_log_lock:
-                _recent_cross_log_web_events.append((time.time(), actual_app_id, c_ip, raw_path))
+                _recent_cross_log_web_events.append((time.time(), actual_app_id, c_ip, raw_path, status_code))
             eval_res = evaluate_web_security_event(
                 method, raw_path, status_code, user, c_ip, raw_line=raw_line, bytes_sent=bytes_sent, app_id=actual_app_id
             )
@@ -15258,12 +15421,14 @@ def api_app_events(request: Request, payload: dict = Body(...)):
         cat_ip = None
         url_path = None
         status_code = None
+        cat_excerpt = None
+        cat_ctx = None
 
         # High-fidelity fatal JVM/Tomcat OOM detection evaluated BEFORE startup/framework exclusions and user/IP gates
         if "OUTOFMEMORYERROR" in cat_upper or "STACKOVERFLOWERROR" in cat_upper:
             ev_type = "TOMCAT_CRITICAL_ERROR"
             sev = "critical"
-            ev_raw_src = ev.get("source") or ev.get("log_source") or ev.get("log_path") or ev.get("path") or ""
+            ev_raw_src = ev.get("file") or ev.get("log_path") or ev.get("path") or ev.get("log_source") or ev.get("source") or ""
             inst_lbl, clean_app_src = _extract_tomcat_instance_and_source(ev_raw_src)
             rule_title = (
                 f"Application Fatal Error Alert — {inst_lbl} (OutOfMemoryError)"
@@ -15272,6 +15437,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
             )
             mitre_tag = "T1499 - Endpoint Denial of Service"
             status_code = 500
+            cat_excerpt = redact_sensitive_params(raw_line)[:500]
             m_ip = re.search(r'(?:from\s+ip:?|ip:?)\s*([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})', raw_line, re.IGNORECASE)
             if m_ip:
                 cat_ip = m_ip.group(1).strip()
@@ -15298,6 +15464,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 m_ip = re.search(r'(?:from\s+ip:?|ip:?)\s*([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})', raw_line, re.IGNORECASE)
                 if m_ip:
                     cat_ip = m_ip.group(1).strip()
+                cat_excerpt = redact_sensitive_params(raw_line)[:500]
             elif any(k in cat_lower for k in ("login successful", "successful login", "logged in", "user logged in", "session created for")):
                 ev_type = "USER_LOGIN"
                 sev = "info"
@@ -15322,11 +15489,22 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 rule_title = f"Restricted Admin Privilege Violation ({cat_user or 'unknown'})"
                 mitre_tag = "T1078 - Valid Accounts"
                 status_code = 403
+                cat_excerpt = redact_sensitive_params(raw_line)[:500]
             elif any(k in cat_lower for k in ("psqlexception", "sqlexception", "syntax error at or near", "jdbcexception")):
                 ev_type = "DB_EXCEPTION"
                 sev = "high"
-                rule_title = "Correlated Database SQL Execution Exception"
                 mitre_tag = "T1190 - Exploit Public-Facing Application"
+                cat_ctx = _extract_catalina_context(raw_line, ev, actual_app_id)
+                cat_ip = cat_ctx.get("client_ip")
+                url_path = cat_ctx.get("url_path") or cat_ctx.get("log_file")
+                status_code = cat_ctx.get("status_code")
+                cat_excerpt = cat_ctx.get("excerpt")
+                inst_lbl = cat_ctx.get("inst_lbl")
+                rule_title = (
+                    f"Database Exception Alert ({cat_ctx['exc_cls']}) — {inst_lbl}"
+                    if inst_lbl
+                    else f"Database Exception Alert ({cat_ctx['exc_cls']})"
+                )
                 with _cross_log_lock:
                     _recent_cross_log_db_errors.append((time.time(), raw_line, actual_app_id))
             elif any(k in cat_lower for k in ("severe", "fatal")):
@@ -15350,30 +15528,41 @@ def api_app_events(request: Request, payload: dict = Body(...)):
         bulk_events.append((
             now_dt, actual_app_id, comp_id, node_name, source_type, ev_type,
             cat_ip, cat_user, None, url_path, status_code, 0, sev, payload_json,
-            None, None, None
+            None, None, cat_excerpt
         ))
 
-        if sev in ("medium", "high", "critical") and (cat_ip or cat_user or ev_type == "TOMCAT_CRITICAL_ERROR"):
+        if sev in ("medium", "high", "critical") and (cat_ip or cat_user or ev_type in ("TOMCAT_CRITICAL_ERROR", "DB_EXCEPTION")):
             app_oom_src_note = ""
             app_oom_inst_key = ""
             if ev_type == "TOMCAT_CRITICAL_ERROR":
-                ev_raw_src = ev.get("source") or ev.get("log_source") or ev.get("log_path") or ev.get("path") or ""
+                ev_raw_src = ev.get("file") or ev.get("log_path") or ev.get("path") or ev.get("log_source") or ev.get("source") or ""
                 inst_lbl, clean_app_src = _extract_tomcat_instance_and_source(ev_raw_src)
                 if inst_lbl:
                     app_oom_src_note = f"[Tomcat Instance: {inst_lbl}] "
                     app_oom_inst_key = re.sub(r'[^a-z0-9]+', '_', inst_lbl.lower()).strip('_')[:40]
                 if clean_app_src:
                     app_oom_src_note += f"[Log Source: {clean_app_src}] "
+            elif ev_type == "DB_EXCEPTION" and cat_ctx:
+                app_oom_inst_key = cat_ctx.get("inst_key") or ""
+
+            if ev_type == "DB_EXCEPTION":
+                att_key = f"ip:{cat_ip}" if cat_ip else (f"user:{cat_user}" if cat_user else f"db_exc:{node_name or comp_id}:{app_oom_inst_key or 'default'}")
+                inc_summary = f"{cat_ctx['summary']} | Why: {cat_ctx['reason']}" if cat_ctx else redact_sensitive_params(raw_line)[:240]
+            else:
+                att_key = f"ip:{cat_ip}" if cat_ip else (f"user:{cat_user}" if cat_user else f"node_oom:{node_name or comp_id}:{app_oom_inst_key or 'default'}")
+                inc_summary = f"{app_oom_src_note}{redact_sensitive_params(raw_line)}"[:240]
+
             security_incidents_to_process.append({
                 "type": "catalina",
                 "sev": sev,
                 "rule_title": rule_title,
                 "mitre_tag": mitre_tag,
-                "attacker_key": f"ip:{cat_ip}" if cat_ip else (f"user:{cat_user}" if cat_user else f"node_oom:{node_name or comp_id}:{app_oom_inst_key or 'default'}"),
+                "attacker_key": att_key,
                 "user": cat_user,
                 "ip": cat_ip,
-                "summary": f"{app_oom_src_note}{raw_line}"[:200],
-                "raw_line": raw_line,
+                "raw_path": url_path or inc_summary,
+                "summary": inc_summary,
+                "raw_line": redact_sensitive_params(raw_line),
                 "event_type": ev_type
             })
             if sev == "critical": highest_severity = "critical"
@@ -15508,6 +15697,8 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 cur.execute("UPDATE applications SET status = 'TROUBLE', updated_at = NOW() WHERE id = %s AND status NOT IN ('CRITICAL', 'MAINT');", (actual_app_id,))
 
             conn.commit()
+            if security_incidents_to_process or highest_severity != "info":
+                _apps_cache.clear()
             return {"status": "success", "ingested": ingested_count, "highest_severity": highest_severity}
     except Exception as e:
         logger.error(f"Error in api_app_events: {e}")
@@ -15648,6 +15839,21 @@ def explainItem(item_type: str, item: dict) -> dict:
             why = "Flagged because an unprivileged or unauthenticated actor attempted access to restricted administrative functionality. Corresponds to MITRE ATT&CK T1078."
             impact = "High: Potential privilege escalation or unauthorized administrative access."
             recommendation = "Audit role-based access control (RBAC) rules and ensure administrative paths require valid session authentication."
+        elif ev_type in ("DB_EXCEPTION", "DB_SQL_ERROR"):
+            raw_excerpt = item.get("statement_excerpt") or raw_path or ""
+            _, _, parsed_why = _summarize_db_exception(raw_excerpt)
+            log_src = item.get("log_file") or item.get("source_type") or "catalina.out"
+            plain = f"Application node '{node}' logged a database exception ({ev_type}) from {log_src}: {redact_sensitive_params(raw_excerpt)[:180] or 'see server log'}."
+            why = parsed_why + " Corresponds to MITRE ATT&CK T1190."
+            impact = "High: Active SQL/database execution errors, failed queries, or potential SQL injection probes against backend PostgreSQL."
+            recommendation = "Inspect the exception stack trace, verify PostgreSQL connectivity/schema state, and review any correlated HTTP requests targeting this endpoint."
+        elif ev_type == "TOMCAT_CRITICAL_ERROR":
+            raw_excerpt = item.get("statement_excerpt") or raw_path or ""
+            log_src = item.get("log_file") or item.get("source_type") or "catalina.out"
+            plain = f"Application node '{node}' logged a fatal JVM runtime error ({ev_type}) in {log_src}: {redact_sensitive_params(raw_excerpt)[:180]}."
+            why = "Flagged due to fatal JVM OutOfMemoryError/StackOverflowError detected in Tomcat stdout logs (T1499)."
+            impact = "Critical: Application worker availability risk or service crash."
+            recommendation = "Inspect Tomcat heap/thread dump and restart the affected Tomcat instance cleanly."
         else:
             why = f"Monitored application telemetry event ({ev_type})."
             impact = f"{severity.capitalize()}: Standard operational request tracking."
@@ -15866,9 +16072,9 @@ def api_get_app_events(
 
             q_clean = (query or "").strip()
             if q_clean:
-                where_clauses.append("(client_ip ILIKE %s OR user_name ILIKE %s OR url_path ILIKE %s OR method ILIKE %s OR node ILIKE %s)")
+                where_clauses.append("(client_ip ILIKE %s OR user_name ILIKE %s OR url_path ILIKE %s OR method ILIKE %s OR node ILIKE %s OR COALESCE(statement_excerpt, '') ILIKE %s OR event_type ILIKE %s)")
                 q_param = f"%{q_clean}%"
-                params.extend([q_param, q_param, q_param, q_param, q_param])
+                params.extend([q_param, q_param, q_param, q_param, q_param, q_param, q_param])
 
             try:
                 # Total matching count in DB
@@ -15878,7 +16084,7 @@ def api_get_app_events(
                 # Limit query
                 status_cols = "status, closed_by, closed_at, closed_note" if has_status_col else "'open' as status, NULL as closed_by, NULL as closed_at, NULL as closed_note"
                 cur.execute(f"""
-                    SELECT id, event_time, node, source_type, event_type, client_ip, user_name, method, url_path, status_code, severity, {status_cols}
+                    SELECT id, event_time, node, source_type, event_type, client_ip, user_name, method, url_path, status_code, severity, statement_excerpt, raw->>'file' AS log_file, raw->>'line' AS raw_line, {status_cols}
                     FROM app_events
                     WHERE {' AND '.join(where_clauses)}
                     ORDER BY event_time DESC
@@ -15886,8 +16092,7 @@ def api_get_app_events(
                 """, tuple(params + [limit, offset]))
                 items = []
                 for r in cur.fetchall():
-                    d = dict(r)
-                    d["url_path"] = redact_sensitive_params(d.get("url_path") or "")
+                    d = _enrich_app_event_row(dict(r))
                     c_ip = d.get("client_ip")
                     if c_ip:
                         geo = geoip_service.get_ip_location(c_ip)
@@ -15903,15 +16108,13 @@ def api_get_app_events(
                 conn.rollback()
                 # Basic backwards-compatible fallback (from db73f02)
                 cur.execute("""
-                    SELECT id, event_time, node, source_type, event_type, client_ip, user_name, method, url_path, status_code, severity, 'open' as status
+                    SELECT id, event_time, node, source_type, event_type, client_ip, user_name, method, url_path, status_code, severity, statement_excerpt, 'open' as status
                     FROM app_events
                     WHERE application_id = %s
                     ORDER BY event_time DESC
                     LIMIT %s;
                 """, (app_id, limit))
-                items = [dict(r) for r in cur.fetchall()]
-                for d in items:
-                    d["url_path"] = redact_sensitive_params(d.get("url_path") or "")
+                items = [_enrich_app_event_row(dict(r)) for r in cur.fetchall()]
                 return {"items": items, "total_count": len(items), "showing_count": len(items), "timeframe_label": tf_label}
     finally:
         conn.close()
@@ -16297,6 +16500,7 @@ def api_close_app_events(request: Request, app_id: int, payload: dict = Body(...
                 """, (app_id, int_ids))
             updated_count = cur.rowcount
             conn.commit()
+            _apps_cache.clear()
 
             client_ip = request.client.host if request.client else None
             audit_action = "APP_EVENT_CLOSE" if action == "close" else "APP_EVENT_REOPEN"
@@ -16380,6 +16584,7 @@ def api_close_app_incidents(request: Request, app_id: int, payload: dict = Body(
                 cur.execute("UPDATE applications SET status = 'NORMAL', updated_at = NOW() WHERE id = %s AND status NOT IN ('MAINT', 'WAITING');", (app_id,))
 
             conn.commit()
+            _apps_cache.clear()
 
             client_ip = request.client.host if request.client else None
             audit_action = "APP_INCIDENT_CLOSE" if action == "close" else "APP_INCIDENT_REOPEN"
@@ -16643,15 +16848,14 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
                     cap_limit = 500
 
                 cur.execute(f"""
-                    SELECT id, event_time, node, source_type, event_type, client_ip, user_name, method, url_path, status_code, severity, status, closed_by, closed_at, closed_note
+                    SELECT id, event_time, node, source_type, event_type, client_ip, user_name, method, url_path, status_code, severity, statement_excerpt, raw->>'file' AS log_file, raw->>'line' AS raw_line, status, closed_by, closed_at, closed_note
                     FROM app_events
                     WHERE {' AND '.join(where_clauses)}
                     ORDER BY event_time DESC
                     LIMIT %s;
                 """, tuple(params + [cap_limit]))
                 for r in cur.fetchall():
-                    row_dict = dict(r)
-                    row_dict["url_path"] = redact_sensitive_params(row_dict.get("url_path") or "")
+                    row_dict = _enrich_app_event_row(dict(r))
                     events_data.append(row_dict)
                     if rep_type == "selected":
                         explanations_data.append(explainItem("event", row_dict))
@@ -16778,9 +16982,9 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
                 csv_buffer = io.StringIO()
                 writer = csv.writer(csv_buffer)
                 if rep_type == "events" or (rep_type == "selected" and selected_type in ("event", "events")) or ("events" in sections and "incidents" not in sections and "users" not in sections):
-                    writer.writerow(["Timestamp", "Event Type", "Severity", "Source Node", "Client IP", "User", "Method", "URL Path", "Status Code", "Status"])
+                    writer.writerow(["Timestamp", "Event Type", "Severity", "Source Node", "Client IP", "User", "Method", "URL Path", "Log File", "Detail / Excerpt", "Why Flagged", "Status Code", "Status"])
                     for ev in events_data:
-                        writer.writerow([ev.get("event_time"), ev.get("event_type"), ev.get("severity"), ev.get("node"), ev.get("client_ip"), ev.get("user_name"), ev.get("method"), ev.get("url_path"), ev.get("status_code"), ev.get("status") or "open"])
+                        writer.writerow([ev.get("event_time"), ev.get("event_type"), ev.get("severity"), ev.get("node"), ev.get("client_ip"), ev.get("user_name"), ev.get("method"), ev.get("url_path") or ev.get("log_file"), ev.get("log_file"), ev.get("detail_summary") or ev.get("statement_excerpt"), ev.get("why_flagged"), ev.get("status_code"), ev.get("status") or "open"])
                 elif rep_type == "incidents" or (rep_type == "selected" and selected_type in ("incident", "incidents")) or ("incidents" in sections and "events" not in sections and "users" not in sections):
                     writer.writerow(["Incident ID", "Title", "Attacker Key", "Severity", "Status", "Events Count", "First Seen", "Last Seen", "MITRE Tactics"])
                     for inc in incidents_data:
