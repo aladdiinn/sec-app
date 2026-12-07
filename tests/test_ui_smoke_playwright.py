@@ -315,6 +315,17 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         self.assertTrue(page.locator("#password").is_visible())
         self.assertTrue(page.locator("#login-btn").is_visible())
 
+        # Forgot? Sign-In & Account Help modal opens, copies support email, and closes cleanly
+        page.click("#forgot-link")
+        page.locator("#forgot-modal-backdrop.open").wait_for(state="visible", timeout=3000)
+        modal_text = page.inner_text("#forgot-modal-backdrop")
+        self.assertIn("team_cloudl1support@bcits.co.in", modal_text)
+        self.assertIn("15 minutes after 5 failed login attempts", modal_text)
+        page.click("#forgot-copy-btn")
+        page.wait_for_function("() => document.getElementById('forgot-copy-txt')?.innerText.trim() === 'Copied'", timeout=2000)
+        page.click("#forgot-close-btn")
+        page.wait_for_function("() => !document.getElementById('forgot-modal-backdrop')?.classList.contains('open')", timeout=2000)
+
         # Invalid login displays inline error cleanly
         page.fill("#username", self.smoke_user)
         page.fill("#password", "WrongPass999!")

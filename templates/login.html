@@ -1006,6 +1006,258 @@ html body div.page-container {
 @media (max-width: 1120px) {
   .left-corner-note { left: calc(59.5vw + 24px); }
 }
+
+/* ── SIGN-IN & ACCOUNT HELP MODAL (Matches BSmart SOC Dark & Light Theme) ── */
+.forgot-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, 0.44);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.22s ease;
+}
+[data-theme="dark"] .forgot-modal-backdrop {
+  background: rgba(2, 8, 24, 0.72);
+}
+.forgot-modal-backdrop.open {
+  opacity: 1;
+  pointer-events: auto;
+}
+.forgot-modal {
+  width: 100%;
+  max-width: 470px;
+  border-radius: 18px;
+  overflow: hidden;
+  background: #FFFFFF;
+  border: 1px solid rgba(190, 182, 168, 0.82);
+  box-shadow: 0 26px 56px rgba(15, 23, 42, 0.22), inset 0 1px 0 #FFFFFF;
+  color: #0F172A;
+  transform: translateY(10px) scale(0.985);
+  transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+}
+[data-theme="dark"] .forgot-modal {
+  background: linear-gradient(180deg, #121C30 0%, #0D1526 100%);
+  border-color: rgba(96, 165, 250, 0.24);
+  box-shadow: 0 28px 64px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(147, 197, 253, 0.10);
+  color: #F8FAFC;
+}
+.forgot-modal-backdrop.open .forgot-modal {
+  transform: translateY(0) scale(1);
+}
+.fm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 22px;
+  background: linear-gradient(180deg, #F4F7FD 0%, #FFFFFF 100%);
+  border-bottom: 1px solid #EAE5DC;
+}
+[data-theme="dark"] .fm-head {
+  background: linear-gradient(180deg, rgba(29, 99, 240, 0.14) 0%, rgba(255, 255, 255, 0.02) 100%);
+  border-bottom-color: rgba(75, 142, 255, 0.16);
+}
+.fm-head-left {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+.fm-ico-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.fm-ico-blue {
+  background: rgba(11, 76, 224, 0.10);
+  border: 1px solid rgba(11, 76, 224, 0.22);
+  color: #0B4CE0;
+}
+[data-theme="dark"] .fm-ico-blue {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(96, 165, 250, 0.30);
+  color: #60A5FA;
+}
+.fm-ico-amber {
+  background: rgba(217, 119, 6, 0.10);
+  border: 1px solid rgba(217, 119, 6, 0.24);
+  color: #D97706;
+}
+[data-theme="dark"] .fm-ico-amber {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(251, 191, 36, 0.28);
+  color: #FBBF24;
+}
+.fm-title {
+  font-size: 16.5px;
+  font-weight: 800;
+  line-height: 1.2;
+  color: #0F172A;
+}
+[data-theme="dark"] .fm-title { color: #FFFFFF; }
+.fm-sub {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #64748B;
+  margin-top: 2px;
+}
+[data-theme="dark"] .fm-sub { color: #94A3B8; }
+.fm-close {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: #64748B;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.fm-close:hover {
+  background: rgba(15, 23, 42, 0.06);
+  color: #0F172A;
+}
+[data-theme="dark"] .fm-close { color: #94A3B8; }
+[data-theme="dark"] .fm-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #FFFFFF;
+}
+.fm-body {
+  padding: 20px 22px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.fm-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+.fm-item .fm-ico-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  margin-top: 2px;
+}
+.fm-item h4 {
+  margin: 0 0 4px;
+  font-size: 13.5px;
+  font-weight: 800;
+  color: #0F172A;
+}
+[data-theme="dark"] .fm-item h4 { color: #F8FAFC; }
+.fm-item p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #475569;
+  font-weight: 500;
+}
+[data-theme="dark"] .fm-item p { color: #94A3B8; }
+.fm-support-box {
+  margin-top: 2px;
+  padding: 15px 16px 16px;
+  border-radius: 12px;
+  background: #F7F5F0;
+  border: 1px solid #E3DDD0;
+}
+[data-theme="dark"] .fm-support-box {
+  background: rgba(8, 15, 31, 0.72);
+  border-color: rgba(96, 165, 250, 0.20);
+}
+.fm-support-lbl {
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  color: #0B4CE0;
+  margin-bottom: 5px;
+}
+[data-theme="dark"] .fm-support-lbl { color: #38BDF8; }
+.fm-support-email {
+  font-size: 15px;
+  font-weight: 800;
+  color: #0F172A;
+  letter-spacing: 0.1px;
+  word-break: break-all;
+  margin-bottom: 13px;
+}
+[data-theme="dark"] .fm-support-email { color: #FFFFFF; }
+.fm-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.fm-email-btn {
+  flex: 1;
+  height: 39px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #0B4CE0 0%, #1D63F0 100%);
+  color: #FFFFFF;
+  font-size: 13px;
+  font-weight: 700;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  box-shadow: 0 6px 16px rgba(11, 76, 224, 0.28);
+  transition: transform 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+}
+.fm-email-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 9px 20px rgba(11, 76, 224, 0.36);
+}
+.fm-copy-btn {
+  height: 39px;
+  padding: 0 14px;
+  border-radius: 9px;
+  background: #FFFFFF;
+  border: 1px solid #D5CEC0;
+  color: #1E293B;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.fm-copy-btn:hover {
+  background: #F1EFEA;
+  border-color: #B9B0A0;
+}
+[data-theme="dark"] .fm-copy-btn {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(148, 163, 184, 0.26);
+  color: #E2E8F0;
+}
+[data-theme="dark"] .fm-copy-btn:hover {
+  background: rgba(255, 255, 255, 0.10);
+  border-color: rgba(148, 163, 184, 0.42);
+}
+.fm-copy-btn.copied {
+  border-color: #10B981;
+  color: #059669;
+}
+[data-theme="dark"] .fm-copy-btn.copied {
+  border-color: rgba(52, 211, 153, 0.65);
+  color: #34D399;
+}
 </style>
 {% endblock %}
 
@@ -1181,6 +1433,83 @@ html body div.page-container {
       <div class="rcb-bcits">
         <span class="rcb-word">bcits<sup class="rcb-tm">&trade;</sup></span>
         <span class="rcb-sub">Smarter Solutions</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ── SIGN-IN & ACCOUNT HELP MODAL ── -->
+<div class="forgot-modal-backdrop" id="forgot-modal-backdrop" aria-hidden="true">
+  <div class="forgot-modal" role="dialog" aria-modal="true" aria-labelledby="forgot-modal-title">
+    <div class="fm-head">
+      <div class="fm-head-left">
+        <div class="fm-ico-badge fm-ico-blue">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M9.5 9.5a2.5 2.5 0 0 1 4.9.8c0 1.7-2.4 2.2-2.4 3.4"/>
+            <line x1="12" y1="17" x2="12.01" y2="17"/>
+          </svg>
+        </div>
+        <div>
+          <div class="fm-title" id="forgot-modal-title">Sign-In &amp; Account Help</div>
+          <div class="fm-sub">BSmart SOC · BCITS Smarter Solutions</div>
+        </div>
+      </div>
+      <button type="button" class="fm-close" id="forgot-close-btn" aria-label="Close help modal" title="Close">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+          <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="fm-body">
+      <div class="fm-item">
+        <div class="fm-ico-badge fm-ico-amber">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="11" width="16" height="10" rx="2.5"/>
+            <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+          </svg>
+        </div>
+        <div>
+          <h4>Forgot Password or Locked Account?</h4>
+          <p>Accounts auto-lock for 15 minutes after 5 failed login attempts. To reset your password or unlock immediately, contact the support team or your administrator.</p>
+        </div>
+      </div>
+
+      <div class="fm-item">
+        <div class="fm-ico-badge fm-ico-blue">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+            <circle cx="9" cy="7" r="4"/>
+            <line x1="19" y1="8" x2="19" y2="14"/>
+            <line x1="22" y1="11" x2="16" y2="11"/>
+          </svg>
+        </div>
+        <div>
+          <h4>Need New User Access?</h4>
+          <p>Platform access requires administrator invitation. Reach out to the support desk below to request account credentials.</p>
+        </div>
+      </div>
+
+      <div class="fm-support-box">
+        <div class="fm-support-lbl">CONTACT CLOUD L1 SUPPORT DESK</div>
+        <div class="fm-support-email" id="support-email-txt">team_cloudl1support@bcits.co.in</div>
+        <div class="fm-actions">
+          <a class="fm-email-btn" href="mailto:team_cloudl1support@bcits.co.in?subject=BSmart%20SOC%20-%20Sign-In%20%26%20Account%20Support">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="16" rx="2"/>
+              <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>
+            </svg>
+            <span>Email Support</span>
+          </a>
+          <button type="button" class="fm-copy-btn" id="forgot-copy-btn">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2"/>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+            <span id="forgot-copy-txt">Copy</span>
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -2079,5 +2408,73 @@ html body div.page-container {
       btnTxt.textContent = 'ACCESS';
     }
   });
+
+  (function initForgotHelpModal() {
+    const link = document.getElementById('forgot-link');
+    const backdrop = document.getElementById('forgot-modal-backdrop');
+    const closeBtn = document.getElementById('forgot-close-btn');
+    const copyBtn = document.getElementById('forgot-copy-btn');
+    const copyTxt = document.getElementById('forgot-copy-txt');
+    const supportEmail = 'team_cloudl1support@bcits.co.in';
+    if (!link || !backdrop) return;
+
+    function openHelpModal(e) {
+      if (e) e.preventDefault();
+      backdrop.classList.add('open');
+      backdrop.setAttribute('aria-hidden', 'false');
+      if (closeBtn) closeBtn.focus();
+    }
+    function closeHelpModal() {
+      backdrop.classList.remove('open');
+      backdrop.setAttribute('aria-hidden', 'true');
+      link.focus();
+    }
+
+    link.addEventListener('click', openHelpModal);
+    if (closeBtn) closeBtn.addEventListener('click', closeHelpModal);
+    backdrop.addEventListener('click', function(e) {
+      if (e.target === backdrop) closeHelpModal();
+    });
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape' && backdrop.classList.contains('open')) {
+        closeHelpModal();
+      }
+    });
+
+    if (copyBtn) {
+      let copyTimer = null;
+      copyBtn.addEventListener('click', async function() {
+        let ok = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(supportEmail);
+            ok = true;
+          }
+        } catch (_) {}
+        if (!ok) {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = supportEmail;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+            ok = true;
+          } catch (_) {}
+        }
+        if (ok) {
+          copyBtn.classList.add('copied');
+          if (copyTxt) copyTxt.textContent = 'Copied';
+          if (copyTimer) clearTimeout(copyTimer);
+          copyTimer = setTimeout(() => {
+            copyBtn.classList.remove('copied');
+            if (copyTxt) copyTxt.textContent = 'Copy';
+          }, 2000);
+        }
+      });
+    }
+  })();
 </script>
 {% endblock %}
