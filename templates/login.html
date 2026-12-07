@@ -882,6 +882,129 @@ html body div.page-container {
   }
   .card-hd { display: none !important; }
   .mobile-brand { display: flex !important; }
+  .right-corner-brand {
+    position: relative !important;
+    right: auto !important;
+    bottom: auto !important;
+    margin-top: 22px !important;
+  }
+}
+
+/* ── BOTTOM-LEFT SUBTLE SOC TAGLINE & BOTTOM-RIGHT BCITS 25 YEARS BADGE ── */
+.left-corner-note {
+  position: absolute;
+  left: calc(56vw + 30px);
+  bottom: 24px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: rgba(219, 234, 254, 0.72);
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+.left-corner-note .lcn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #60A5FA;
+  box-shadow: 0 0 8px rgba(96, 165, 250, 0.85);
+}
+.login-split.auth-unlocking .left-corner-note,
+.login-split.auth-unlocking .right-corner-brand {
+  opacity: 0;
+}
+
+.right-corner-brand {
+  position: absolute;
+  right: 32px;
+  bottom: 22px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  user-select: none;
+  pointer-events: none;
+  opacity: 0.92;
+  transition: opacity 0.25s ease;
+}
+.rcb-years {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  line-height: 1;
+}
+.rcb-25 {
+  font-size: 22px;
+  font-weight: 900;
+  letter-spacing: -0.6px;
+  line-height: 0.92;
+  background: linear-gradient(145deg, #B87B0E 0%, #9E6608 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+[data-theme="dark"] .rcb-25 {
+  background: linear-gradient(145deg, #F8D97C 0%, #D99B26 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.rcb-ylbl {
+  font-size: 7.5px;
+  font-weight: 800;
+  letter-spacing: 2.2px;
+  margin-top: 2px;
+  color: #9A670A;
+  text-transform: uppercase;
+}
+[data-theme="dark"] .rcb-ylbl {
+  color: rgba(235, 191, 96, 0.85);
+}
+.rcb-div {
+  width: 1px;
+  height: 27px;
+  background: rgba(17, 24, 39, 0.16);
+}
+[data-theme="dark"] .rcb-div {
+  background: rgba(148, 163, 184, 0.24);
+}
+.rcb-bcits {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.05;
+}
+.rcb-word {
+  font-size: 18px;
+  font-weight: 900;
+  letter-spacing: -0.35px;
+  line-height: 0.98;
+  color: #0B4CE0;
+}
+[data-theme="dark"] .rcb-word {
+  color: #60A5FA;
+}
+.rcb-tm {
+  font-size: 7px;
+  font-weight: 700;
+  vertical-align: super;
+  margin-left: 1.5px;
+  opacity: 0.85;
+}
+.rcb-sub {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.35px;
+  margin-top: 2.5px;
+  color: #4B5563;
+}
+[data-theme="dark"] .rcb-sub {
+  color: #94A3B8;
+}
+@media (max-width: 1120px) {
+  .left-corner-note { left: calc(59.5vw + 24px); }
 }
 </style>
 {% endblock %}
@@ -892,7 +1015,7 @@ html body div.page-container {
   <svg width="0" height="0" style="position:absolute; pointer-events:none;">
     <defs>
       <clipPath id="waveEdgeClip" clipPathUnits="objectBoundingBox">
-        <path id="waveClipPath" d="M 0,0 L 0.955,0 C 1.000,0.30 0.915,0.68 0.975,1 L 0,1 Z" />
+        <path id="waveClipPath" d="M 0,0 L 0.940,0 C 1.018,0.28 1.018,0.74 0.940,1 L 0,1 Z" />
       </clipPath>
     </defs>
   </svg>
@@ -904,9 +1027,9 @@ html body div.page-container {
       <canvas id="bg-soc-canvas"></canvas>
 
       <!-- Lightweight Vector Rim & Soft Edge Depth -->
-      <svg class="wave-rim-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
-        <path d="M 95.5,0 C 100,30 91.5,68 97.5,100" fill="none" stroke="rgba(2,10,38,0.36)" vector-effect="non-scaling-stroke" stroke-width="10" />
-        <path d="M 95.5,0 C 100,30 91.5,68 97.5,100" fill="none" stroke="rgba(219,234,254,0.52)" vector-effect="non-scaling-stroke" stroke-width="1.6" />
+      <svg class="wave-rim-svg" viewBox="0 0 100 100" preserveAspectRatio="none" overflow="visible">
+        <path d="M 94.0,0 C 101.8,28 101.8,74 94.0,100" fill="none" stroke="rgba(2,10,38,0.38)" vector-effect="non-scaling-stroke" stroke-width="12" />
+        <path d="M 94.0,0 C 101.8,28 101.8,74 94.0,100" fill="none" stroke="rgba(219,234,254,0.56)" vector-effect="non-scaling-stroke" stroke-width="1.6" />
       </svg>
 
       <!-- Pure-GPU Centered Emblem + Branding -> Sequential Open Lock + Session Reveal -->
@@ -946,6 +1069,11 @@ html body div.page-container {
             </div>
           </div>
         </div>
+      </div>
+
+      <div class="left-corner-note">
+        <span class="lcn-dot"></span>
+        <span>Autonomous Endpoint Telemetry &amp; Real-Time Threat Defense</span>
       </div>
     </div>
   </div>
@@ -1002,7 +1130,7 @@ html body div.page-container {
             <circle cx="12" cy="8" r="4"/>
             <path d="M4 21c1-4 4-6 8-6s7 2 8 6"/>
           </svg>
-          <input type="text" id="username" name="username" placeholder="admin" required autofocus tabindex="1" autocomplete="username" />
+          <input type="text" id="username" name="username" required autofocus tabindex="1" autocomplete="username" />
         </div>
 
         <label class="form-label" for="password">Authorization</label>
@@ -1042,6 +1170,18 @@ html body div.page-container {
           </svg>
         </button>
       </form>
+    </div>
+
+    <div class="right-corner-brand" aria-label="25 Years of BCITS Smarter Solutions">
+      <div class="rcb-years">
+        <span class="rcb-25">25</span>
+        <span class="rcb-ylbl">YEARS</span>
+      </div>
+      <div class="rcb-div" aria-hidden="true"></div>
+      <div class="rcb-bcits">
+        <span class="rcb-word">bcits<sup class="rcb-tm">&trade;</sup></span>
+        <span class="rcb-sub">Smarter Solutions</span>
+      </div>
     </div>
   </div>
 </div>
