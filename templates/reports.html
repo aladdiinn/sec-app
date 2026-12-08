@@ -312,6 +312,73 @@
         </div>
     </div>
 
+    <!-- NEW User Audit Report -->
+    <div class="card glass" style="margin-top:24px; margin-bottom:24px">
+        <h3 class="card-title" style="margin-bottom:8px">User Audit Report</h3>
+        <p style="font-size:13px; color:var(--text-sub); margin-bottom:20px">Generate login/logout audit history for one user or all users on a server or project, for any date range.</p>
+
+        <form id="user-audit-report-form" style="display:grid; grid-template-columns: 1.2fr 1.4fr 1.2fr 1.1fr auto; gap:14px; align-items:flex-end; margin-bottom:0">
+            <div>
+                <label class="text-meta" style="display:block; margin-bottom:6px">Project Scope</label>
+                <select id="user-audit-report-project" class="mono" style="width:100%; padding:9px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px; font-size:12px">
+                    <option value="all">All Projects</option>
+                    <option value="unassigned">Unassigned Assets</option>
+                </select>
+            </div>
+            <div style="position:relative; z-index:60">
+                <label class="text-meta" style="display:block; margin-bottom:6px">Server Filter</label>
+                <input id="user-audit-report-server-search" type="text" class="mono" placeholder="All Servers or IP/Host e.g. 192.168.10.201" style="width:100%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:8px 12px; border-radius:4px; font-size:12px" autocomplete="off">
+                <input type="hidden" id="user-audit-report-server-id" value="all">
+                <div id="user-audit-report-server-autocomplete" style="display:none; position:absolute; top:100%; left:0; right:0; background:var(--bg2); border:1px solid var(--border); border-top:none; z-index:9999; max-height:240px; overflow-y:auto; border-bottom-left-radius:6px; border-bottom-right-radius:6px; box-shadow:0 8px 24px rgba(0,0,0,0.35);"></div>
+            </div>
+            <div style="position:relative; z-index:55">
+                <label class="text-meta" style="display:block; margin-bottom:6px">User (Optional)</label>
+                <input id="user-audit-report-user-search" type="text" class="mono" placeholder="All Users" style="width:100%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:8px 12px; border-radius:4px; font-size:12px" autocomplete="off">
+                <input type="hidden" id="user-audit-report-user-val" value="all">
+                <div id="user-audit-report-user-autocomplete" style="display:none; position:absolute; top:100%; left:0; right:0; background:var(--bg2); border:1px solid var(--border); border-top:none; z-index:9999; max-height:240px; overflow-y:auto; border-bottom-left-radius:6px; border-bottom-right-radius:6px; box-shadow:0 8px 24px rgba(0,0,0,0.35);"></div>
+            </div>
+            <div>
+                <label class="text-meta" style="display:block; margin-bottom:6px">Time Period</label>
+                <select id="user-audit-report-timeframe" class="mono" onchange="toggleUserAuditCustomDates()" style="width:100%; padding:9px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px; font-size:12px">
+                    <option value="1d">Last 1 Day</option>
+                    <option value="3d">Last 3 Days</option>
+                    <option value="7d" selected>Last 7 Days</option>
+                    <option value="15d">Last 15 Days</option>
+                    <option value="30d">Last 30 Days</option>
+                    <option value="60d">Last 60 Days</option>
+                    <option value="90d">Last 90 Days</option>
+                    <option value="custom">Custom Range</option>
+                </select>
+                <div id="user-audit-custom-dates" style="display:none; gap:6px; margin-top:6px">
+                    <input type="date" id="user-audit-date-from" class="mono" style="width:48%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:4px 6px; border-radius:4px; font-size:11px">
+                    <input type="date" id="user-audit-date-to" class="mono" style="width:48%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:4px 6px; border-radius:4px; font-size:11px">
+                </div>
+            </div>
+            <div style="display:flex; gap:8px;">
+                <button type="button" class="btn btn-glass" id="btn-user-audit-prev" style="padding:9px 14px; font-size:12px; white-space:nowrap" onclick="generateUserAuditReport(event, true)">PREVIEW</button>
+                <button type="button" class="btn btn-primary" id="btn-user-audit-pdf" style="padding:9px 14px; font-size:12px; white-space:nowrap" onclick="generateUserAuditReport(event, false)">GENERATE PDF</button>
+                <button type="button" class="btn btn-glass" id="btn-user-audit-csv" style="padding:9px 14px; font-size:12px; white-space:nowrap; color:var(--cyan); border-color:rgba(6,182,212,0.4);" onclick="exportUserAuditReportCSV(event)">EXPORT CSV</button>
+            </div>
+        </form>
+
+        <!-- Async Large Report Progress & Download Bar -->
+        <div id="user-audit-report-progress" style="display:none; margin-top:14px; padding:12px 14px; background:var(--bg3); border:1px solid var(--border); border-radius:6px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; font-size:12px; margin-bottom:6px;">
+                <span id="user-audit-progress-msg" style="color:var(--text); font-weight:600;">Preparing User Audit report...</span>
+                <span id="user-audit-progress-pct" class="mono" style="color:var(--cyan); font-weight:700;">0%</span>
+            </div>
+            <div style="width:100%; height:6px; background:rgba(148,163,184,0.2); border-radius:4px; overflow:hidden;">
+                <div id="user-audit-progress-bar" style="width:0%; height:100%; background:var(--cyan); transition:width 0.25s ease;"></div>
+            </div>
+            <div id="user-audit-progress-actions" style="display:none; gap:8px; margin-top:10px; align-items:center;">
+                <span style="font-size:11.5px; color:#10b981; font-weight:600;">Report Ready:</span>
+                <button type="button" class="btn btn-glass" id="btn-ua-job-preview" style="padding:4px 10px; font-size:11px;">Open Preview</button>
+                <button type="button" class="btn btn-primary" id="btn-ua-job-pdf" style="padding:4px 10px; font-size:11px;">Download PDF</button>
+                <a id="lnk-ua-job-csv" class="btn btn-glass" style="padding:4px 10px; font-size:11px; color:var(--cyan); border-color:rgba(6,182,212,0.4); text-decoration:none;">Download CSV</a>
+            </div>
+        </div>
+    </div>
+
 </div>
 
 
@@ -1986,6 +2053,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
         loadKPIs();
         setupAppReportAutocomplete();
         setupMalwareReportServerAutocomplete();
+        initUserAuditReportBlock();
 
         // Check for report-for-selected query parameters
         const urlParams = new URLSearchParams(window.location.search);
@@ -2005,6 +2073,365 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
         window.addEventListener('load', initReportsPage);
     } else {
         initReportsPage();
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // USER AUDIT REPORT CONTROLLER (SCOPED AUTOCOMPLETE + ASYNC JOBS)
+    // ══════════════════════════════════════════════════════════════════
+    let _uaServerList = [];
+    let _uaScopedUsers = [];
+
+    function toggleUserAuditCustomDates() {
+        const tf = document.getElementById('user-audit-report-timeframe')?.value;
+        const box = document.getElementById('user-audit-custom-dates');
+        if (box) box.style.display = (tf === 'custom') ? 'flex' : 'none';
+    }
+
+    async function refreshUserAuditScopedUsers() {
+        const projId = document.getElementById('user-audit-report-project')?.value || 'all';
+        const srvId = document.getElementById('user-audit-report-server-id')?.value || 'all';
+        try {
+            const qs = new URLSearchParams({ project_id: projId, server_id: srvId });
+            const res = await apiFetch(`/api/reports/user-audit/users?${qs.toString()}`);
+            _uaScopedUsers = Array.isArray(res?.users) ? res.users : [];
+        } catch (err) {
+            _uaScopedUsers = [];
+        }
+    }
+
+    function getScopedUserAuditServers() {
+        const projVal = document.getElementById('user-audit-report-project')?.value || 'all';
+        if (projVal === 'all') return _uaServerList;
+        if (projVal === 'unassigned') {
+            return _uaServerList.filter(s => !s.project_id || s.project_id === 0 || String(s.project_id) === '0' || (s.project_name || '').toLowerCase() === 'unassigned');
+        }
+        return _uaServerList.filter(s => String(s.project_id) === String(projVal));
+    }
+
+    async function initUserAuditReportBlock() {
+        if (window._userAuditReportInitialized) return;
+        window._userAuditReportInitialized = true;
+
+        const projSel = document.getElementById('user-audit-report-project');
+        const srvInput = document.getElementById('user-audit-report-server-search');
+        const srvHidden = document.getElementById('user-audit-report-server-id');
+        const srvDrop = document.getElementById('user-audit-report-server-autocomplete');
+        const usrInput = document.getElementById('user-audit-report-user-search');
+        const usrHidden = document.getElementById('user-audit-report-user-val');
+        const usrDrop = document.getElementById('user-audit-report-user-autocomplete');
+
+        if (projSel) {
+            apiFetch('/api/projects').then(projs => {
+                const plist = Array.isArray(projs) ? projs : (projs?.projects || []);
+                plist.forEach(p => {
+                    const opt = document.createElement('option');
+                    opt.value = p.id;
+                    opt.textContent = p.name;
+                    projSel.appendChild(opt);
+                });
+            }).catch(() => {});
+        }
+
+        apiFetch('/api/servers').then(res => {
+            _uaServerList = Array.isArray(res) ? res : (res?.servers || res?.items || []);
+        }).catch(() => { _uaServerList = []; });
+
+        await refreshUserAuditScopedUsers();
+
+        function renderServerDropdown(q) {
+            if (!srvDrop) return;
+            const query = (q || '').trim().toLowerCase();
+            const scoped = getScopedUserAuditServers();
+            const matches = !query ? scoped : scoped.filter(s =>
+                (s.name || '').toLowerCase().includes(query) ||
+                (s.hostname || '').toLowerCase().includes(query) ||
+                (s.ip || s.ip_address || '').toLowerCase().includes(query) ||
+                String(s.id) === query
+            );
+            let html = (!query || 'all servers'.includes(query))
+                ? `<div class="ua-srv-opt" data-id="all" data-label="" style="padding:9px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--cyan); font-weight:600;">All Servers (In Scope)</div>`
+                : '';
+            html += matches.length
+                ? matches.map(s => {
+                    const sName = s.hostname || s.name || `Server #${s.id}`;
+                    const sIp = s.ip_address || s.ip || '';
+                    return `<div class="ua-srv-opt" data-id="${s.id}" data-label="${escapeHtml(sName + (sIp ? ' (' + sIp + ')' : ''))}" style="padding:8px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--text);"><strong>${escapeHtml(sName)}</strong> <span style="font-size:11px; color:var(--text-meta);">${escapeHtml(sIp)}</span></div>`;
+                }).join('')
+                : (!html ? '<div style="padding:10px 12px; font-size:12px; color:var(--text-sub);">No matching servers in scope</div>' : '');
+            srvDrop.innerHTML = html;
+            srvDrop.style.display = 'block';
+            srvDrop.querySelectorAll('.ua-srv-opt').forEach(el => {
+                el.addEventListener('click', async e => {
+                    e.stopPropagation();
+                    const sid = el.getAttribute('data-id');
+                    if (srvHidden) srvHidden.value = sid;
+                    if (srvInput) srvInput.value = el.getAttribute('data-label') || '';
+                    srvDrop.style.display = 'none';
+                    if (usrHidden) usrHidden.value = 'all';
+                    if (usrInput) usrInput.value = '';
+                    await refreshUserAuditScopedUsers();
+                });
+            });
+        }
+
+        function renderUserDropdown(q) {
+            if (!usrDrop) return;
+            const query = (q || '').trim().toLowerCase();
+            const matches = !query ? _uaScopedUsers : _uaScopedUsers.filter(u => String(u.username || '').toLowerCase().includes(query));
+            let html = (!query || 'all users'.includes(query))
+                ? `<div class="ua-usr-opt" data-user="all" style="padding:9px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--cyan); font-weight:600;">All Users (Grouped)</div>`
+                : '';
+            html += matches.length
+                ? matches.map(u => `<div class="ua-usr-opt" data-user="${escapeHtml(u.username)}" style="padding:8px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--text); display:flex; justify-content:space-between;"><span>${escapeHtml(u.username)}</span><span style="font-size:11px; color:var(--text-meta);">${u.session_count || 0} session(s)</span></div>`).join('')
+                : (!html ? '<div style="padding:10px 12px; font-size:12px; color:var(--text-sub);">No audited users in current scope</div>' : '');
+            usrDrop.innerHTML = html;
+            usrDrop.style.display = 'block';
+            usrDrop.querySelectorAll('.ua-usr-opt').forEach(el => {
+                el.addEventListener('click', e => {
+                    e.stopPropagation();
+                    const uVal = el.getAttribute('data-user');
+                    if (usrHidden) usrHidden.value = uVal;
+                    if (usrInput) usrInput.value = (uVal === 'all') ? '' : uVal;
+                    usrDrop.style.display = 'none';
+                });
+            });
+        }
+
+        if (srvInput) {
+            srvInput.addEventListener('input', async e => {
+                if (!e.target.value.trim() && srvHidden) {
+                    srvHidden.value = 'all';
+                    await refreshUserAuditScopedUsers();
+                }
+                renderServerDropdown(e.target.value);
+            });
+            srvInput.addEventListener('focus', () => renderServerDropdown(srvInput.value));
+        }
+
+        if (usrInput) {
+            usrInput.addEventListener('input', e => {
+                if (usrHidden) usrHidden.value = e.target.value.trim() || 'all';
+                renderUserDropdown(e.target.value);
+            });
+            usrInput.addEventListener('focus', async () => {
+                await refreshUserAuditScopedUsers();
+                renderUserDropdown(usrInput.value);
+            });
+        }
+
+        if (projSel) {
+            projSel.addEventListener('change', async () => {
+                if (srvInput) srvInput.value = '';
+                if (srvHidden) srvHidden.value = 'all';
+                if (usrInput) usrInput.value = '';
+                if (usrHidden) usrHidden.value = 'all';
+                await refreshUserAuditScopedUsers();
+            });
+        }
+
+        document.addEventListener('click', e => {
+            if (srvDrop && srvInput && !srvInput.contains(e.target) && !srvDrop.contains(e.target)) srvDrop.style.display = 'none';
+            if (usrDrop && usrInput && !usrInput.contains(e.target) && !usrDrop.contains(e.target)) usrDrop.style.display = 'none';
+        });
+    }
+
+    function _formatUaDateTime(iso) {
+        if (!iso) return '—';
+        const d = new Date(iso);
+        if (isNaN(d.getTime())) return String(iso);
+        const pad = n => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    }
+
+    function _renderUserAuditReportDocument(data, isPreview) {
+        const isGrouped = !!data.grouped;
+        const capBanner = data.cap_note
+            ? `<div style="margin-bottom:14px; padding:8px 12px; background:#fef3c7; border:1px solid #f59e0b; border-radius:6px; font-size:11.5px; color:#92400e;">${escapeHtml(data.cap_note)}</div>`
+            : '';
+
+        const renderSessionRows = rows => (rows && rows.length) ? rows.map(s => `
+            <tr style="border-bottom:1px solid #f1f5f9;">
+                <td style="padding:6px; font-weight:600;">${escapeHtml(s.username || '')}</td>
+                <td style="padding:6px;">${escapeHtml(s.server_name || '')} ${s.server_ip ? `<span style="color:#64748b;">(${escapeHtml(s.server_ip)})</span>` : ''}</td>
+                <td style="padding:6px; font-family:monospace;">${escapeHtml(_formatUaDateTime(s.login_time))}</td>
+                <td style="padding:6px; font-family:monospace;">${s.logout_time ? escapeHtml(_formatUaDateTime(s.logout_time)) : '<strong style="color:#10b981;">still active</strong>'}</td>
+                <td style="padding:6px;">${escapeHtml(s.duration_display || 'still active')}</td>
+                <td style="padding:6px; font-family:monospace;">${escapeHtml([s.source_ip, s.auth_method].filter(Boolean).join(' · ') || '—')}</td>
+            </tr>
+        `).join('') : '<tr><td colspan="6" style="padding:12px; text-align:center; color:#64748b;">No login/logout audit sessions recorded in this scope and timeframe.</td></tr>';
+
+        let bodySections = '';
+        if (isGrouped && (data.grouped_by_user || []).length > 0) {
+            bodySections = (data.grouped_by_user || []).map(g => `
+                <div class="pdf-card" style="margin-bottom:16px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; border-bottom:1px solid #e2e8f0; padding-bottom:8px;">
+                        <div style="font-size:14px; font-weight:700; color:#0f172a;">User: ${escapeHtml(g.username)}</div>
+                        <div style="font-size:11.5px; color:#475569;">Total Sessions: <strong>${g.total_sessions}</strong> · Active: <strong>${g.active_sessions}</strong> · Total Online Duration: <strong>${escapeHtml(g.total_online_duration_display || '0s')}</strong></div>
+                    </div>
+                    <table style="width:100%; border-collapse:collapse; font-size:11px;">
+                        <thead><tr style="border-bottom:1px solid #cbd5e1; background:#f8fafc; text-align:left;"><th style="padding:6px;">User</th><th style="padding:6px;">Asset / Server</th><th style="padding:6px;">Login Time</th><th style="padding:6px;">Logout Time</th><th style="padding:6px;">Duration</th><th style="padding:6px;">Source IP</th></tr></thead>
+                        <tbody>${renderSessionRows(g.sessions)}</tbody>
+                    </table>
+                </div>
+            `).join('');
+        } else {
+            bodySections = `
+                <div class="pdf-card" style="margin-bottom:16px;">
+                    <h3 style="font-size:13px; font-weight:bold; color:#0f172a; margin:0 0 10px 0;">User Login / Logout Session History</h3>
+                    <table style="width:100%; border-collapse:collapse; font-size:11px;">
+                        <thead><tr style="border-bottom:1px solid #cbd5e1; background:#f8fafc; text-align:left;"><th style="padding:6px;">User</th><th style="padding:6px;">Asset / Server</th><th style="padding:6px;">Login Time</th><th style="padding:6px;">Logout Time</th><th style="padding:6px;">Duration</th><th style="padding:6px;">Source IP</th></tr></thead>
+                        <tbody>${renderSessionRows(data.sessions)}</tbody>
+                    </table>
+                </div>
+            `;
+        }
+
+        const html = `
+            <div class="pdf-container">
+                ${capBanner}
+                <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; margin-bottom:18px;">
+                    <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">Total Sessions</div><div style="font-size:18px; font-weight:bold; color:#0f172a;">${data.total_rows || 0}</div></div>
+                    <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">Distinct Users</div><div style="font-size:18px; font-weight:bold; color:#0284c7;">${data.total_users || 0}</div></div>
+                    <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">Currently Active</div><div style="font-size:18px; font-weight:bold; color:#10b981;">${data.active_sessions || 0}</div></div>
+                </div>
+                ${bodySections}
+            </div>
+        `;
+        renderPDF(
+            `User Audit Report (${escapeHtml(data.range_label || '')})`,
+            `Project: ${escapeHtml(String(data.project_id || 'All'))} | Server: ${escapeHtml(String(data.server_id || 'All'))} | User: ${escapeHtml(String(data.user_filter || 'All'))}`,
+            `Generated: ${new Date().toISOString()}\nSessions: ${data.total_rows || 0} (${data.active_sessions || 0} active)`,
+            html,
+            isPreview
+        );
+    }
+
+    function _getUserAuditParams() {
+        const projectId = document.getElementById('user-audit-report-project')?.value || 'all';
+        const serverId = document.getElementById('user-audit-report-server-id')?.value || 'all';
+        const userRaw = (document.getElementById('user-audit-report-user-search')?.value || '').trim();
+        const userHidden = document.getElementById('user-audit-report-user-val')?.value || 'all';
+        const username = userRaw ? (userHidden !== 'all' ? userHidden : userRaw) : 'all';
+        const timeframe = document.getElementById('user-audit-report-timeframe')?.value || '7d';
+        const fromDate = document.getElementById('user-audit-date-from')?.value || '';
+        const toDate = document.getElementById('user-audit-date-to')?.value || '';
+        return { projectId, serverId, username, timeframe, fromDate, toDate };
+    }
+
+    async function _runAsyncUserAuditJob(params, mode, isPreview) {
+        const box = document.getElementById('user-audit-report-progress');
+        const msg = document.getElementById('user-audit-progress-msg');
+        const pct = document.getElementById('user-audit-progress-pct');
+        const bar = document.getElementById('user-audit-progress-bar');
+        const actBox = document.getElementById('user-audit-progress-actions');
+        if (box) box.style.display = 'block';
+        if (actBox) actBox.style.display = 'none';
+        if (msg) msg.innerText = 'Starting async User Audit report job...';
+        if (pct) pct.innerText = '5%';
+        if (bar) bar.style.width = '5%';
+
+        const res = await fetch('/api/reports/user-audit/jobs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_id: params.projectId,
+                server_id: params.serverId,
+                username: params.username,
+                timeframe: params.timeframe,
+                from_date: params.fromDate,
+                to_date: params.toDate,
+            }),
+        });
+        const jobStart = await res.json();
+        if (!res.ok || !jobStart.job_id) throw new Error(jobStart.detail || 'Failed to queue async report');
+
+        while (true) {
+            await new Promise(r => setTimeout(r, 450));
+            const st = await apiFetch(`/api/reports/user-audit/jobs/${jobStart.job_id}`);
+            if (msg) msg.innerText = st.status_message || 'Processing...';
+            if (pct) pct.innerText = `${st.progress_pct || 0}%`;
+            if (bar) bar.style.width = `${st.progress_pct || 0}%`;
+            if (st.status === 'failed') throw new Error(st.error || 'Async report failed');
+            if (st.status === 'completed') {
+                const reportJson = await apiFetch(st.download_json_url);
+                const csvLnk = document.getElementById('lnk-ua-job-csv');
+                const btnPrev = document.getElementById('btn-ua-job-preview');
+                const btnPdf = document.getElementById('btn-ua-job-pdf');
+                if (csvLnk) csvLnk.href = st.download_csv_url;
+                if (btnPrev) btnPrev.onclick = () => _renderUserAuditReportDocument(reportJson, true);
+                if (btnPdf) btnPdf.onclick = () => _renderUserAuditReportDocument(reportJson, false);
+                if (actBox) actBox.style.display = 'flex';
+                if (mode === 'csv') {
+                    window.location.href = st.download_csv_url;
+                } else {
+                    _renderUserAuditReportDocument(reportJson, isPreview);
+                }
+                break;
+            }
+        }
+    }
+
+    async function generateUserAuditReport(e, isPreview = false) {
+        e.preventDefault();
+        const params = _getUserAuditParams();
+        if (params.timeframe === 'custom' && (!params.fromDate || !params.toDate)) {
+            showToast('Please select both Date From and Date To', 'error');
+            return;
+        }
+        const btn = document.getElementById(isPreview ? 'btn-user-audit-prev' : 'btn-user-audit-pdf');
+        const orig = btn.innerText;
+        btn.disabled = true;
+        btn.innerText = isPreview ? 'Loading...' : 'Generating...';
+        try {
+            const isBroadAsync = (params.projectId === 'all' && params.serverId === 'all' && params.username === 'all');
+            if (isBroadAsync) {
+                await _runAsyncUserAuditJob(params, 'pdf', isPreview);
+                return;
+            }
+            const qs = new URLSearchParams({
+                project_id: params.projectId,
+                server_id: params.serverId,
+                username: params.username,
+                timeframe: params.timeframe,
+            });
+            if (params.fromDate) qs.set('from_date', params.fromDate);
+            if (params.toDate) qs.set('to_date', params.toDate);
+            const data = await apiFetch(`/api/reports/user-audit/data?${qs.toString()}`);
+            if (!data || !data.ok) throw new Error(data?.detail || data?.error || 'Failed to load User Audit report');
+            _renderUserAuditReportDocument(data, isPreview);
+        } catch (err) {
+            showToast(err.message || 'User Audit report failed', 'error');
+        } finally {
+            btn.disabled = false;
+            btn.innerText = orig;
+        }
+    }
+
+    async function exportUserAuditReportCSV(e) {
+        e.preventDefault();
+        const params = _getUserAuditParams();
+        if (params.timeframe === 'custom' && (!params.fromDate || !params.toDate)) {
+            showToast('Please select both Date From and Date To', 'error');
+            return;
+        }
+        const isBroadAsync = (params.projectId === 'all' && params.serverId === 'all' && params.username === 'all');
+        if (isBroadAsync) {
+            try {
+                await _runAsyncUserAuditJob(params, 'csv', false);
+            } catch (err) {
+                showToast(err.message || 'CSV job failed', 'error');
+            }
+            return;
+        }
+        const qs = new URLSearchParams({
+            project_id: params.projectId,
+            server_id: params.serverId,
+            username: params.username,
+            timeframe: params.timeframe,
+        });
+        if (params.fromDate) qs.set('from_date', params.fromDate);
+        if (params.toDate) qs.set('to_date', params.toDate);
+        window.location.href = `/api/reports/user-audit/export-csv?${qs.toString()}`;
     }
 </script>
 
