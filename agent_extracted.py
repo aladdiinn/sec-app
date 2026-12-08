@@ -2640,12 +2640,33 @@ def get_auditd_events():
                             "serial": int(serial_str),
                             "lines": [],
                             "syscall": {},
+                            "user_sess": {},
                             "paths": [],
                             "cwd": ""
                         }
                     records_by_id[msg_id]["lines"].append(line.strip())
 
-                    if "type=SYSCALL" in line:
+                    if any(ut in line for ut in ("type=USER_LOGIN", "type=USER_START", "type=USER_END", "type=USER_LOGOUT")):
+                        ut_m = re.search(r'\btype=([A-Z_]+)', line)
+                        auid_m = re.search(r'\bauid=(\S+)', line)
+                        acct_m = re.search(r'\bacct="?([^"\s]+)"?', line)
+                        exe_m = re.search(r'\bexe="?([^"\s]+)"?', line)
+                        term_m = re.search(r'\bterminal=([^\s\'"]+)', line)
+                        ses_m = re.search(r'\bses=(\d+)', line)
+                        pid_m = re.search(r'\bpid=(\d+)', line)
+                        addr_m = re.search(r'\baddr=([^\s\'"]+)', line)
+                        records_by_id[msg_id]["user_sess"] = {
+                            "record_type": ut_m.group(1) if ut_m else "",
+                            "auid": auid_m.group(1) if auid_m else None,
+                            "acct": acct_m.group(1) if acct_m else "",
+                            "exe": exe_m.group(1) if exe_m else "",
+                            "terminal": term_m.group(1) if term_m else "",
+                            "ses": ses_m.group(1) if ses_m else None,
+                            "pid": pid_m.group(1) if pid_m else None,
+                            "addr": addr_m.group(1) if addr_m else "",
+                            "line": line.strip()[:1200],
+                        }
+                    elif "type=SYSCALL" in line:
                         auid_m = re.search(r'\bauid=(\d+)', line)
                         uid_m  = re.search(r'\buid=(\d+)', line)
                         euid_m = re.search(r'\beuid=(\d+)', line)
@@ -2697,6 +2718,29 @@ def get_auditd_events():
         last_s = 0
         last_e = 0.0
         for msg_id, rec in records_by_id.items():
+            us = rec.get("user_sess") or {}
+            if us:
+                us_auid = us.get("auid")
+                us_user = us.get("acct") or resolve_uid_to_user(us_auid)
+                events.append({
+                    "serial": rec["serial"],
+                    "epoch": rec["epoch"],
+                    "record_type": us.get("record_type"),
+                    "key": "user_session",
+                    "auid": us_auid,
+                    "acct": us.get("acct"),
+                    "username": us_user,
+                    "exe": us.get("exe"),
+                    "terminal": us.get("terminal"),
+                    "ses": us.get("ses"),
+                    "pid": us.get("pid"),
+                    "addr": us.get("addr"),
+                    "line": us.get("line") or " ".join(rec["lines"])[:1200],
+                })
+                last_s = rec["serial"]
+                last_e = rec["epoch"]
+                continue
+
             sc = rec["syscall"]
             key = sc.get("key")
             if not key:
@@ -2843,7 +2887,7 @@ def get_bash_commands():
 log_positions = {}
 
 def get_new_log_lines(max_lines_per_file=100):
-    cat_lines = {"os": [], "tomcat": [], "postgres": [], "other": []}
+    cat_lines = {"auth": [], "os": [], "tomcat": [], "postgres": [], "other": []}
 
     for path, ltype in discovered_paths.items():
         if path.startswith("systemd/"):
@@ -2893,7 +2937,9 @@ def get_new_log_lines(max_lines_per_file=100):
                             lt = 'tomcat'
 
                     item = {"line": line, "source": clean_src, "log_type": lt}
-                    if lt in cat_lines:
+                    if ("/auth.log" in clean_src or "/secure" in clean_src or any(tok in line for tok in ("type=USER_LOGIN", "type=USER_START", "type=USER_END", "type=USER_LOGOUT", "op=PAM:session_open", "op=PAM:session_close"))):
+                        cat_lines["auth"].append(item)
+                    elif lt in cat_lines:
                         cat_lines[lt].append(item)
                     else:
                         cat_lines["other"].append(item)
@@ -2929,8 +2975,9 @@ def get_new_log_lines(max_lines_per_file=100):
                     cat_lines["postgres"].append({"line": line, "source": "systemd/postgresql", "log_type": "postgres"})
         except: pass
 
-    # Balance lines across categories: up to 100 for high-volume tomcat
+    # Balance lines across categories: preserve auth/session audit lines with priority
     balanced = []
+    balanced.extend(cat_lines["auth"][-100:])
     balanced.extend(cat_lines["os"][-50:])
     balanced.extend(cat_lines["tomcat"][-100:])
     balanced.extend(cat_lines["postgres"][-50:])
@@ -3062,8 +3109,8 @@ def main():
                 "process_connections": proc_conns,
                 "open_ports": ports,
                 "commands": bash_cmds,
-                "log_lines": [x["line"] for x in log_lines[:100]],
-                "logs": [{"line": x["line"], "source": x["source"], "log_type": x["log_type"]} for x in log_lines[:100]],
+                "log_lines": [x["line"] for x in log_lines[:200]],
+                "logs": [{"line": x["line"], "source": x["source"], "log_type": x["log_type"]} for x in log_lines[:200]],
                 "auth_failures": auth_failures,
                 "sudo_events": sudo_events,
                 "file_changes": file_changes,

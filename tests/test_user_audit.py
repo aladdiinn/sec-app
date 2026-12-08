@@ -443,11 +443,11 @@ class TestUserAuditFeature(unittest.TestCase):
         self.assertEqual(after["status"], "offline")
         self.assertEqual(sum(1 for s in after["sessions"] if s["is_active"]), 0)
 
-        # Verify v3 heavy migration wipes legacy root/systemd rows & chronologically correlates evicted + recent logs
+        # Verify v4 heavy migration wipes legacy root/systemd rows & chronologically correlates evicted + recent logs
         with self._get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM user_audit_sessions;")
-                cur.execute("DELETE FROM schema_migrations WHERE version = %s;", ("20261208_user_audit_sessions_human_clean_v3",))
+                cur.execute("DELETE FROM schema_migrations WHERE version = %s;", ("20261208_user_audit_sessions_human_clean_v4",))
                 # Insert legacy polluted row directly to confirm v2 wipes it
                 cur.execute(
                     "INSERT INTO user_audit_sessions (server_id, username, terminal, login_time, status) "
@@ -569,6 +569,71 @@ class TestUserAuditFeature(unittest.TestCase):
             ua_pos = txt.find("switchI3Tab('user-audit'")
             set_pos = txt.find("switchI3Tab('settings'")
             self.assertTrue(0 < ua_pos < set_pos, f"Expected User Audit before Settings in {tmpl_path}")
+
+    def test_t11_multi_session_concurrent_close_abrupt_disconnect_and_logind(self):
+        now = datetime.now(timezone.utc)
+        t1_in = (now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+        t2_in = (now - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+        t_out1 = (now - timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M:%S")
+        t_out2 = (now - timedelta(minutes=2) + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+
+        # Session 1 opened via audit.log (ses=152), Session 2 opened via auth.log (pid:9001) then enriched by auditd (ses=153, pid=9001)
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                {"line": f"type=USER_START msg=audit({(now - timedelta(hours=2)).timestamp():.3f}:9201): pid=8100 uid=0 auid=1000 ses=152 msg='op=PAM:session_open acct=\"mannan\" exe=\"/usr/sbin/sshd\" addr=192.168.10.179 terminal=ssh res=success'"},
+                {"line": f"{t2_in} soc-srv-x sshd[9001]: Accepted password for mannan from 192.168.10.179 port 51234 ssh2"},
+                {"line": f"{t2_in} soc-srv-x sshd[9001]: pam_unix(sshd:session): session opened for user mannan(uid=1000) by (uid=0)"},
+                {"line": f"type=USER_START msg=audit({(now - timedelta(minutes=10) + timedelta(seconds=1)).timestamp():.3f}:9202): pid=9001 uid=0 auid=1000 ses=153 msg='op=PAM:session_open acct=\"mannan\" exe=\"/usr/sbin/sshd\" addr=192.168.10.179 terminal=ssh res=success'"},
+            ],
+        )
+
+        # Now user closes BOTH terminals 1 second apart:
+        # - Terminal 2 closes abruptly (Connection closed by user) with pid=9001
+        # - Terminal 1 closes via systemd-logind Removed session 152 (plus redundant pam_unix for pid=9001 must not block!)
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                {"line": f"{t_out1} soc-srv-x sshd[9001]: Connection closed by user mannan 192.168.10.179 port 51234"},
+                {"line": f"{t_out1} soc-srv-x sshd[9001]: pam_unix(sshd:session): session closed for user mannan"},
+                {"line": f"{t_out2} soc-srv-x systemd-logind[812]: Removed session 152."},
+            ],
+        )
+        res = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        mannan = res["users"][0]
+        self.assertEqual(mannan["status"], "offline")
+        self.assertEqual(mannan["session_count"], 2)
+        self.assertEqual(sum(1 for s in mannan["sessions"] if s["is_active"]), 0)
+
+        # Verify two distinct fallback closes within 5s (different PIDs) both close cleanly
+        t3_in = (now - timedelta(minutes=8)).strftime("%Y-%m-%d %H:%M:%S")
+        t4_in = (now - timedelta(minutes=6)).strftime("%Y-%m-%d %H:%M:%S")
+        db.record_user_audit_sessions(10, log_lines=[
+            {"line": f"{t3_in} soc-srv-x sshd[9301]: pam_unix(sshd:session): session opened for user dualuser(uid=1009) by (uid=0)"},
+            {"line": f"{t4_in} soc-srv-x sshd[9302]: pam_unix(sshd:session): session opened for user dualuser(uid=1009) by (uid=0)"},
+            # Close events arrive under child PIDs within 1 second of each other
+            {"line": f"{t_out1} soc-srv-x sshd[9391]: pam_unix(sshd:session): session closed for user dualuser"},
+            {"line": f"{t_out2} soc-srv-x sshd[9392]: pam_unix(sshd:session): session closed for user dualuser"},
+        ])
+        res2 = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        dual = next(u for u in res2["users"] if u["username"] == "dualuser")
+        self.assertEqual(dual["status"], "offline")
+        self.assertEqual(sum(1 for s in dual["sessions"] if s["is_active"]), 0)
+
+        # Confirm embedded /setup_node.sh agent Python code compiles cleanly & preserves auth/USER_END
+        class _Req:
+            method = "GET"
+            base_url = "https://soc.example.com/"
+            query_params = {"node_name": "soc-test", "ip": "10.0.1.10"}
+
+        setup_resp = _run_zero_io_coro(app_mod.setup_script(_Req()))
+        body_txt = setup_resp.body.decode("utf-8")
+        py_start = body_txt.find("cat << PY_EOF >")
+        py_body_start = body_txt.find("\n", py_start) + 1
+        py_body_end = body_txt.find("\nPY_EOF", py_body_start)
+        compile(body_txt[py_body_start:py_body_end], "embedded_agent.py", "exec")
+        self.assertIn('cat_lines["auth"]', body_txt)
+        self.assertIn("type=USER_END", body_txt)
 
 
 if __name__ == "__main__":
