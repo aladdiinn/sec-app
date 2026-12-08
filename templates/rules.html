@@ -6,35 +6,48 @@
 {% block extra_css %}
 <style>
 .det-cat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(480px, 1fr)); gap: 20px; margin-bottom: 24px; }
-.det-cat-card { background: #0f172a; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; overflow: hidden; }
-.det-cat-header { padding: 16px 20px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+.det-cat-card { background: var(--card, #0f172a); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.det-cat-header { padding: 16px 20px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); }
 .det-cat-icon { width: 36px; height: 36px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 18px; }
-.det-cat-title { font-size: 13px; font-weight: 700; color: #f8fafc; font-family: var(--font-sans); letter-spacing: 0.5px; }
-.det-cat-sub { font-size: 10px; color: #94a3b8; margin-top: 2px; }
-.det-cat-badge { margin-left: auto; background: rgba(239,68,68,0.2); color: #ef4444; border: 1px solid rgba(239,68,68,0.4); font-size: 10px; padding: 2px 8px; border-radius: 10px; font-weight: 700; white-space: nowrap; }
+.det-cat-title { font-size: 13px; font-weight: 700; color: var(--text); font-family: var(--font-sans); letter-spacing: 0.5px; }
+.det-cat-sub { font-size: 10px; color: var(--text2); margin-top: 2px; }
+.det-cat-badge { margin-left: auto; background: rgba(239,68,68,0.16); color: #ef4444; border: 1px solid rgba(239,68,68,0.35); font-size: 10px; padding: 2px 8px; border-radius: 10px; font-weight: 700; white-space: nowrap; }
 .det-cat-badge.ok { background: var(--tint); color: var(--green); border-color: rgba(17,69,119,0.3); }
 .det-rule-list { padding: 8px 0; }
-.det-rule-item { padding: 10px 20px; display: flex; align-items: flex-start; gap: 12px; border-bottom: 1px solid rgba(255,255,255,0.04); transition: background 0.15s; }
-.det-rule-item:hover { background: rgba(255,255,255,0.02); }
+.det-rule-item { padding: 10px 20px; display: flex; align-items: flex-start; gap: 12px; border-bottom: 1px solid var(--border); transition: background 0.15s; }
+.det-rule-item:hover { background: var(--card-2, rgba(255,255,255,0.03)); }
 .det-rule-item:last-child { border-bottom: none; }
-.det-rule-name { font-size: 12px; font-weight: 600; color: #f8fafc; }
-.det-rule-desc { font-size: 10px; color: #64748b; margin-top: 2px; }
+.det-rule-name { font-size: 12px; font-weight: 600; color: var(--text); }
+.det-rule-desc { font-size: 10px; color: var(--muted); margin-top: 2px; }
 .det-rule-sev { font-size: 9px; padding: 2px 6px; border-radius: 3px; font-weight: 700; text-transform: uppercase; font-family: monospace; white-space: nowrap; }
-.sev-critical { background: rgba(239,68,68,0.2); color: #ef4444; border: 1px solid rgba(239,68,68,0.4); }
-.sev-warning { background: rgba(245,158,11,0.2); color: #f59e0b; border: 1px solid rgba(245,158,11,0.4); }
-.sev-info { background: rgba(56,189,248,0.2); color: #38bdf8; border: 1px solid rgba(56,189,248,0.4); }
+.sev-critical { background: rgba(239,68,68,0.16); color: #dc2626; border: 1px solid rgba(239,68,68,0.38); }
+[data-theme="dark"] .sev-critical { color: #f87171; }
+.sev-warning { background: rgba(245,158,11,0.16); color: #b45309; border: 1px solid rgba(245,158,11,0.38); }
+[data-theme="dark"] .sev-warning { color: #fbbf24; }
+.sev-info { background: rgba(56,189,248,0.16); color: #0369a1; border: 1px solid rgba(56,189,248,0.38); }
+[data-theme="dark"] .sev-info { color: #38bdf8; }
 .det-toggle { position: relative; width: 36px; height: 20px; cursor: pointer; flex-shrink: 0; }
 .det-toggle input { opacity: 0; width: 0; height: 0; position: absolute; }
-.det-toggle-slider { position: absolute; inset: 0; background: #1e293b; border: 1px solid rgba(255,255,255,0.1); border-radius: 20px; transition: all 0.3s; }
-.det-toggle-slider:before { content: ''; position: absolute; width: 14px; height: 14px; left: 2px; bottom: 2px; background: #64748b; border-radius: 50%; transition: all 0.3s; }
-.det-toggle input:checked + .det-toggle-slider { background: rgba(17,69,119,0.25); border-color: var(--green); }
+.det-toggle-slider { position: absolute; inset: 0; background: var(--card-2, #1e293b); border: 1px solid var(--border); border-radius: 20px; transition: all 0.3s; }
+.det-toggle-slider:before { content: ''; position: absolute; width: 14px; height: 14px; left: 2px; bottom: 2px; background: var(--muted, #64748b); border-radius: 50%; transition: all 0.3s; }
+.det-toggle input:checked + .det-toggle-slider { background: rgba(17,69,119,0.22); border-color: var(--green); }
 .det-toggle input:checked + .det-toggle-slider:before { transform: translateX(16px); background: var(--green); }
-.det-threshold { display: flex; align-items: center; gap: 6px; font-size: 10px; color: #94a3b8; margin-top: 6px; }
-.det-threshold input[type=number] { width: 50px; background: #1e293b; border: 1px solid rgba(255,255,255,0.1); border-radius: 4px; padding: 2px 6px; color: #f8fafc; font-size: 11px; text-align: center; }
+.det-threshold { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--text2); margin-top: 6px; }
+.det-threshold input[type=number] { width: 50px; background: var(--input, #1e293b); border: 1px solid var(--border); border-radius: 4px; padding: 2px 6px; color: var(--text); font-size: 11px; text-align: center; }
 .stats-bar { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 24px; }
-.stat-box { background: #0f172a; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 16px; text-align: center; }
+.stat-box { background: var(--card, #0f172a); border: 1px solid var(--border); border-radius: 8px; padding: 16px; text-align: center; }
 .stat-box-val { font-size: 28px; font-weight: 800; font-family: var(--font-sans); margin-bottom: 4px; }
-.stat-box-label { font-size: 9px; font-weight: 700; color: #94a3b8; letter-spacing: 1px; text-transform: uppercase; }
+.stat-box-label { font-size: 9px; font-weight: 700; color: var(--text2); letter-spacing: 1px; text-transform: uppercase; }
+.det-panel-box { background: var(--card, #0f172a); border: 1px solid var(--border); border-radius: 10px; padding: 14px; overflow-x: auto; box-shadow: var(--shadow-sm); }
+.det-section-sep { margin-top: 32px; padding-top: 22px; border-top: 1px solid var(--border); }
+.det-section-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+.det-section-title { margin: 0; font-size: 16px; color: var(--text); font-family: var(--font-sans); font-weight: 700; }
+.det-section-sub { font-size: 11.5px; color: var(--text2); margin-top: 4px; }
+.det-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; color: var(--text); }
+.det-table thead tr { border-bottom: 1px solid var(--border); color: var(--text2); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.4px; }
+.det-table tbody tr { border-bottom: 1px solid var(--border); }
+.det-table tbody tr:last-child { border-bottom: none; }
+.det-table tbody tr:hover { background: var(--card-2, rgba(255,255,255,0.02)); }
 </style>
 {% endblock %}
 
@@ -61,18 +74,18 @@
     <div class="det-cat-grid" id="det-categories-grid"></div>
 
     <!-- Detection Accuracy & Self-Correction Engine -->
-    <div style="margin-top: 40px; padding-top: 20px; border-top: 1px solid rgba(255,255,255,0.1);">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
+    <div class="det-section-sep">
+        <div class="det-section-head">
             <div>
-                <h3 style="margin:0; font-size: 16px; color: #f8fafc; font-family: var(--font-sans); font-weight: 700;">
-                    🎯 Detection Quality & Accuracy Metrics (Self-Tuning Engine)
+                <h3 class="det-section-title">
+                    🎯 Detection Quality &amp; Accuracy Metrics (Self-Tuning Engine)
                 </h3>
-                <div style="font-size: 11px; color: #94a3b8; margin-top: 4px;">
+                <div class="det-section-sub">
                     Tracks True Positive vs False Positive feedback from SOC analysts. Rules with FP &gt; 30% are automatically auto-tuned and severity-capped.
                 </div>
             </div>
             <div style="display: flex; gap: 12px; align-items: center;">
-                <span class="badge" style="background: rgba(34,197,94,0.15); color: var(--green); font-size: 11px; padding: 4px 10px; border: 1px solid rgba(34,197,94,0.3);">
+                <span class="badge badge-success" style="font-size: 11px; padding: 4px 10px;">
                     Auto-Tuning Active
                 </span>
                 <button onclick="loadAccuracyMetrics()" class="btn btn-sm btn-glass" style="font-size:11px; padding:4px 10px;">
@@ -100,10 +113,10 @@
             </div>
         </div>
 
-        <div style="background: #0f172a; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 12px; overflow-x: auto;">
-            <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 12px;">
+        <div class="det-panel-box">
+            <table class="det-table">
                 <thead>
-                    <tr style="border-bottom: 1px solid rgba(255,255,255,0.1); color:#94a3b8; font-size: 11px; text-transform: uppercase;">
+                    <tr>
                         <th style="padding: 8px;">Detection Rule</th>
                         <th style="padding: 8px;">Severity</th>
                         <th style="padding: 8px;">Status</th>
@@ -114,21 +127,21 @@
                     </tr>
                 </thead>
                 <tbody id="metrics-tbody">
-                    <tr><td colspan="7" style="text-align:center; padding:20px; color:#64748b;">Loading detection accuracy metrics...</td></tr>
+                    <tr><td colspan="7" style="text-align:center; padding:20px; color:var(--muted);">Loading detection accuracy metrics...</td></tr>
                 </tbody>
             </table>
         </div>
     </div>
 
-      <div style="margin-top: 40px; padding-top: 20px; border-top: 1px solid rgba(255,255,255,0.1);">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
-            <h3 style="margin:0; font-size: 16px; color: #f8fafc; font-family: var(--font-sans); font-weight: 700;">Alert Suppressions (Allowlist)</h3>
-            <button onclick="addSuppressionPrompt()" class="btn btn-sm btn-primary" style="background:#3b82f6; color:white; border:none; padding:4px 12px; border-radius:4px; cursor:pointer;">+ Add Mute Rule</button>
+    <div class="det-section-sep">
+        <div class="det-section-head">
+            <h3 class="det-section-title">Alert Suppressions (Allowlist)</h3>
+            <button onclick="addSuppressionPrompt()" class="btn btn-sm btn-primary" style="font-size:11px; padding:5px 12px; border-radius:6px; cursor:pointer;">+ Add Mute Rule</button>
         </div>
-        <div style="background: #0f172a; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 12px; overflow-x: auto;">
-            <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 13px;">
+        <div class="det-panel-box">
+            <table class="det-table" style="font-size: 13px;">
                 <thead>
-                    <tr style="border-bottom: 1px solid rgba(255,255,255,0.1); color:#94a3b8;">
+                    <tr>
                         <th style="padding: 8px;">Target Rules</th>
                         <th style="padding: 8px;">Field</th>
                         <th style="padding: 8px;">Type</th>
@@ -334,13 +347,12 @@ async function loadSuppressions() {
         tbody.innerHTML = '';
         res.forEach(s => {
             const tr = document.createElement('tr');
-            tr.style.borderBottom = '1px solid rgba(255,255,255,0.05)';
             tr.innerHTML = `
-                <td style="padding: 8px; color:#cbd5e1; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${s.rule_or_generator}">${s.rule_or_generator}</td>
-                <td style="padding: 8px; color:#cbd5e1;">${s.match_field}</td>
-                <td style="padding: 8px; color:#cbd5e1;">${s.match_type}</td>
-                <td style="padding: 8px; color:#38bdf8; font-family: monospace;">${s.match_value}</td>
-                <td style="padding: 8px; color:#94a3b8;">${s.reason || ''}</td>
+                <td style="padding: 8px; color:var(--text); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${s.rule_or_generator}">${s.rule_or_generator}</td>
+                <td style="padding: 8px; color:var(--text);">${s.match_field}</td>
+                <td style="padding: 8px; color:var(--text);">${s.match_type}</td>
+                <td style="padding: 8px; color:var(--cyan); font-family: monospace;">${s.match_value}</td>
+                <td style="padding: 8px; color:var(--text2);">${s.reason || ''}</td>
                 <td style="padding: 8px;">
                     <label class="toggle-switch">
                         <input type="checkbox" ${s.enabled ? 'checked' : ''} onchange="toggleSuppression(${s.id}, this.checked)">
@@ -413,7 +425,7 @@ async function loadAccuracyMetrics() {
         let totalTP = 0, totalFP = 0, shadowCount = 0;
 
         if (metrics.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; padding:20px; color:#64748b;">No rule metrics tracked yet. Detections will appear as alerts are processed.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; padding:20px; color:var(--muted);">No rule metrics tracked yet. Detections will appear as alerts are processed.</td></tr>';
             return;
         }
 
@@ -432,17 +444,17 @@ async function loadAccuracyMetrics() {
 
             const isCapped = fp > 0 && (fp / total > 0.3);
             const statusBadge = r.is_shadow 
-                ? '<span class="badge" style="background:rgba(245,158,11,0.15); color:#f59e0b; font-size:10px;">7-DAY SHADOW</span>'
+                ? '<span class="badge badge-warning" style="font-size:10px;">7-DAY SHADOW</span>'
                 : (isCapped 
-                    ? '<span class="badge" style="background:rgba(239,68,68,0.15); color:#ef4444; font-size:10px;">AUTO-CAPPED (FP &gt; 30%)</span>'
-                    : '<span class="badge" style="background:rgba(34,197,94,0.15); color:var(--green); font-size:10px;">HEALTHY</span>');
+                    ? '<span class="badge badge-danger" style="font-size:10px;">AUTO-CAPPED (FP &gt; 30%)</span>'
+                    : '<span class="badge badge-success" style="font-size:10px;">HEALTHY</span>');
 
             return `
-                <tr style="border-bottom: 1px solid rgba(255,255,255,0.04);">
-                    <td style="padding: 8px; font-weight:600; color:#f8fafc;">
+                <tr>
+                    <td style="padding: 8px; font-weight:600; color:var(--text);">
                         ${r.name || 'Detection Rule'}
-                        ${r.mitre_technique ? `<div style="font-size:10px; color:#64748b; font-family:monospace;">${r.mitre_technique}</div>` : ''}
-                        ${(r.top_fp_patterns && r.top_fp_patterns.length > 0) ? `<div style="font-size:10px; color:#f87171; margin-top:2px;" title="Top False Positive Reasons">Top FP: ${r.top_fp_patterns.join(' | ')}</div>` : ''}
+                        ${r.mitre_technique ? `<div style="font-size:10px; color:var(--muted); font-family:monospace;">${r.mitre_technique}</div>` : ''}
+                        ${(r.top_fp_patterns && r.top_fp_patterns.length > 0) ? `<div style="font-size:10px; color:#ef4444; margin-top:2px;" title="Top False Positive Reasons">Top FP: ${r.top_fp_patterns.join(' | ')}</div>` : ''}
                     </td>
                     <td style="padding: 8px;">
                         <span class="det-rule-sev sev-${(r.severity || 'warning').toLowerCase()}">${(r.severity || 'warning').toUpperCase()}</span>
@@ -452,13 +464,13 @@ async function loadAccuracyMetrics() {
                     <td style="padding: 8px; color:#ef4444; font-weight:700;">${fp}</td>
                     <td style="padding: 8px; font-weight:700; color:${precColor};">
                         ${prec}%
-                        <div style="width:60px; height:4px; background:rgba(255,255,255,0.1); border-radius:2px; margin-top:3px; overflow:hidden;">
+                        <div style="width:60px; height:4px; background:var(--border); border-radius:2px; margin-top:3px; overflow:hidden;">
                             <div style="width:${prec}%; height:100%; background:${precColor};"></div>
                         </div>
                     </td>
                     <td style="padding: 8px; text-align: right; white-space:nowrap;">
                         ${r.is_shadow ? `
-                            <button onclick="promoteRule(${r.id})" class="btn btn-sm btn-primary" style="font-size:10px; padding:3px 8px; margin-right:4px; background:var(--green); border:none; color:black; font-weight:700;" title="Promote to Active Production Enforcement">
+                            <button onclick="promoteRule(${r.id})" class="btn btn-sm btn-primary" style="font-size:10px; padding:3px 8px; margin-right:4px; background:var(--green); border:none; color:#ffffff; font-weight:700;" title="Promote to Active Production Enforcement">
                                 🚀 Promote Active
                             </button>
                         ` : ''}

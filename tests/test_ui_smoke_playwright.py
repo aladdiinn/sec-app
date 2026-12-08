@@ -8,6 +8,7 @@ and asserts zero uncaught JS exceptions (`pageerror`) and zero HTTP >= 500 respo
 
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -314,6 +315,7 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         self.assertTrue(page.locator("#username").is_visible())
         self.assertTrue(page.locator("#password").is_visible())
         self.assertTrue(page.locator("#login-btn").is_visible())
+        self.assertGreaterEqual(page.locator(".corp-app-badge animateTransform").count(), 1)
 
         # Forgot? Sign-In & Account Help modal opens, copies support email, and closes cleanly
         page.click("#forgot-link")
@@ -356,6 +358,22 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         page.goto(f"{self.base_url}/servers", wait_until="domcontentloaded", timeout=10000)
         page.wait_for_function("() => document.body.innerText.includes('smoke-srv-01')", timeout=10000)
         self.assertIn("Update avail", page.inner_text("body"))
+        ctx3, page3, errs3, s500_3 = self._new_tracked_page(authenticated=True)
+        page3.goto(f"{self.base_url}/servers/1", wait_until="domcontentloaded", timeout=10000)
+        page3.wait_for_function("() => document.querySelectorAll('.stats-grid > .stat-card').length === 4", timeout=8000)
+        srv_kpis = page3.evaluate(
+            """() => Array.from(document.querySelectorAll('.stats-grid > .stat-card')).map(el => {
+                const r = el.getBoundingClientRect();
+                return { x: r.x, y: r.y, h: r.height };
+            })"""
+        )
+        self.assertEqual(len(srv_kpis), 4)
+        for box in srv_kpis[1:]:
+            self.assertLess(abs(box["y"] - srv_kpis[0]["y"]), 4)
+        self.assertTrue(srv_kpis[0]["x"] < srv_kpis[1]["x"] < srv_kpis[2]["x"] < srv_kpis[3]["x"])
+        self.assertLessEqual(srv_kpis[0]["h"], 115)
+        self._assert_clean_page(ctx3, page3, errs3, s500_3, "/servers/1")
+
         self._assert_clean_page(ctx, page, errs, s500, "/servers")
 
         ctx2, page2, errs2, s500_2 = self._new_tracked_page(authenticated=True)
@@ -371,6 +389,17 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         html_src = page.content()
         self.assertIn("overflow-wrap:anywhere", html_src)
         self.assertIn("word-break:break-all", html_src)
+
+        rep_kpis = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#kpi-row > div')).map(el => {
+                const r = el.getBoundingClientRect();
+                return { x: r.x, y: r.y, h: r.height };
+            })"""
+        )
+        self.assertEqual(len(rep_kpis), 4)
+        for box in rep_kpis[1:]:
+            self.assertLess(abs(box["y"] - rep_kpis[0]["y"]), 4)
+        self.assertTrue(rep_kpis[0]["x"] < rep_kpis[1]["x"] < rep_kpis[2]["x"] < rep_kpis[3]["x"])
 
         apps_res = page.evaluate(
             """async () => {
@@ -408,6 +437,18 @@ class TestPlaywrightUISmoke(unittest.TestCase):
             self.assertIsNotNone(resp, f"No response for {route}")
             self.assertEqual(resp.status, 200, f"Expected 200 on {route}, got {resp.status}")
             page.wait_for_function("() => document.body && document.body.innerText.trim().length > 20", timeout=8000)
+            if route == "/rules":
+                light_bg = page.evaluate(
+                    """() => {
+                        document.documentElement.setAttribute('data-theme', 'light');
+                        const box = document.querySelector('.det-panel-box');
+                        return box ? getComputedStyle(box).backgroundColor : '';
+                    }"""
+                )
+                self.assertNotEqual(light_bg, "rgb(15, 23, 42)")
+                m = re.match(r"rgba?\((\d+),\s*(\d+),\s*(\d+)", light_bg)
+                self.assertIsNotNone(m, f"Unexpected color: {light_bg}")
+                self.assertGreaterEqual(int(m.group(1)), 230)
             self._assert_clean_page(ctx, page, errs, s500, route)
 
     def test_06_project_view_lands_on_assets_and_users_show_username(self):
