@@ -573,6 +573,14 @@ def run_database_retention_loop():
                     except Exception as ex_pa:
                         logger.debug(f"[STORAGE-RETENTION] raw audit prune note: {ex_pa}")
 
+                    # 3b. Prune expired user_audit_sessions (> 90 days) & aged report jobs (> 7 days)
+                    try:
+                        pruned_uas = db.prune_expired_user_audit_data(retention_days=90)
+                        if pruned_uas:
+                            logger.info(f"[STORAGE-RETENTION] Pruned {pruned_uas} expired user audit session(s) (> 90d).")
+                    except Exception as ex_puas:
+                        logger.debug(f"[STORAGE-RETENTION] user audit prune note: {ex_puas}")
+
                     # 4. Cleanup older auxiliary metrics, leftover NET_DEBUG audit spam & aged audit_logs
                     with conn.cursor() as cur:
                         for clean_sql in (
@@ -5830,6 +5838,11 @@ def _handle_agent_push_sync(request: Request, data: dict):
                 db.record_raw_audit_events(server_id, deduped_audit)
             except Exception as e_raw:
                 logger.debug(f"Error recording raw audit events: {e_raw}")
+
+    try:
+        db.record_user_audit_sessions(server_id, audit_events=data.get("audit_events", []), log_lines=logs)
+    except Exception as e_uas:
+        logger.debug(f"Error recording user audit sessions: {e_uas}")
 
     # Run real-time SIEM / IDS / IPS Detection Engine
     try:
@@ -17374,3 +17387,321 @@ async def api_create_timed_change_window(server_id: int, request: Request):
     uname = user.get("username", "admin") if user else "admin"
     wid = db.create_timed_change_window(server_id, title, duration_hours=duration, created_by=uname)
     return {"ok": bool(wid), "window_id": wid, "message": f"Timed change window '{title}' active for {duration}h"}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# USER AUDIT TAB & USER AUDIT REPORT API ENDPOINTS (SERVER ASSETS ONLY)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _enforce_user_audit_scope(request: Request, project_id: Optional[str] = None, server_id: Optional[str] = None):
+    """Authenticate user and validate strict project/server authorization; returns (user, allowed_project_ids)."""
+    user = get_session_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if is_admin_user(request):
+        if server_id and str(server_id).strip().lower() not in ("", "all"):
+            try:
+                srv = db.get_server_by_id(int(server_id))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Invalid server_id")
+            if not srv:
+                raise HTTPException(status_code=404, detail="Server not found")
+        return user, None
+
+    allowed_list = get_authorized_project_ids(request) or []
+    if not allowed_list:
+        raise HTTPException(status_code=403, detail="Forbidden: No assigned projects")
+
+    if project_id and str(project_id).strip().lower() not in ("", "all"):
+        p_str = str(project_id).strip().lower()
+        if p_str == "unassigned" or not p_str.isdigit() or int(p_str) not in allowed_list:
+            raise HTTPException(status_code=403, detail="Forbidden: Project outside authorized scope")
+
+    if server_id and str(server_id).strip().lower() not in ("", "all"):
+        try:
+            srv = db.get_server_by_id(int(server_id))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid server_id")
+        if not srv:
+            raise HTTPException(status_code=404, detail="Server not found")
+        if srv.get("project_id") not in allowed_list:
+            raise HTTPException(status_code=403, detail="Forbidden: Server belongs to unauthorized project")
+    return user, allowed_list
+
+
+def _build_user_audit_csv(report_data: dict) -> str:
+    import io, csv
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["User Audit Report"])
+    writer.writerow(["Time Period", sanitize_csv_cell(report_data.get("range_label", ""))])
+    writer.writerow(["Project Scope", sanitize_csv_cell(report_data.get("project_id", "all"))])
+    writer.writerow(["Server Scope", sanitize_csv_cell(report_data.get("server_id", "all"))])
+    writer.writerow(["User Filter", sanitize_csv_cell(report_data.get("user_filter", "all"))])
+    writer.writerow(["Total Sessions", report_data.get("total_rows", 0)])
+    writer.writerow(["Generated At", datetime.now(timezone.utc).isoformat()])
+    writer.writerow([])
+    writer.writerow(["User", "Server Name", "Server IP", "Project", "Login Timestamp", "Logout Timestamp", "Duration", "Source IP", "Auth Method", "Status"])
+    for s in report_data.get("sessions", []):
+        writer.writerow([
+            sanitize_csv_cell(s.get("username", "")),
+            sanitize_csv_cell(s.get("server_name", "")),
+            sanitize_csv_cell(s.get("server_ip", "")),
+            sanitize_csv_cell(s.get("project_name", "")),
+            sanitize_csv_cell(s.get("login_time", "")),
+            sanitize_csv_cell(s.get("logout_time") or "still active"),
+            sanitize_csv_cell(s.get("duration_display") or "still active"),
+            sanitize_csv_cell(s.get("source_ip") or ""),
+            sanitize_csv_cell(s.get("auth_method") or ""),
+            sanitize_csv_cell(s.get("status") or ""),
+        ])
+    return out.getvalue()
+
+
+@app.get("/api/servers/{server_id}/user-audit")
+def api_get_server_user_audit(
+    server_id: int,
+    request: Request,
+    range: Optional[str] = "3d",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    username: Optional[str] = None,
+):
+    """Read per-user OS audit sessions directly from DB for a server asset."""
+    _enforce_user_audit_scope(request, server_id=str(server_id))
+    srv = db.get_server_by_id(server_id)
+    if srv and str(srv.get("node_type") or "server").lower() == "app":
+        raise HTTPException(status_code=400, detail="User Audit applies to server assets only")
+    return db.get_server_user_audit(
+        server_id=server_id,
+        range_key=range or "3d",
+        from_date=from_date,
+        to_date=to_date,
+        username=username,
+    )
+
+
+@app.get("/api/reports/user-audit/users")
+def api_get_user_audit_report_users(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+):
+    """List distinct audited usernames scoped strictly to the selected project/server."""
+    _, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    users = db.get_user_audit_report_users(
+        project_id=project_id,
+        server_id=server_id,
+        allowed_project_ids=allowed_ids,
+    )
+    return {"ok": True, "users": users}
+
+
+@app.get("/api/reports/user-audit/data")
+def api_get_user_audit_report_data(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+    username: Optional[str] = "all",
+    timeframe: Optional[str] = "7d",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+):
+    """Query User Audit Report data directly with project scoping, per-user grouping, and audit log."""
+    user, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    data = db.get_user_audit_report_data(
+        project_id=project_id,
+        server_id=server_id,
+        username=username,
+        timeframe=timeframe or "7d",
+        from_date=from_date,
+        to_date=to_date,
+        allowed_project_ids=allowed_ids,
+        pdf_row_cap=500,
+        include_all_rows=False,
+    )
+    if data.get("ok"):
+        client_ip = request.client.host if request.client else None
+        db.log_audit(
+            user.get("username", "admin"),
+            "USER_AUDIT_REPORT_GENERATE",
+            "report",
+            f"user_audit:{project_id}:{server_id}",
+            f"Generated User Audit Report (user={data.get('user_filter')}, range={data.get('range_label')}, rows={data.get('total_rows')})",
+            ip_address=client_ip,
+        )
+    return data
+
+
+@app.get("/api/reports/user-audit/export-csv")
+def api_export_user_audit_report_csv(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+    username: Optional[str] = "all",
+    timeframe: Optional[str] = "7d",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+):
+    """Export un-capped User Audit Report CSV strictly scoped to authorized projects/servers."""
+    user, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    data = db.get_user_audit_report_data(
+        project_id=project_id,
+        server_id=server_id,
+        username=username,
+        timeframe=timeframe or "7d",
+        from_date=from_date,
+        to_date=to_date,
+        allowed_project_ids=allowed_ids,
+        include_all_rows=True,
+    )
+    if not data.get("ok"):
+        raise HTTPException(status_code=400, detail=data.get("error") or "Failed to generate CSV report")
+
+    csv_text = _build_user_audit_csv(data)
+    client_ip = request.client.host if request.client else None
+    db.log_audit(
+        user.get("username", "admin"),
+        "USER_AUDIT_REPORT_CSV_DOWNLOAD",
+        "report",
+        f"user_audit:{project_id}:{server_id}",
+        f"Exported User Audit CSV (user={data.get('user_filter')}, range={data.get('range_label')}, rows={data.get('total_rows')})",
+        ip_address=client_ip,
+    )
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=user_audit_report_{timeframe or '7d'}.csv"},
+    )
+
+
+@app.post("/api/reports/user-audit/jobs")
+async def api_start_user_audit_report_job(request: Request):
+    """Start asynchronous User Audit Report job for broad multi-project/all-user/90-day queries."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    project_id = body.get("project_id") or "all"
+    server_id = body.get("server_id") or "all"
+    username = body.get("username") or "all"
+    timeframe = body.get("timeframe") or "90d"
+    from_date = body.get("from_date")
+    to_date = body.get("to_date")
+
+    user, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    job_id = f"uar_{uuid.uuid4().hex[:16]}"
+    db.create_user_audit_report_job(
+        job_id=job_id,
+        user_id=user.get("id"),
+        username=user.get("username", "admin"),
+        project_scope=project_id,
+        server_scope=server_id,
+        user_filter=username,
+        timeframe=timeframe,
+        date_from=from_date,
+        date_to=to_date,
+    )
+    client_ip = request.client.host if request.client else None
+
+    def _worker():
+        try:
+            db.update_user_audit_report_job(job_id, "running", 25, "Querying audit sessions across scope...")
+            full_data = db.get_user_audit_report_data(
+                project_id=project_id,
+                server_id=server_id,
+                username=username,
+                timeframe=timeframe,
+                from_date=from_date,
+                to_date=to_date,
+                allowed_project_ids=allowed_ids,
+                pdf_row_cap=500,
+                include_all_rows=True,
+            )
+            if not full_data.get("ok"):
+                db.update_user_audit_report_job(job_id, "failed", 100, "Report generation failed", error_message=full_data.get("error"))
+                return
+            db.update_user_audit_report_job(job_id, "running", 65, f"Grouping {full_data.get('total_rows', 0)} session(s) across {full_data.get('total_users', 0)} user(s)...")
+            csv_text = _build_user_audit_csv(full_data)
+
+            pdf_data = dict(full_data)
+            if len(full_data.get("sessions", [])) > 500:
+                capped_sess = full_data["sessions"][:500]
+                allowed_refs = {s.get("session_row_id") for s in capped_sess}
+                capped_groups = []
+                for g in full_data.get("grouped_by_user", []):
+                    sub = [s for s in g.get("sessions", []) if s.get("session_row_id") in allowed_refs]
+                    if sub:
+                        gc = dict(g)
+                        gc["sessions"] = sub
+                        capped_groups.append(gc)
+                pdf_data["sessions"] = capped_sess
+                pdf_data["grouped_by_user"] = capped_groups
+                pdf_data["returned_rows"] = len(capped_sess)
+                pdf_data["is_capped"] = True
+                pdf_data["cap_note"] = f"Showing first 500 of {full_data['total_rows']:,} matching sessions in PDF/Preview. Export CSV for the full dataset."
+
+            db.update_user_audit_report_job(
+                job_id,
+                "completed",
+                100,
+                f"Ready: {full_data.get('total_rows', 0)} sessions across {full_data.get('total_users', 0)} user(s)",
+                total_rows=full_data.get("total_rows", 0),
+                result_json=json.dumps(pdf_data),
+                csv_content=csv_text,
+            )
+            db.log_audit(
+                user.get("username", "admin"),
+                "USER_AUDIT_REPORT_GENERATE",
+                "report",
+                job_id,
+                f"Async User Audit Report completed (scope={project_id}/{server_id}, user={username}, rows={full_data.get('total_rows', 0)})",
+                ip_address=client_ip,
+            )
+        except Exception as ex_job:
+            db.update_user_audit_report_job(job_id, "failed", 100, "Report generation error", error_message=str(ex_job))
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return JSONResponse(status_code=202, content={"ok": True, "async_mode": True, "job_id": job_id, "status": "queued", "progress_pct": 5})
+
+
+@app.get("/api/reports/user-audit/jobs/{job_id}")
+def api_get_user_audit_report_job(job_id: str, request: Request):
+    """Poll async User Audit Report job progress."""
+    user, _ = _enforce_user_audit_scope(request)
+    job = db.get_user_audit_report_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Report job not found")
+    if not is_admin_user(request) and job.get("created_by_user_id") != user.get("id"):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return {
+        "ok": True,
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "progress_pct": job.get("progress_pct", 0),
+        "status_message": job.get("status_message", ""),
+        "total_rows": job.get("total_rows", 0),
+        "error": job.get("error_message"),
+        "download_json_url": f"/api/reports/user-audit/jobs/{job_id}/download?format=json" if job["status"] == "completed" else None,
+        "download_csv_url": f"/api/reports/user-audit/jobs/{job_id}/download?format=csv" if job["status"] == "completed" else None,
+    }
+
+
+@app.get("/api/reports/user-audit/jobs/{job_id}/download")
+def api_download_user_audit_report_job(job_id: str, request: Request, format: str = "json"):
+    """Download completed async User Audit Report JSON (for PDF/Preview) or full CSV."""
+    user, _ = _enforce_user_audit_scope(request)
+    job = db.get_user_audit_report_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Report job not found")
+    if not is_admin_user(request) and job.get("created_by_user_id") != user.get("id"):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if job.get("status") != "completed":
+        raise HTTPException(status_code=409, detail="Report job not completed yet")
+    if str(format).lower() == "csv":
+        return Response(
+            content=job.get("csv_content") or "",
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=user_audit_report_{job_id}.csv"},
+        )
+    return json.loads(job.get("result_json") or "{}")

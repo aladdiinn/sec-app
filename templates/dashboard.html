@@ -340,10 +340,10 @@
     display: flex; justify-content: space-between; align-items: center;
 }
 .i3-nav-tabs {
-    display: flex; background: var(--bg); border-bottom: 1px solid rgba(255,255,255,0.1); padding: 0 16px;
+    display: flex; overflow-x: auto; background: var(--bg); border-bottom: 1px solid rgba(255,255,255,0.1); padding: 0 16px;
 }
 .i3-tab {
-    padding: 12px 20px; font-size: 13px; font-weight: 500; color: var(--text2); cursor: pointer;
+    padding: 12px 16px; font-size: 13px; font-weight: 500; color: var(--text2); cursor: pointer; white-space: nowrap; flex-shrink: 0;
     border-bottom: 2px solid transparent; transition: all 0.2s;
 }
 .i3-tab.active {
@@ -694,6 +694,7 @@
         <div class="i3-tab" onclick="switchI3Tab('vulns', this)">Vulnerabilities</div>
         <div class="i3-tab" onclick="switchI3Tab('network', this)">Network</div>
         <div class="i3-tab" onclick="switchI3Tab('settings', this)">Settings</div>
+        <div class="i3-tab" onclick="switchI3Tab('user-audit', this)">User Audit</div>
     </div>
 
     <!-- Body -->
@@ -1110,6 +1111,31 @@
                     <span id="i3-settings-read-status" style="font-size:13px; color:var(--text2)">Status: Unread (Visible on Main Dashboard)</span>
                 </div>
             </div>
+        </div>
+        <!-- TAB 8: USER AUDIT -->
+        <div id="i3t-user-audit" style="display:none">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+                <div>
+                    <div style="font-size:14px; font-weight:700; color:var(--text);">User Audit Session History</div>
+                    <div id="i3-ua-meta" style="font-size:11.5px; color:var(--text2); margin-top:2px;">Real OS auditd &amp; PAM login/logout tracking</div>
+                </div>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <label style="font-size:11.5px; color:var(--text2);">Window:</label>
+                    <select id="i3-ua-range-select" class="mono" onchange="onUserAuditRangeChange(this.value)" style="padding:6px 10px; font-size:12px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px;">
+                        <option value="3d" selected>Last 3 Days</option>
+                        <option value="7d">Last 7 Days</option>
+                        <option value="30d">Last 30 Days</option>
+                        <option value="90d">Last 90 Days</option>
+                        <option value="custom">Custom Range</option>
+                    </select>
+                    <div id="i3-ua-custom-dates" style="display:none; gap:6px; align-items:center;">
+                        <input type="date" id="i3-ua-from" class="mono" style="padding:5px 8px; font-size:11px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px;">
+                        <input type="date" id="i3-ua-to" class="mono" style="padding:5px 8px; font-size:11px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px;">
+                        <button type="button" class="btn btn-primary" onclick="applyUserAuditCustomDates()" style="padding:5px 10px; font-size:11px;">Apply</button>
+                    </div>
+                </div>
+            </div>
+            <div id="i3-ua-users-list"></div>
         </div>
     </div>
 </div>
@@ -1551,7 +1577,7 @@ function renderServicesGrid() {
 function switchI3Tab(tabName, btn) {
     document.querySelectorAll('.i3-tab').forEach(t => t.classList.remove('active'));
     if (btn) btn.classList.add('active');
-    ['overview', 'incidents', 'logs', 'ports', 'vulns', 'network', 'settings'].forEach(t => {
+    ['overview', 'incidents', 'logs', 'ports', 'vulns', 'network', 'settings', 'user-audit'].forEach(t => {
         const el = document.getElementById(`i3t-${t}`);
         if (el) el.style.display = (t === tabName) ? 'block' : 'none';
     });
@@ -1562,6 +1588,9 @@ function switchI3Tab(tabName, btn) {
         if (!currentModalLogs || currentModalLogs.length === 0) {
             fetchModalLogsFromServer();
         }
+    }
+    if (tabName === 'user-audit' && activeModalServerId && typeof loadModalUserAudit === 'function') {
+        loadModalUserAudit(activeModalServerId);
     }
 }
 
@@ -1619,6 +1648,7 @@ async function openImage3Modal(serverId) {
     }
 
     // Reset tabs
+    if (typeof resetModalUserAuditState === 'function') resetModalUserAuditState();
     switchI3Tab('overview', document.querySelector('.i3-tab'));
 
     try {
@@ -3636,4 +3666,5 @@ function updateServerReadUI(isRead) {
 }
 
 </script>
+<script src="/static/js/user_audit_modal.js?v=1.0"></script>
 {% endblock %}

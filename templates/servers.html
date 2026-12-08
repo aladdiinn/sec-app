@@ -207,14 +207,15 @@
     </div>
 
     <!-- Tabs Header -->
-    <div style="display:flex; background:var(--bg); border-bottom:1px solid rgba(255,255,255,0.1); padding:0 16px">
-        <div class="i3-tab active" onclick="switchI3Tab('overview', this)" style="padding:12px 20px; font-size:13px; font-weight:600; color:var(--cyan); cursor:pointer; border-bottom:2px solid var(--cyan)">Overview</div>
-        <div class="i3-tab" onclick="switchI3Tab('incidents', this)" style="padding:12px 20px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer">Incidents / Outages</div>
-        <div class="i3-tab" onclick="switchI3Tab('logs', this)" style="padding:12px 20px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer">Log Streams</div>
-        <div class="i3-tab" onclick="switchI3Tab('ports', this)" style="padding:12px 20px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer">Ports</div>
-        <div class="i3-tab" onclick="switchI3Tab('vulns', this)" style="padding:12px 20px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer">Vulnerabilities</div>
-        <div class="i3-tab" onclick="switchI3Tab('network', this)" style="padding:12px 20px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer">Network</div>
-        <div class="i3-tab" onclick="switchI3Tab('settings', this)" style="padding:12px 20px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer">Settings</div>
+    <div style="display:flex; overflow-x:auto; background:var(--bg); border-bottom:1px solid rgba(255,255,255,0.1); padding:0 16px">
+        <div class="i3-tab active" onclick="switchI3Tab('overview', this)" style="padding:12px 16px; font-size:13px; font-weight:600; color:var(--cyan); cursor:pointer; border-bottom:2px solid var(--cyan); white-space:nowrap; flex-shrink:0">Overview</div>
+        <div class="i3-tab" onclick="switchI3Tab('incidents', this)" style="padding:12px 16px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Incidents / Outages</div>
+        <div class="i3-tab" onclick="switchI3Tab('logs', this)" style="padding:12px 16px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Log Streams</div>
+        <div class="i3-tab" onclick="switchI3Tab('ports', this)" style="padding:12px 16px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Ports</div>
+        <div class="i3-tab" onclick="switchI3Tab('vulns', this)" style="padding:12px 16px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Vulnerabilities</div>
+        <div class="i3-tab" onclick="switchI3Tab('network', this)" style="padding:12px 16px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Network</div>
+        <div class="i3-tab" onclick="switchI3Tab('settings', this)" style="padding:12px 16px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Settings</div>
+        <div class="i3-tab" onclick="switchI3Tab('user-audit', this)" style="padding:12px 16px; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">User Audit</div>
     </div>
 
     <!-- Body -->
@@ -627,6 +628,31 @@
                 </div>
             </div>
         </div>
+        <!-- TAB 8: USER AUDIT -->
+        <div id="i3t-user-audit" style="display:none">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+                <div>
+                    <div style="font-size:14px; font-weight:700; color:var(--text);">User Audit Session History</div>
+                    <div id="i3-ua-meta" style="font-size:11.5px; color:var(--text2); margin-top:2px;">Real OS auditd &amp; PAM login/logout tracking</div>
+                </div>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <label style="font-size:11.5px; color:var(--text2);">Window:</label>
+                    <select id="i3-ua-range-select" class="mono" onchange="onUserAuditRangeChange(this.value)" style="padding:6px 10px; font-size:12px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px;">
+                        <option value="3d" selected>Last 3 Days</option>
+                        <option value="7d">Last 7 Days</option>
+                        <option value="30d">Last 30 Days</option>
+                        <option value="90d">Last 90 Days</option>
+                        <option value="custom">Custom Range</option>
+                    </select>
+                    <div id="i3-ua-custom-dates" style="display:none; gap:6px; align-items:center;">
+                        <input type="date" id="i3-ua-from" class="mono" style="padding:5px 8px; font-size:11px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px;">
+                        <input type="date" id="i3-ua-to" class="mono" style="padding:5px 8px; font-size:11px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px;">
+                        <button type="button" class="btn btn-primary" onclick="applyUserAuditCustomDates()" style="padding:5px 10px; font-size:11px;">Apply</button>
+                    </div>
+                </div>
+            </div>
+            <div id="i3-ua-users-list"></div>
+        </div>
     </div>
 </div>
 <!-- Vulnerability & Asset Posture Report In-Browser Preview Modal -->
@@ -948,7 +974,7 @@ function formatLocal(dateStr) {
             btn.style.color = 'var(--cyan)';
             btn.style.borderBottom = '2px solid var(--cyan)';
         }
-        ['overview', 'incidents', 'logs', 'ports', 'vulns', 'network', 'settings'].forEach(t => {
+        ['overview', 'incidents', 'logs', 'ports', 'vulns', 'network', 'settings', 'user-audit'].forEach(t => {
             const el = document.getElementById(`i3t-${t}`);
             if (el) el.style.display = (t === tabName) ? 'block' : 'none';
         });
@@ -959,6 +985,9 @@ function formatLocal(dateStr) {
             if (!currentModalLogs || currentModalLogs.length === 0) {
                 fetchModalLogsFromServer();
             }
+        }
+        if (tabName === 'user-audit' && activeModalServerId && typeof loadModalUserAudit === 'function') {
+            loadModalUserAudit(activeModalServerId);
         }
     }
 
@@ -1020,6 +1049,7 @@ function formatLocal(dateStr) {
             if (subEl) subEl.innerText = 'Please wait...';
         }
 
+        if (typeof resetModalUserAuditState === 'function') resetModalUserAuditState();
         switchI3Tab('overview', document.querySelector('.i3-tab'));
 
         try {
@@ -2985,6 +3015,7 @@ function updateServerReadUI(isRead) {
         setInterval(loadServers, 5000);
     });
 </script>
+<script src="/static/js/user_audit_modal.js?v=1.0"></script>
 <!-- Vulnerability & Asset Posture Report In-Browser Preview Modal -->
 <div id="vuln-report-preview-modal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.85); z-index:10020; padding:30px; overflow-y:auto; backdrop-filter:blur(4px)">
     <div style="background:#ffffff; max-width:920px; margin:0 auto; padding:40px; border-radius:8px; position:relative; color:#0f172a; box-shadow:0 25px 50px -12px rgba(0,0,0,0.5)">
