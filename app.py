@@ -1385,9 +1385,18 @@ templates.env.globals["get_label"] = display_labels.get_label
 
 
 
-# Favicon Handler — Returns HTTP 204 No Content
+# Favicon Handler — Serves BSmart SOC SVG symbol
+_FAVICON_SVG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "img", "favicon.svg")
+_FAVICON_SVG_CACHE = None
+
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
+    global _FAVICON_SVG_CACHE
+    if _FAVICON_SVG_CACHE is None and os.path.isfile(_FAVICON_SVG_PATH):
+        with open(_FAVICON_SVG_PATH, "rb") as _fh:
+            _FAVICON_SVG_CACHE = _fh.read()
+    if _FAVICON_SVG_CACHE:
+        return Response(content=_FAVICON_SVG_CACHE, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
     return Response(status_code=204)
 
 # Authentication Helpers
