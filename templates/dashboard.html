@@ -343,7 +343,7 @@
     display: flex; overflow-x: auto; background: var(--bg); border-bottom: 1px solid rgba(255,255,255,0.1); padding: 0 16px;
 }
 .i3-tab {
-    padding: 12px 16px; font-size: 13px; font-weight: 500; color: var(--text2); cursor: pointer; white-space: nowrap; flex-shrink: 0;
+    padding: 10px 13px; font-size: 11.5px; font-weight: 500; color: var(--text2); cursor: pointer; white-space: nowrap; flex-shrink: 0;
     border-bottom: 2px solid transparent; transition: all 0.2s;
 }
 .i3-tab.active {
@@ -693,8 +693,8 @@
         <div class="i3-tab" onclick="switchI3Tab('ports', this)">Ports</div>
         <div class="i3-tab" onclick="switchI3Tab('vulns', this)">Vulnerabilities</div>
         <div class="i3-tab" onclick="switchI3Tab('network', this)">Network</div>
-        <div class="i3-tab" onclick="switchI3Tab('settings', this)">Settings</div>
         <div class="i3-tab" onclick="switchI3Tab('user-audit', this)">User Audit</div>
+        <div class="i3-tab" onclick="switchI3Tab('settings', this)">Settings</div>
     </div>
 
     <!-- Body -->
@@ -1133,6 +1133,7 @@
                         <input type="date" id="i3-ua-to" class="mono" style="padding:5px 8px; font-size:11px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px;">
                         <button type="button" class="btn btn-primary" onclick="applyUserAuditCustomDates()" style="padding:5px 10px; font-size:11px;">Apply</button>
                     </div>
+                    <button type="button" class="btn btn-glass" onclick="refreshModalUserAudit()" style="padding:5px 9px; font-size:11.5px;" title="Refresh live session status">↻</button>
                 </div>
             </div>
             <div id="i3-ua-users-list"></div>
@@ -1577,7 +1578,7 @@ function renderServicesGrid() {
 function switchI3Tab(tabName, btn) {
     document.querySelectorAll('.i3-tab').forEach(t => t.classList.remove('active'));
     if (btn) btn.classList.add('active');
-    ['overview', 'incidents', 'logs', 'ports', 'vulns', 'network', 'settings', 'user-audit'].forEach(t => {
+    ['overview', 'incidents', 'logs', 'ports', 'vulns', 'network', 'user-audit', 'settings'].forEach(t => {
         const el = document.getElementById(`i3t-${t}`);
         if (el) el.style.display = (t === tabName) ? 'block' : 'none';
     });

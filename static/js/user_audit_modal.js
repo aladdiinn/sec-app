@@ -8,6 +8,7 @@
         expandedUsers: new Set(),
         loading: false,
         data: null,
+        pollTimer: null,
     };
 
     function escHtml(v) {
@@ -50,6 +51,10 @@
     }
 
     window.resetModalUserAuditState = function () {
+        if (state.pollTimer) {
+            clearInterval(state.pollTimer);
+            state.pollTimer = null;
+        }
         state.serverId = null;
         state.range = '3d';
         state.fromDate = '';
@@ -60,6 +65,23 @@
         const listEl = document.getElementById('i3-ua-users-list');
         if (listEl) listEl.innerHTML = '';
     };
+
+    window.refreshModalUserAudit = function () {
+        if (window.activeModalServerId) {
+            window.loadModalUserAudit(window.activeModalServerId, { silent: false });
+        }
+    };
+
+    function ensureUserAuditAutoRefresh() {
+        if (state.pollTimer) return;
+        state.pollTimer = setInterval(() => {
+            const modal = document.getElementById('i3-modal');
+            const tabPane = document.getElementById('i3t-user-audit');
+            if (modal && modal.style.display !== 'none' && tabPane && tabPane.style.display !== 'none' && window.activeModalServerId) {
+                window.loadModalUserAudit(window.activeModalServerId, { silent: true });
+            }
+        }, 15000);
+    }
 
     window.onUserAuditRangeChange = function (rangeVal, fromDate, toDate) {
         state.range = rangeVal || '3d';
@@ -96,14 +118,17 @@
         renderUserAuditList();
     };
 
-    window.loadModalUserAudit = async function (serverId) {
+    window.loadModalUserAudit = async function (serverId, opts) {
         if (!serverId) return;
+        const silent = opts && opts.silent === true && state.serverId === serverId && !!state.data;
         if (state.serverId !== serverId) {
             state.expandedUsers.clear();
             state.serverId = serverId;
+            state.data = null;
         }
+        ensureUserAuditAutoRefresh();
         const listEl = document.getElementById('i3-ua-users-list');
-        if (listEl) {
+        if (listEl && !silent) {
             listEl.innerHTML = '<div style="padding:20px; text-align:center; font-size:12px; color:var(--text2);">Loading real OS audit sessions from database...</div>';
         }
         const qs = new URLSearchParams({ range: state.range || '3d' });
@@ -116,7 +141,7 @@
             state.data = res;
             renderUserAuditList();
         } catch (err) {
-            if (listEl) {
+            if (listEl && !silent) {
                 listEl.innerHTML = `<div style="padding:16px; color:var(--red); font-size:12px;">Failed to load user audit sessions: ${escHtml(err.message || err)}</div>`;
             }
         }
