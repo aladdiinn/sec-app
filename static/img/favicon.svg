@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bsmartSocBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="55%" stop-color="#0B4CE0"/>
+      <stop offset="100%" stop-color="#042F75"/>
+    </linearGradient>
+    <linearGradient id="bsmartRing" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.65"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bsmartSocBg)" stroke="#60A5FA" stroke-opacity="0.55" stroke-width="2"/>
+  <circle cx="32" cy="32" r="23" fill="none" stroke="url(#bsmartRing)" stroke-width="2.2" stroke-dasharray="14 6 6 6" stroke-linecap="round"/>
+  <path d="M24 29 V23 A8 8 0 0 1 40 23 V29" fill="none" stroke="#FFFFFF" stroke-width="4.4" stroke-linecap="round"/>
+  <rect x="18.5" y="28.5" width="27" height="20.5" rx="4.5" fill="#FFFFFF"/>
+  <circle cx="32" cy="36.2" r="2.7" fill="#063F99"/>
+  <path d="M30.7 37.5 L29.6 43.2 L34.4 43.2 L33.3 37.5 Z" fill="#063F99"/>
+</svg>

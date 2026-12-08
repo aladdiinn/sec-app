@@ -316,6 +316,10 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         self.assertTrue(page.locator("#password").is_visible())
         self.assertTrue(page.locator("#login-btn").is_visible())
         self.assertGreaterEqual(page.locator(".corp-app-badge animateTransform").count(), 1)
+        fav_href = page.locator("head link[rel='icon']").first.get_attribute("href") or ""
+        self.assertIn("favicon.svg", fav_href)
+        fav_status = page.evaluate("async (u) => (await fetch(u)).status", fav_href)
+        self.assertEqual(fav_status, 200)
 
         # Forgot? Sign-In & Account Help modal opens, copies support email, and closes cleanly
         page.click("#forgot-link")
