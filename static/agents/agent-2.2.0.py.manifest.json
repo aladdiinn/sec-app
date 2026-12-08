@@ -2,8 +2,8 @@
   "version": "2.2.0",
   "target_version": "2.2.0",
   "min_supported_version": "1.6.0",
-  "sha256": "4aabd780b2cc2292c2145f7f9c69c4a7f32830724e4cda5e0c0f7801951848fa",
-  "signature": "CyoZUXw+lOKYGuSlyqFsZBvyIBgtBtTQMR6N5wRAigtYThJJ1d4ex3VDVM8ubVzkS9Fuc5iP9xyCQWNHdyWADg==",
-  "size": 138047,
+  "sha256": "474e5312420d47768dd64fb3934202a27417035739a019633bb08cf4cfd717c9",
+  "signature": "RLeVYx9n6gPfT9uClweZbZJv51pHbWLxkPY0B0xDGuNl8LpH1FuGF0y8GtlaTHHwBUvQLGaFyRq9RikJG7AFBA==",
+  "size": 140796,
   "public_key": "60183709e8f276193b4ed817e3a8223a2b2bd589f0ebd1899839aa303ee342f0"
 }
