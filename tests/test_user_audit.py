@@ -443,11 +443,11 @@ class TestUserAuditFeature(unittest.TestCase):
         self.assertEqual(after["status"], "offline")
         self.assertEqual(sum(1 for s in after["sessions"] if s["is_active"]), 0)
 
-        # Verify v2 heavy migration wipes legacy root/systemd rows & chronologically correlates evicted + recent logs
+        # Verify v3 heavy migration wipes legacy root/systemd rows & chronologically correlates evicted + recent logs
         with self._get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM user_audit_sessions;")
-                cur.execute("DELETE FROM schema_migrations WHERE version = %s;", ("20261208_user_audit_sessions_human_clean_v2",))
+                cur.execute("DELETE FROM schema_migrations WHERE version = %s;", ("20261208_user_audit_sessions_human_clean_v3",))
                 # Insert legacy polluted row directly to confirm v2 wipes it
                 cur.execute(
                     "INSERT INTO user_audit_sessions (server_id, username, terminal, login_time, status) "
@@ -492,6 +492,83 @@ class TestUserAuditFeature(unittest.TestCase):
 
         # Confirm log push route invokes user audit session recording
         self.assertIn("db.record_user_audit_sessions", Path("app.py").read_text(encoding="utf-8"))
+
+    def test_t10_raw_audit_log_lines_naive_tz_web_high_alerts_and_tab_order(self):
+        now = datetime.now(timezone.utc)
+        t_closed_in = (now - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
+        t_closed_out = (now - timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
+        # 1. User logs out cleanly, then logs back in and ONLY raw audit.log lines fit in cat_lines['os'][-50:]
+        db.record_user_audit_sessions(10, log_lines=[
+            {"line": f"{t_closed_in} soc-srv-x sshd[8100]: pam_unix(sshd:session): session opened for user mannan(uid=1000) by (uid=0)"},
+            {"line": f"{t_closed_out} soc-srv-x sshd[8100]: pam_unix(sshd:session): session closed for user mannan"},
+        ])
+        ep_relogin = (now - timedelta(minutes=2)).timestamp()
+        db.record_user_audit_sessions(10, log_lines=[
+            {
+                "line": f"type=USER_LOGIN msg=audit({ep_relogin:.3f}:9101): pid=8200 uid=0 auid=1000 ses=152 msg='op=login id=1000 exe=\"/usr/sbin/sshd\" hostname=192.168.10.179 addr=192.168.10.179 terminal=ssh res=success'",
+                "source": "/var/log/audit/audit.log",
+                "log_type": "os",
+            },
+            {
+                "line": f"type=USER_START msg=audit({ep_relogin + 0.01:.3f}:9102): pid=8200 uid=0 auid=1000 ses=152 msg='op=PAM:session_open acct=\"mannan\" exe=\"/usr/sbin/sshd\" addr=192.168.10.179 terminal=ssh res=success'",
+                "source": "/var/log/audit/audit.log",
+                "log_type": "os",
+            },
+        ])
+        ua = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        mannan = ua["users"][0]
+        self.assertEqual(mannan["username"], "mannan")
+        self.assertEqual(mannan["status"], "online")
+        self.assertEqual(mannan["session_count"], 2)
+        self.assertEqual(mannan["sessions"][0]["source_ip"], "192.168.10.179")
+
+        # Naive local-time ISO timestamp shifted +5h into future must not be hidden past end_dt
+        naive_future = (now + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%S")
+        db.record_user_audit_sessions(10, log_lines=[
+            {"line": f"{naive_future} soc-srv-x sshd[8300]: pam_unix(sshd:session): session opened for user tzuser(uid=1008) by (uid=0)"},
+        ])
+        ua2 = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        self.assertIn("tzuser", [u["username"] for u in ua2["users"]])
+
+        # 2. Verify /api/incidents?severity=high&include_web=1 surfaces Website High alerts & enforces project scope
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO applications (id, name, primary_url, project_id, status) VALUES "
+                    "(51, 'Jvvnl-Mitra', 'https://mitra.example', 101, 'active'), "
+                    "(52, 'Hidden-Site-Y', 'https://y.example', 102, 'active');"
+                )
+                cur.execute(
+                    "INSERT INTO app_incidents (id, application_id, title, attacker_key, client_ip, severity, status, first_event_at, last_event_at, events_count) VALUES "
+                    "(801, 51, 'SQLi Probe on Login', '198.51.100.4', '198.51.100.4', 'high', 'Open', %s, %s, 4), "
+                    "(802, 52, 'Secret Site High Alert', '198.51.100.9', '198.51.100.9', 'high', 'Open', %s, %s, 2);",
+                    (t_closed_in, t_closed_out, t_closed_in, t_closed_out),
+                )
+                conn.commit()
+
+        r_high = _call_asgi(app_mod.app, "GET", "/api/incidents?status=open&severity=high&include_web=1&project_id=all")
+        self.assertEqual(r_high.status_code, 200)
+        high_body = r_high.json()
+        self.assertEqual(high_body["total"], 2)
+        self.assertEqual(high_body["items"][0]["source_category"], "web")
+
+        # Scoped non-admin user (Project 101 only) sees only Jvvnl-Mitra alert, never Project 102 site
+        self._set_user(uid=101, username="projx_user", role="viewer", is_admin=False, allowed_projects=[101])
+        r_scoped_high = _call_asgi(app_mod.app, "GET", "/api/incidents?status=open&severity=high&include_web=1&project_id=all").json()
+        self.assertEqual([it["hostname"] for it in r_scoped_high["items"]], ["Jvvnl-Mitra"])
+
+        # 3. Verify Alerts dropdown High option & modal tab ordering + reduced heading font size
+        alerts_html = Path("templates/alerts.html").read_text(encoding="utf-8")
+        self.assertIn('<option value="high">High</option>', alerts_html)
+        for tmpl_path, css_check in [
+            ("templates/dashboard.html", "font-size: 11.5px;"),
+            ("templates/servers.html", "font-size:11.5px;"),
+        ]:
+            txt = Path(tmpl_path).read_text(encoding="utf-8")
+            self.assertIn(css_check, txt)
+            ua_pos = txt.find("switchI3Tab('user-audit'")
+            set_pos = txt.find("switchI3Tab('settings'")
+            self.assertTrue(0 < ua_pos < set_pos, f"Expected User Audit before Settings in {tmpl_path}")
 
 
 if __name__ == "__main__":

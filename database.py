@@ -2427,12 +2427,12 @@ def _run_heavy_data_migrations(conn, cur, is_sqlite: bool = False):
                 except Exception: pass
             logger.debug(f"Pushed logs backfill notice: {_ex_bf}")
 
-    # 2b. Clean legacy polluted rows and backfill recent human user audit sessions once (v2)
-    if not _has_migration_applied(cur, "20261208_user_audit_sessions_human_clean_v2"):
+    # 2b. Clean legacy polluted rows and backfill recent human user audit sessions once (v3)
+    if not _has_migration_applied(cur, "20261208_user_audit_sessions_human_clean_v3"):
         try:
             cur.execute("DELETE FROM user_audit_sessions;")
             backfill_user_audit_sessions_from_existing(limit_rows=50000, conn=conn, cur=cur)
-            _mark_migration_applied(conn, cur, "20261208_user_audit_sessions_human_clean_v2")
+            _mark_migration_applied(conn, cur, "20261208_user_audit_sessions_human_clean_v3")
         except Exception as _ex_uas_bf:
             logger.debug(f"User audit sessions backfill notice: {_ex_uas_bf}")
 
@@ -5947,6 +5947,132 @@ def get_incidents(status=None, severity=None, limit=50, offset=0, project_id=Non
         return {"items": [], "total": 0, "unread_count": 0}
     finally:
         conn.close()
+
+def get_web_incidents(status=None, severity=None, limit=50, offset=0, project_id=None, read_status=None, app_id=None, q=None, days=None):
+    """Fetch Website SIEM incidents from app_incidents normalized cleanly for the Alerts view."""
+    if read_status and str(read_status).lower().strip() == "read":
+        return {"items": [], "total": 0}
+    conn = get_db_connection()
+    if not conn:
+        return {"items": [], "total": 0}
+    try:
+        with conn.cursor() as cur:
+            is_sqlite = _is_sqlite_cursor(cur)
+            where_clauses = ["1=1"]
+            params = []
+
+            sql_clause, p_params = _build_pid_filter("a.project_id", project_id)
+            if sql_clause:
+                clean_clause = sql_clause.strip()
+                if clean_clause.upper().startswith("AND "):
+                    clean_clause = clean_clause[4:].strip()
+                elif clean_clause.upper().startswith("WHERE "):
+                    clean_clause = clean_clause[6:].strip()
+                where_clauses.append(clean_clause)
+                params.extend(p_params)
+
+            st_clean = (status or "").lower().strip()
+            if st_clean == "open" or not st_clean:
+                where_clauses.append("LOWER(COALESCE(ai.status, 'open')) IN ('open', 'investigating', 'active', '')")
+            elif st_clean == "closed":
+                where_clauses.append("LOWER(COALESCE(ai.status, '')) IN ('closed', 'resolved')")
+            elif st_clean != "all":
+                where_clauses.append("LOWER(COALESCE(ai.status, '')) = %s")
+                params.append(st_clean)
+
+            sev_sql, sev_params = _normalize_severity_filter_sql(severity, "ai.severity")
+            if sev_sql:
+                where_clauses.append(sev_sql)
+                params.extend(sev_params)
+
+            if days is not None and str(days).strip() and str(days).lower().strip() != "all":
+                try:
+                    int_days = max(1, min(int(days), 365))
+                    cutoff = _db_ts_param(datetime.now(timezone.utc) - timedelta(days=int_days), is_sqlite)
+                    where_clauses.append("COALESCE(ai.last_event_at, ai.updated_at, ai.created_at) >= %s")
+                    params.append(cutoff)
+                except (TypeError, ValueError):
+                    pass
+
+            if app_id:
+                try:
+                    where_clauses.append("ai.application_id = %s")
+                    params.append(int(app_id))
+                except (TypeError, ValueError):
+                    pass
+
+            if q and str(q).strip():
+                clean_q = str(q).strip()
+                like_op = "LIKE" if is_sqlite else "ILIKE"
+                digits = re.sub(r"[^\d]", "", clean_q)
+                if digits:
+                    where_clauses.append(
+                        f"(ai.id = %s OR ai.title {like_op} %s OR ai.attacker_key {like_op} %s OR COALESCE(ai.client_ip,'') {like_op} %s OR COALESCE(a.name,'') {like_op} %s)"
+                    )
+                    params.extend([int(digits), f"%{clean_q}%", f"%{clean_q}%", f"%{clean_q}%", f"%{clean_q}%"])
+                else:
+                    where_clauses.append(
+                        f"(ai.title {like_op} %s OR ai.attacker_key {like_op} %s OR COALESCE(ai.client_ip,'') {like_op} %s OR COALESCE(a.name,'') {like_op} %s)"
+                    )
+                    params.extend([f"%{clean_q}%", f"%{clean_q}%", f"%{clean_q}%", f"%{clean_q}%"])
+
+            where_sql = " AND ".join(where_clauses)
+            cur.execute(
+                f"SELECT COUNT(*) as cnt FROM app_incidents ai LEFT JOIN applications a ON ai.application_id = a.id WHERE {where_sql};",
+                tuple(params),
+            )
+            row_tot = cur.fetchone()
+            total_count = (row_tot["cnt"] if isinstance(row_tot, dict) else row_tot[0]) if row_tot else 0
+
+            app_name_expr = (
+                "COALESCE(a.name, 'Website #' || CAST(ai.application_id AS TEXT))"
+                if is_sqlite else
+                "COALESCE(a.name, 'Website #' || ai.application_id)"
+            )
+            query = f"""
+                SELECT ai.id, ai.application_id, ai.title, ai.attacker_key, ai.attacker_type,
+                       ai.client_ip, ai.user_name, ai.severity, ai.status, ai.owner AS assigned_to,
+                       ai.events_count AS occurrences, ai.mitre_tactics,
+                       ai.first_event_at AS first_seen, ai.last_event_at AS last_seen,
+                       ai.closed_by, ai.closed_at, ai.closed_note,
+                       ai.created_at, ai.updated_at,
+                       {app_name_expr} AS hostname,
+                       COALESCE(a.primary_url, '') AS primary_url,
+                       a.project_id,
+                       COALESCE(p.name, 'Unassigned') AS project_name
+                FROM app_incidents ai
+                LEFT JOIN applications a ON ai.application_id = a.id
+                LEFT JOIN projects p ON a.project_id = p.id
+                WHERE {where_sql}
+                ORDER BY
+                    CASE WHEN LOWER(COALESCE(ai.status, 'open')) IN ('open', 'investigating', 'active', '') THEN 0 ELSE 1 END,
+                    CASE LOWER(COALESCE(ai.severity, '')) WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'warning' THEN 3 WHEN 'medium' THEN 3 ELSE 4 END,
+                    COALESCE(ai.last_event_at, ai.updated_at, ai.created_at) DESC
+                LIMIT %s OFFSET %s;
+            """
+            cur.execute(query, tuple(params + [limit, offset]))
+            items = cur.fetchall() or []
+            clean_items = []
+            for it in items:
+                d = dict(it) if isinstance(it, dict) else dict(zip([col[0] for col in cur.description], it))
+                d["source_category"] = "web"
+                d["server_id"] = None
+                d["server_ip"] = d.get("client_ip") or d.get("primary_url") or ""
+                d["is_read"] = False
+                d["description"] = (
+                    f"Website: {d.get('hostname')} | Source IP: {d.get('client_ip') or 'N/A'}"
+                    + (f" | User: {d.get('user_name')}" if d.get("user_name") else "")
+                )
+                d["created_at_ago"] = format_time_ago(d.get("created_at"))
+                d["last_seen_ago"] = format_time_ago(d.get("last_seen") or d.get("updated_at") or d.get("created_at"))
+                clean_items.append(d)
+            return {"items": clean_items, "total": total_count}
+    except Exception as e:
+        logger.debug(f"get_web_incidents note: {e}")
+        return {"items": [], "total": 0}
+    finally:
+        conn.close()
+
 
 def clean_false_positive_incidents():
     conn = get_db_connection()
@@ -14379,16 +14505,34 @@ def _extract_session_signal_from_log_line(
         return None
 
     ts = fallback_dt or datetime.now(timezone.utc)
+    ref_now = fallback_dt or datetime.now(timezone.utc)
     syslog_hint = None
-    m_iso = re.match(r'^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)', txt)
+    m_iso = re.match(r'^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?', txt)
     if m_iso:
-        parsed_iso = _parse_db_dt(m_iso.group(1))
+        has_tz = bool(m_iso.group(2))
+        parsed_iso = _parse_db_dt(m_iso.group(0))
         if parsed_iso:
-            ts = parsed_iso
+            # Never allow naive local timestamps (e.g. IST written without offset) to shift hours into the future
+            if not has_tz and parsed_iso > (ref_now + timedelta(minutes=2)):
+                ts = ref_now
+            else:
+                ts = parsed_iso
     else:
         m_sys = re.match(r'^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\b', txt)
         if m_sys:
             syslog_hint = " ".join(m_sys.group(1).split())
+
+    # Catch raw /var/log/audit/audit.log session events sent inside OS log stream (cat_lines['os'])
+    if any(tok in txt for tok in ("type=USER_LOGIN", "type=USER_START", "type=USER_END", "type=USER_LOGOUT", "op=PAM:session_open", "op=PAM:session_close")):
+        msg_m = re.search(r'msg=audit\(([\d\.]+):(\d+)\)', txt)
+        raw_ev = {
+            "line": txt,
+            "epoch": msg_m.group(1) if msg_m else None,
+            "serial": msg_m.group(2) if msg_m else None,
+        }
+        audit_sig = _extract_session_signal_from_audit_event(raw_ev, fallback_dt=ts)
+        if audit_sig:
+            return audit_sig
 
     cache_sids = [int(x) for x in (linked_ids or [int(server_id)])]
 
@@ -14410,7 +14554,7 @@ def _extract_session_signal_from_log_line(
         return None
 
     m_open = re.search(
-        r'(?:([a-zA-Z0-9_\.\-]+)\[(\d+)\]:\s+)?pam_unix\(([^:]+):session\):\s+session opened for user\s+([a-zA-Z0-9_\.\-]+)(?:\(uid=(\d+)\))?(?:\s+by\s+([a-zA-Z0-9_\.\-]*)\(uid=(\d+)\))?',
+        r'(?:([a-zA-Z0-9_\.\-]+)\[(\d+)\]:\s+)?pam_[a-z0-9_]+\(([^:]+):session\):\s+session opened for user\s+([a-zA-Z0-9_\.\-]+)(?:\(uid=(\d+)\))?(?:\s+by\s+([a-zA-Z0-9_\.\-]*)\(uid=(\d+)\))?',
         txt,
         re.IGNORECASE,
     )
@@ -14454,7 +14598,7 @@ def _extract_session_signal_from_log_line(
         }
 
     m_close = re.search(
-        r'(?:([a-zA-Z0-9_\.\-]+)\[(\d+)\]:\s+)?pam_unix\(([^:]+):session\):\s+session closed for user\s+([a-zA-Z0-9_\.\-]+)',
+        r'(?:([a-zA-Z0-9_\.\-]+)\[(\d+)\]:\s+)?pam_[a-z0-9_]+\(([^:]+):session\):\s+session closed for user\s+([a-zA-Z0-9_\.\-]+)',
         txt,
         re.IGNORECASE,
     )
@@ -14532,6 +14676,8 @@ def _apply_session_signal(cur, is_sqlite: bool, server_id: int, sig: dict, linke
         new_ip = sig.get("source_ip")
         new_auth = sig.get("auth_method")
         new_auid = sig.get("auid")
+        cur_uname = str(cur_row.get("username") or "").lower()
+        new_uname = username[:128] if (cur_uname.startswith("attribution unknown") and not username.lower().startswith("attribution unknown")) else None
         new_ses = ses_id if (ses_id and str(ses_id).isdigit() and not str(cur_row.get("audit_session_id") or "").isdigit()) else None
         cur.execute(
             """
@@ -14539,16 +14685,17 @@ def _apply_session_signal(cur, is_sqlite: bool, server_id: int, sig: dict, linke
             SET source_ip = COALESCE(NULLIF(source_ip, ''), %s),
                 auth_method = COALESCE(NULLIF(auth_method, ''), %s),
                 auid = COALESCE(NULLIF(auid, ''), %s),
+                username = COALESCE(%s, username),
                 audit_session_id = COALESCE(%s, audit_session_id)
             WHERE id = %s;
             """,
-            (new_ip, new_auth, new_auid, new_ses, row_id),
+            (new_ip, new_auth, new_auid, new_uname, new_ses, row_id),
         )
 
     if sig.get("action") == "open":
         if serial and epoch:
             cur.execute(
-                f"SELECT id, source_ip, auth_method, auid, audit_session_id FROM user_audit_sessions WHERE server_id IN ({ph}) AND open_audit_serial = %s AND open_audit_epoch = %s LIMIT 1;",
+                f"SELECT id, username, source_ip, auth_method, auid, audit_session_id FROM user_audit_sessions WHERE server_id IN ({ph}) AND open_audit_serial = %s AND open_audit_epoch = %s LIMIT 1;",
                 tuple(eff_linked + [serial, epoch]),
             )
             ex_se = cur.fetchone()
@@ -14579,7 +14726,7 @@ def _apply_session_signal(cur, is_sqlite: bool, server_id: int, sig: dict, linke
         win_hi = _db_ts_param(ev_ts + timedelta(seconds=20), is_sqlite)
         cur.execute(
             f"""
-            SELECT id, audit_session_id, source_ip, auth_method, auid, login_time, raw_open_event
+            SELECT id, username, audit_session_id, source_ip, auth_method, auid, login_time, raw_open_event
             FROM user_audit_sessions
             WHERE server_id IN ({ph})
               AND LOWER(username) = LOWER(%s)
@@ -14814,11 +14961,26 @@ def backfill_user_audit_sessions_from_existing(limit_rows: int = 50000, conn=Non
                     FROM {tbl}
                     WHERE message IS NOT NULL
                       AND created_at >= %s
-                      AND (message LIKE %s OR message LIKE %s OR message LIKE %s OR message LIKE %s)
+                      AND (message LIKE %s OR message LIKE %s OR message LIKE %s OR message LIKE %s
+                           OR message LIKE %s OR message LIKE %s OR message LIKE %s OR message LIKE %s
+                           OR message LIKE %s OR message LIKE %s)
                     ORDER BY created_at DESC, id DESC
                     LIMIT %s;
                     """,
-                    (cutoff_param, "%Accepted %from %", "%session opened for user %", "%session closed for user %", "%Disconnected from user %", int(limit_rows)),
+                    (
+                        cutoff_param,
+                        "%Accepted %from %",
+                        "%session opened for user %",
+                        "%session closed for user %",
+                        "%Disconnected from user %",
+                        "%USER_START%",
+                        "%USER_END%",
+                        "%USER_LOGIN%",
+                        "%USER_LOGOUT%",
+                        "%PAM:session_open%",
+                        "%PAM:session_close%",
+                        int(limit_rows),
+                    ),
                 )
                 for row in (active_cur.fetchall() or []):
                     r = dict(row)
@@ -14844,11 +15006,19 @@ def backfill_user_audit_sessions_from_existing(limit_rows: int = 50000, conn=Non
         for r in log_rows:
             if not r.get("server_id"):
                 continue
-            msg = r.get("message", "")
-            ts = _parse_db_dt(r.get("created_at")) or datetime.now(timezone.utc)
-            m_iso = re.match(r'^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)', str(msg).strip())
-            if m_iso:
-                ts = _parse_db_dt(m_iso.group(1)) or ts
+            msg = str(r.get("message", "")).strip()
+            ref_created = _parse_db_dt(r.get("created_at")) or datetime.now(timezone.utc)
+            ts = ref_created
+            msg_m = re.search(r'msg=audit\(([\d\.]+):(\d+)\)', msg)
+            if msg_m:
+                ts = _parse_audit_event_ts(msg_m.group(1), fallback_dt=ref_created)
+            else:
+                m_iso = re.match(r'^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?', msg)
+                if m_iso:
+                    has_tz = bool(m_iso.group(2))
+                    parsed_iso = _parse_db_dt(m_iso.group(0))
+                    if parsed_iso and (has_tz or parsed_iso <= (ref_created + timedelta(minutes=2))):
+                        ts = parsed_iso
             tbl_ord = 0 if r.get("_src_tbl") == "logs_eviction_queue" else 1
             timeline.append((ts, tbl_ord, int(r.get("id") or 0), "log", r))
 

@@ -5842,7 +5842,7 @@ def _handle_agent_push_sync(request: Request, data: dict):
     try:
         db.record_user_audit_sessions(server_id, audit_events=data.get("audit_events", []), log_lines=logs)
     except Exception as e_uas:
-        logger.debug(f"Error recording user audit sessions: {e_uas}")
+        logger.warning(f"Error recording user audit sessions: {e_uas}")
 
     # Run real-time SIEM / IDS / IPS Detection Engine
     try:
@@ -11773,38 +11773,122 @@ def api_get_incidents(
     status: Optional[str] = "open",
     severity: Optional[str] = None,
     read: Optional[str] = None,
-    server_id: Optional[int] = None,
+    server_id: Optional[str] = None,
     project_id: Optional[str] = None,
     q: Optional[str] = None,
     days: Optional[str] = None,
     limit: int = 50,
-    offset: int = 0
+    offset: int = 0,
+    include_web: bool = False,
 ):
-    if project_id and str(project_id).strip().lower() in ("all", "0", "none"):
-        pid = None
-        if not is_admin_user(request):
-            uid = request.session.get("user_id")
-            if uid:
-                allowed = db.get_user_allowed_project_ids(uid)
-                pid = allowed if allowed else [-9999]
-    elif project_id and str(project_id).strip().lower() == "unassigned":
-        pid = "unassigned"
-    elif project_id and str(project_id).strip().isdigit():
-        pid = int(project_id)
+    if is_admin_user(request):
+        if project_id and str(project_id).strip().lower() in ("all", "0", "none"):
+            pid = None
+        elif project_id and str(project_id).strip().lower() == "unassigned":
+            pid = "unassigned"
+        elif project_id and str(project_id).strip().isdigit():
+            pid = int(project_id)
+        else:
+            pid = get_effective_project_id(request)
     else:
-        pid = get_effective_project_id(request)
+        allowed = get_authorized_project_ids(request)
+        if allowed is None:
+            req_user = get_session_user(request)
+            uid = req_user.get("id") if isinstance(req_user, dict) else request.session.get("user_id")
+            allowed = db.get_user_allowed_project_ids(uid) if uid else [-9999]
+        elif not allowed:
+            allowed = [-9999]
+        if project_id and str(project_id).strip().lower() in ("all", "0", "none"):
+            pid = allowed
+        elif project_id and str(project_id).strip().lower() == "unassigned":
+            pid = [-9999]
+        elif project_id and str(project_id).strip().isdigit():
+            req_pid = int(project_id)
+            pid = req_pid if req_pid in allowed else [-9999]
+        else:
+            eff = get_effective_project_id(request)
+            pid = eff if (isinstance(eff, int) and eff in allowed) else allowed
 
-    return db.get_incidents(
+    srv_id_int = None
+    web_app_id_int = None
+    if server_id is not None and str(server_id).strip():
+        raw_sid = str(server_id).strip()
+        if raw_sid.lower().startswith("web:"):
+            try:
+                web_app_id_int = int(raw_sid.split(":", 1)[1])
+            except (ValueError, TypeError):
+                web_app_id_int = -1
+        else:
+            try:
+                srv_id_int = int(raw_sid)
+            except (ValueError, TypeError):
+                srv_id_int = None
+
+    if web_app_id_int is not None:
+        web_res = db.get_web_incidents(
+            status=status, severity=severity, limit=limit, offset=offset,
+            project_id=pid, read_status=read, app_id=web_app_id_int, q=q, days=days
+        )
+        return {
+            "items": web_res.get("items", []),
+            "total": web_res.get("total", 0),
+            "unread_count": db.get_unread_alerts_count(pid),
+        }
+
+    if not include_web or srv_id_int is not None:
+        return db.get_incidents(
+            status=status,
+            severity=severity,
+            limit=limit,
+            offset=offset,
+            project_id=pid,
+            read_status=read,
+            server_id=srv_id_int,
+            q=q,
+            days=days,
+        )
+
+    fetch_cap = max(1, min(int(offset or 0) + int(limit or 50), 1000))
+    srv_res = db.get_incidents(
         status=status,
         severity=severity,
-        limit=limit,
-        offset=offset,
+        limit=fetch_cap,
+        offset=0,
         project_id=pid,
         read_status=read,
-        server_id=server_id,
+        server_id=None,
         q=q,
         days=days,
     )
+    web_res = db.get_web_incidents(
+        status=status,
+        severity=severity,
+        limit=fetch_cap,
+        offset=0,
+        project_id=pid,
+        read_status=read,
+        app_id=None,
+        q=q,
+        days=days,
+    )
+    combined = list(srv_res.get("items") or []) + list(web_res.get("items") or [])
+
+    def _inc_sort_key(it):
+        st_l = str(it.get("status") or "open").lower()
+        st_rank = 0 if st_l in ("open", "investigating", "active", "") else 1
+        sv_l = str(it.get("severity") or "info").lower()
+        sv_rank = {"critical": 1, "high": 2, "warning": 3, "medium": 3}.get(sv_l, 4)
+        ts_val = db._parse_db_dt(it.get("last_seen") or it.get("updated_at") or it.get("created_at"))
+        return (st_rank, sv_rank, -(ts_val.timestamp() if ts_val else 0.0))
+
+    combined.sort(key=_inc_sort_key)
+    start_idx = max(0, int(offset or 0))
+    end_idx = start_idx + max(1, int(limit or 50))
+    return {
+        "items": combined[start_idx:end_idx],
+        "total": (srv_res.get("total") or 0) + (web_res.get("total") or 0),
+        "unread_count": srv_res.get("unread_count") if srv_res.get("unread_count") is not None else db.get_unread_alerts_count(pid),
+    }
 
 @app.post("/api/incidents/bulk-action")
 @app.post("/api/alerts/bulk-action")

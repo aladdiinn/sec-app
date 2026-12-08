@@ -230,6 +230,7 @@
                     <select id="filter-sev" class="glass" style="width:100%; padding:7px 10px; font-size:12.5px; border-radius:var(--radius-sm); color:var(--text-primary); border:1px solid var(--border-glass)" onchange="resetPageAndLoad()">
                         <option value="">All Severities</option>
                         <option value="critical">Critical</option>
+                        <option value="high">High</option>
                         <option value="warning">Warning</option>
                         <option value="info">Info</option>
                     </select>
@@ -417,6 +418,7 @@
                 <label class="text-meta" style="font-size:11px">Severity</label>
                 <select id="inc-sev" class="glass" style="width:100%; padding:8px; margin-top:4px; font-size:12.5px">
                     <option value="critical">Critical</option>
+                    <option value="high">High</option>
                     <option value="warning" selected>Warning</option>
                     <option value="info">Info</option>
                 </select>
@@ -455,16 +457,19 @@
     // Project & Server Cascading Filters
     let allAlertProjects = [];
     let allAlertServers = [];
+    let allAlertApps = [];
     const currentAlertSessionProjectId = '{{ project_id or "" }}';
 
     async function initAlertFilters() {
         try {
-            const [pRes, sRes] = await Promise.all([
+            const [pRes, sRes, aRes] = await Promise.all([
                 fetch('/api/projects').then(r => r.json()).catch(() => []),
-                fetch('/api/servers').then(r => r.json()).catch(() => ({ servers: [] }))
+                fetch('/api/servers').then(r => r.json()).catch(() => ({ servers: [] })),
+                fetch('/api/apps').then(r => r.json()).catch(() => ([]))
             ]);
             allAlertProjects = Array.isArray(pRes) ? pRes : (pRes.projects || []);
             allAlertServers = sRes.servers || [];
+            allAlertApps = Array.isArray(aRes) ? aRes : (aRes.apps || aRes.applications || []);
 
             // Check query params in URL
             const urlParams = new URLSearchParams(window.location.search);
@@ -498,13 +503,15 @@
         if (!sel) return;
 
         let filteredServers = allAlertServers;
-        let allLabel = 'All Servers (All Projects)';
+        let filteredApps = allAlertApps;
+        let allLabel = 'All Servers / Websites (All Projects)';
 
         if (selectedPid && selectedPid !== 'all') {
             const proj = allAlertProjects.find(p => String(p.id) === String(selectedPid));
             const pName = proj ? proj.name : 'Project';
-            allLabel = `★ All Servers (${escapeHtml(pName)})`;
+            allLabel = `★ All Assets (${escapeHtml(pName)})`;
             filteredServers = allAlertServers.filter(s => String(s.project_id) === String(selectedPid));
+            filteredApps = allAlertApps.filter(a => String(a.project_id) === String(selectedPid));
         }
 
         let optionsHtml = `<option value="">${allLabel}</option>`;
@@ -514,9 +521,13 @@
             const ipText = ip ? ` (${ip})` : '';
             optionsHtml += `<option value="${s.id}">${escapeHtml(sname)}${escapeHtml(ipText)}</option>`;
         });
+        filteredApps.forEach(a => {
+            const aname = a.name || a.primary_url || `Website #${a.id}`;
+            optionsHtml += `<option value="web:${a.id}">🌐 ${escapeHtml(aname)} (Website)</option>`;
+        });
 
         sel.innerHTML = optionsHtml;
-        if (preselectedSid && filteredServers.some(s => String(s.id) === String(preselectedSid))) {
+        if (preselectedSid && (filteredServers.some(s => String(s.id) === String(preselectedSid)) || filteredApps.some(a => `web:${a.id}` === String(preselectedSid)))) {
             sel.value = preselectedSid;
         } else {
             sel.value = '';
@@ -613,7 +624,7 @@
         el.innerHTML = '<div style="text-align:center; padding:40px; color:var(--text3); font-size:13px">Loading incidents...</div>';
 
         const offset = (currentPage - 1) * PAGE_SIZE;
-        let url = `/api/incidents?limit=${PAGE_SIZE}&offset=${offset}&`;
+        let url = `/api/incidents?limit=${PAGE_SIZE}&offset=${offset}&include_web=1&`;
         if (status) url += `status=${encodeURIComponent(status)}&`;
         if (read && read !== 'all') url += `read=${encodeURIComponent(read)}&`;
         if (sev) url += `severity=${encodeURIComponent(sev)}&`;
@@ -677,8 +688,10 @@
     }
 
     function renderCompactIncidentRow(inc, idx) {
-        const isSelected = selectedIncidentIds.has(inc.id);
-        const isRead = inc.is_read === true;
+        const isWeb = inc.source_category === 'web';
+        const domKey = isWeb ? `web-${inc.id}` : String(inc.id);
+        const isSelected = !isWeb && selectedIncidentIds.has(inc.id);
+        const isRead = isWeb ? false : (inc.is_read === true);
         const sev = (inc.severity || 'info').toLowerCase();
         
         let sevColor = 'var(--blue)';
@@ -690,7 +703,12 @@
             sevBg = 'var(--red-tint)';
             sevFg = 'var(--red)';
             sevLabel = 'CRITICAL';
-        } else if (sev === 'warning' || sev === 'warn' || sev === 'high' || sev === 'medium') {
+        } else if (sev === 'high') {
+            sevColor = '#f97316';
+            sevBg = 'rgba(249,115,22,0.16)';
+            sevFg = '#fb923c';
+            sevLabel = 'HIGH';
+        } else if (sev === 'warning' || sev === 'warn' || sev === 'medium') {
             sevColor = 'var(--amber)';
             sevBg = 'var(--amber-tint)';
             sevFg = 'var(--amber)';
@@ -721,17 +739,23 @@
             try { ev = JSON.parse(ev); } catch (e) { ev = null; }
         }
 
-        const fullDate = inc.created_at ? new Date(inc.created_at).toLocaleString() : 'recently';
-        const relTime = relativeTime(inc.created_at);
+        const timeRef = inc.last_seen || inc.created_at;
+        const fullDate = timeRef ? new Date(timeRef).toLocaleString() : 'recently';
+        const relTime = relativeTime(timeRef);
         const titleClass = isRead ? 'inc-title-normal' : 'inc-title-bold';
         const titleText = inc.title || 'Security Incident';
         const descText = (inc.description || '').trim();
         const tooltipText = `${titleText} ${descText ? '— ' + descText : ''}`;
+        const checkboxHtml = isWeb
+            ? `<input type="checkbox" disabled title="Manage website alerts individually inside row actions" style="opacity:0.35; cursor:not-allowed">`
+            : `<input type="checkbox" class="inc-checkbox" data-id="${inc.id}" data-idx="${idx}" ${isSelected ? 'checked' : ''} onclick="handleCheckboxClick(event, ${inc.id}, ${idx})">`;
+        const assetIcon = isWeb ? '🌐' : '🖥️';
+        const idTag = isWeb ? `#WEB-${inc.id}` : `#INC-${inc.id}`;
 
         return `
-        <div class="inc-row-container ${isSelected ? 'selected' : ''}" id="inc-card-${inc.id}">
-            <div class="inc-compact-row" style="border-left-color:${sevColor}" onclick="onIncidentRowClick(event, ${inc.id})">
-                <input type="checkbox" class="inc-checkbox" data-id="${inc.id}" data-idx="${idx}" ${isSelected ? 'checked' : ''} onclick="handleCheckboxClick(event, ${inc.id}, ${idx})">
+        <div class="inc-row-container ${isSelected ? 'selected' : ''}" id="inc-card-${domKey}">
+            <div class="inc-compact-row" style="border-left-color:${sevColor}" onclick="onIncidentRowClick(event, '${domKey}')">
+                ${checkboxHtml}
                 
                 <span class="unread-dot ${isRead ? 'read-placeholder' : ''}" title="${isRead ? 'Read' : 'Unread alert'}"></span>
                 
@@ -739,7 +763,7 @@
                 <span class="badge" style="background:${stBg}; color:${stFg}; font-size:10px; font-weight:600; padding:2px 6px; border-radius:4px">${st.toUpperCase()}</span>
                 ${occBadge}
 
-                <span style="font-size:11px; color:var(--text3); font-family:var(--mono); flex-shrink:0">#INC-${inc.id}</span>
+                <span style="font-size:11px; color:var(--text3); font-family:var(--mono); flex-shrink:0">${idTag}</span>
                 
                 <div class="inc-title-col" title="${escapeHtml(tooltipText)}">
                     <span class="${titleClass}">${escapeHtml(titleText)}</span>
@@ -748,7 +772,7 @@
                 </div>
 
                 <span style="font-size:11px; color:var(--text2); white-space:nowrap; max-width:130px; overflow:hidden; text-overflow:ellipsis; flex-shrink:0" title="Target Asset: ${escapeHtml(inc.hostname || 'Unknown')}">
-                    🖥️ ${escapeHtml(inc.hostname || 'Unknown')}
+                    ${assetIcon} ${escapeHtml(inc.hostname || 'Unknown')}
                 </span>
 
                 <span style="font-size:11px; color:var(--text3); white-space:nowrap; max-width:100px; overflow:hidden; text-overflow:ellipsis; flex-shrink:0" title="Assigned: ${escapeHtml(inc.assigned_to || 'Unassigned')}">
@@ -759,13 +783,13 @@
                     ${relTime}
                 </span>
 
-                <button class="btn btn-glass inc-expand-btn" onclick="toggleIncidentExpand(${inc.id}, event)" style="padding:3px 6px; border:none; background:transparent; color:var(--text2); cursor:pointer" title="Expand / Collapse details">
+                <button class="btn btn-glass inc-expand-btn" onclick="toggleIncidentExpand('${domKey}', event)" style="padding:3px 6px; border:none; background:transparent; color:var(--text2); cursor:pointer" title="Expand / Collapse details">
                     <svg class="chevron-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"></polyline></svg>
                 </button>
             </div>
 
             <!-- Accordion Details Panel -->
-            <div class="inc-details-panel" id="inc-details-${inc.id}">
+            <div class="inc-details-panel" id="inc-details-${domKey}">
                 ${renderIncidentDetailsPanel(inc, ev)}
             </div>
         </div>`;
@@ -843,7 +867,26 @@
                 ${inc.closed_note ? ` &mdash; <i>"${escapeHtml(inc.closed_note)}"</i>` : ''}
             </div>` : '';
 
-        const aiPanelHtml = window.AiAnalysisComponent ? window.AiAnalysisComponent.renderPanelHtml(inc.id, 'incident', inc.severity) : '';
+        const aiType = inc.source_category === 'web' ? 'app_incident' : 'incident';
+        const aiPanelHtml = window.AiAnalysisComponent ? window.AiAnalysisComponent.renderPanelHtml(inc.id, aiType, inc.severity) : '';
+        const actionButtonsHtml = inc.source_category === 'web' ? `
+            ${(st === 'closed' || st === 'resolved')
+                ? `<button class="btn btn-glass" onclick="toggleWebIncidentStatus(${inc.application_id}, ${inc.id}, 'reopen')" style="font-size:11px; padding:4px 8px; color:var(--green-1)">↺ Reopen</button>`
+                : `<button class="btn btn-glass" onclick="toggleWebIncidentStatus(${inc.application_id}, ${inc.id}, 'close')" style="font-size:11px; padding:4px 8px; color:var(--red)">✕ Close</button>`
+            }
+            <a href="/applications/${inc.application_id}" class="btn btn-glass" style="font-size:11px; padding:4px 8px; color:var(--cyan); text-decoration:none">Open Website SIEM ↗</a>
+        ` : `
+            <button class="btn btn-glass" onclick="toggleReadSingle(${inc.id}, ${!inc.is_read})" style="font-size:11px; padding:4px 8px">
+                ${inc.is_read ? 'Mark as Unread' : 'Mark as Read'}
+            </button>
+            ${(st === 'closed' || st === 'resolved') 
+                ? `<button class="btn btn-glass" onclick="reopenSingle(${inc.id})" style="font-size:11px; padding:4px 8px; color:var(--green-1)">↺ Reopen</button>`
+                : `<button class="btn btn-glass" onclick="openCloseModalSingle(${inc.id})" style="font-size:11px; padding:4px 8px; color:var(--red)">✕ Close</button>`
+            }
+            <button class="btn btn-glass" onclick="submitVerdict('incident', ${inc.id}, 'true_positive', '${safeTitle}')" style="font-size:11px; padding:4px 8px; color:var(--green)" title="Confirm True Positive">✓ True Pos</button>
+            <button class="btn btn-glass" onclick="promptFalsePositive('incident', ${inc.id}, '${safeTitle}')" style="font-size:11px; padding:4px 8px; color:var(--amber)" title="Mark as False Positive">✕ False Pos</button>
+            <button class="btn btn-glass" onclick="deleteIncidentItem(${inc.id})" style="font-size:11px; padding:4px 8px; color:var(--red)" title="Delete record">🗑️</button>
+        `;
 
         return `
         <div>
@@ -853,16 +896,7 @@
                     <p style="font-size:13px; color:var(--text2); line-height:1.5; margin:0">${escapeHtml(inc.description || 'No description provided')}</p>
                 </div>
                 <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; flex-shrink:0;">
-                    <button class="btn btn-glass" onclick="toggleReadSingle(${inc.id}, ${!inc.is_read})" style="font-size:11px; padding:4px 8px">
-                        ${inc.is_read ? 'Mark as Unread' : 'Mark as Read'}
-                    </button>
-                    ${(st === 'closed' || st === 'resolved') 
-                        ? `<button class="btn btn-glass" onclick="reopenSingle(${inc.id})" style="font-size:11px; padding:4px 8px; color:var(--green-1)">↺ Reopen</button>`
-                        : `<button class="btn btn-glass" onclick="openCloseModalSingle(${inc.id})" style="font-size:11px; padding:4px 8px; color:var(--red)">✕ Close</button>`
-                    }
-                    <button class="btn btn-glass" onclick="submitVerdict('incident', ${inc.id}, 'true_positive', '${safeTitle}')" style="font-size:11px; padding:4px 8px; color:var(--green)" title="Confirm True Positive">✓ True Pos</button>
-                    <button class="btn btn-glass" onclick="promptFalsePositive('incident', ${inc.id}, '${safeTitle}')" style="font-size:11px; padding:4px 8px; color:var(--amber)" title="Mark as False Positive">✕ False Pos</button>
-                    <button class="btn btn-glass" onclick="deleteIncidentItem(${inc.id})" style="font-size:11px; padding:4px 8px; color:var(--red)" title="Delete record">🗑️</button>
+                    ${actionButtonsHtml}
                 </div>
             </div>
 
@@ -938,6 +972,7 @@
     function toggleSelectAllOnPage(checked) {
         isAllFilterSelected = false;
         currentIncidentList.forEach(inc => {
+            if (inc.source_category === 'web') return;
             if (checked) selectedIncidentIds.add(inc.id);
             else selectedIncidentIds.delete(inc.id);
         });
@@ -946,8 +981,10 @@
 
     function selectAllMatchingFilter() {
         isAllFilterSelected = true;
-        // Collect all IDs on current page
-        currentIncidentList.forEach(inc => selectedIncidentIds.add(inc.id));
+        // Collect all server incident IDs on current page
+        currentIncidentList.forEach(inc => {
+            if (inc.source_category !== 'web') selectedIncidentIds.add(inc.id);
+        });
         updateSelectionState();
     }
 
@@ -1188,6 +1225,19 @@
             loadIncidents();
         } catch (e) {
             showToast('Cleanup failed', 'error');
+        }
+    }
+
+    async function toggleWebIncidentStatus(appId, incidentId, action) {
+        try {
+            await apiFetch(`/api/apps/${appId}/incidents/close`, {
+                method: 'POST',
+                body: JSON.stringify({ ids: [incidentId], action, note: action === 'close' ? 'Closed from Security Incidents view' : '' })
+            });
+            showToast(action === 'close' ? `Website alert #WEB-${incidentId} closed` : `Website alert #WEB-${incidentId} reopened`, 'success');
+            loadIncidents();
+        } catch (e) {
+            showToast('Failed to update website alert: ' + e.message, 'error');
         }
     }
 
