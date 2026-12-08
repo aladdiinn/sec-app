@@ -2427,12 +2427,12 @@ def _run_heavy_data_migrations(conn, cur, is_sqlite: bool = False):
                 except Exception: pass
             logger.debug(f"Pushed logs backfill notice: {_ex_bf}")
 
-    # 2b. One-time backfill of user_audit_sessions from existing raw_audit_events & pushed_logs PAM sessions
-    if is_sqlite or not _has_migration_applied(cur, "20261208_user_audit_sessions_backfill_v1"):
+    # 2b. Clean legacy polluted rows and backfill recent human user audit sessions once (v2)
+    if not _has_migration_applied(cur, "20261208_user_audit_sessions_human_clean_v2"):
         try:
-            backfill_user_audit_sessions_from_existing(limit_rows=5000, conn=conn, cur=cur)
-            if not is_sqlite:
-                _mark_migration_applied(conn, cur, "20261208_user_audit_sessions_backfill_v1")
+            cur.execute("DELETE FROM user_audit_sessions;")
+            backfill_user_audit_sessions_from_existing(limit_rows=50000, conn=conn, cur=cur)
+            _mark_migration_applied(conn, cur, "20261208_user_audit_sessions_human_clean_v2")
         except Exception as _ex_uas_bf:
             logger.debug(f"User audit sessions backfill notice: {_ex_uas_bf}")
 
@@ -14102,8 +14102,43 @@ def set_server_autoupdate_flags(server_id, is_canary=None, exclude_from_autoupda
 
 _DAEMON_AUID_VALUES = {"", "none", "4294967295", "-1", "unset"}
 _INVALID_USERNAMES = {"", "unknown", "attribution unverified", "(unknown)", "?"}
+_SYSTEM_SERVICE_USERS = {
+    "root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news",
+    "uucp", "proxy", "www-data", "backup", "list", "irc", "gnats", "nobody", "nfsnobody",
+    "_apt", "systemd-network", "systemd-resolve", "systemd-timesync", "systemd-coredump",
+    "messagebus", "syslog", "uuidd", "tcpdump", "tss", "landscape", "pollinate",
+    "sshd", "postgres", "mysql", "mariadb", "redis", "mongodb", "nginx", "apache",
+    "wwwrun", "tomcat", "docker", "gitlab-runner", "prometheus", "grafana", "zabbix",
+    "nagios", "ntp", "chrony", "postfix", "dovecot", "ftp", "gdm", "lightdm", "sddm",
+    "colord", "avahi", "pulse", "rtkit", "fwupd-refresh", "system daemon",
+}
+_ALLOWED_HUMAN_PAM_SERVICES = {"sshd", "sshd-session", "login"}
+_EXCLUDED_SESSION_TOOLS = {
+    "cron", "crond", "sudo", "sudo-i", "su", "su-l",
+    "systemd", "systemd-user", "runuser", "runuser-l",
+    "polkit", "polkit-1", "polkitd", "pkexec",
+}
 _SSH_ACCEPTED_CACHE = {}  # {(server_id, pid, username): (ip, method, ts_epoch)}
 _SSH_CACHE_LOCK = threading.Lock()
+
+
+def _is_human_login_identity(username: Optional[str], uid_str: Optional[str] = None) -> bool:
+    """Return True only for human accounts (excludes root, Linux service accounts, and UID < 1000)."""
+    uname = str(username or "").strip().strip('"').strip("'").lower()
+    if not uname or uname in _INVALID_USERNAMES or uname in _SYSTEM_SERVICE_USERS:
+        return False
+    if uname.startswith("attribution unknown"):
+        m_auid = re.search(r'auid\s+(\d+)', uname)
+        if m_auid:
+            n_auid = int(m_auid.group(1))
+            if n_auid < 1000 or n_auid >= 65534:
+                return False
+    u_num = str(uid_str or "").strip().strip('"').strip("'")
+    if u_num.isdigit():
+        n = int(u_num)
+        if n < 1000 or n >= 65534:
+            return False
+    return True
 
 
 def _db_ts_param(dt: Optional[datetime], is_sqlite: bool):
@@ -14165,20 +14200,20 @@ def _format_duration_human(seconds) -> Optional[str]:
     return " ".join(parts)
 
 
-def _resolve_audit_username(cur, server_id: int, raw_user: Optional[str] = None, auid: Optional[str] = None) -> Optional[str]:
-    """Resolve a human username via existing audit attribution or NSS; return 'attribution unknown (AUID n)' if unresolvable."""
+def _resolve_audit_username(cur, server_id: int, raw_user: Optional[str] = None, auid: Optional[str] = None, linked_ids: Optional[list] = None) -> Optional[str]:
+    """Resolve a human username via existing audit attribution or NSS; reject root/system accounts."""
     u_clean = str(raw_user or "").strip().strip('"').strip("'")
     auid_clean = str(auid or "").strip().strip('"').strip("'")
 
-    if u_clean.lower() == "root" and auid_clean in ("4294967295", "-1", "unset"):
+    target_auid = auid_clean or (u_clean if u_clean.isdigit() else "")
+    if u_clean.lower() in _SYSTEM_SERVICE_USERS:
+        return None
+    if target_auid and target_auid.isdigit() and (int(target_auid) < 1000 or int(target_auid) >= 65534):
         return None
 
     if u_clean and u_clean.lower() not in _INVALID_USERNAMES and not u_clean.isdigit():
-        if u_clean.lower().startswith("attribution unknown"):
-            return u_clean
-        return u_clean
+        return u_clean if _is_human_login_identity(u_clean, target_auid if target_auid.isdigit() else None) else None
 
-    target_auid = auid_clean or (u_clean if u_clean.isdigit() else "")
     if not target_auid or target_auid.lower() in _DAEMON_AUID_VALUES:
         return None
 
@@ -14186,15 +14221,15 @@ def _resolve_audit_username(cur, server_id: int, raw_user: Optional[str] = None,
     try:
         import pwd
         pw = pwd.getpwuid(int(target_auid))
-        if pw and pw.pw_name and pw.pw_name.lower() not in _INVALID_USERNAMES:
+        if pw and pw.pw_name and _is_human_login_identity(pw.pw_name, target_auid):
             return pw.pw_name
     except Exception:
         pass
 
     # 2. Check prior resolved audit sessions / raw_audit_events for this asset's linked IDs
     if cur is not None and server_id:
-        linked_ids = get_linked_server_ids(server_id) or [int(server_id)]
-        placeholders = ",".join(["%s"] * len(linked_ids))
+        eff_linked = [int(x) for x in (linked_ids or [int(server_id)])]
+        placeholders = ",".join(["%s"] * len(eff_linked))
         try:
             cur.execute(
                 f"""
@@ -14205,12 +14240,12 @@ def _resolve_audit_username(cur, server_id: int, raw_user: Optional[str] = None,
                   AND LOWER(username) <> 'unknown'
                 ORDER BY id DESC LIMIT 1;
                 """,
-                tuple(linked_ids + [target_auid, "attribution unknown%"]),
+                tuple(eff_linked + [target_auid, "attribution unknown%"]),
             )
             row = cur.fetchone()
             if row:
                 found = row.get("username") if isinstance(row, dict) else row[0]
-                if found and not str(found).isdigit():
+                if found and not str(found).isdigit() and _is_human_login_identity(str(found), target_auid):
                     return str(found)
         except Exception:
             pass
@@ -14223,17 +14258,18 @@ def _resolve_audit_username(cur, server_id: int, raw_user: Optional[str] = None,
                   AND LOWER(login_user) NOT IN ('unknown', 'attribution unverified', 'system daemon')
                 ORDER BY id DESC LIMIT 1;
                 """,
-                tuple(linked_ids + [target_auid]),
+                tuple(eff_linked + [target_auid]),
             )
             row = cur.fetchone()
             if row:
                 found = row.get("login_user") if isinstance(row, dict) else row[0]
-                if found and not str(found).isdigit():
+                if found and not str(found).isdigit() and _is_human_login_identity(str(found), target_auid):
                     return str(found)
         except Exception:
             pass
 
-    return f"attribution unknown (AUID {target_auid})"
+    fallback_name = f"attribution unknown (AUID {target_auid})"
+    return fallback_name if _is_human_login_identity(fallback_name, target_auid) else None
 
 
 def _parse_audit_event_ts(epoch_val, fallback_dt: Optional[datetime] = None) -> datetime:
@@ -14274,14 +14310,30 @@ def _extract_session_signal_from_audit_event(ev: dict, fallback_dt: Optional[dat
     terminal = terminal_m.group(1) if terminal_m else str(ev.get("terminal") or "")
     exe_m = re.search(r'\bexe="?([^"\s]+)"?', raw_line)
     exe_val = str(ev.get("exe") or (exe_m.group(1) if exe_m else ""))
-    if terminal.lower() == "cron" or "cron" in exe_val.lower():
+    term_low = terminal.strip().lower()
+    exe_base = os.path.basename(exe_val.strip().strip('"').lower()) if exe_val else ""
+    if term_low in _EXCLUDED_SESSION_TOOLS or exe_base in _EXCLUDED_SESSION_TOOLS:
+        return None
+    if any(tok in term_low for tok in ("cron", "sudo", "systemd", "runuser", "polkit", "pkexec")):
+        return None
+    if any(tok in exe_base for tok in ("cron", "sudo", "systemd", "runuser", "polkit", "pkexec")):
         return None
 
     auid_m = re.search(r'\bauid=(\S+)', raw_line)
     auid_val = str(ev.get("auid") or (auid_m.group(1) if auid_m else "")).strip()
     acct_m = re.search(r'\bacct="?([^"\s]+)"?', raw_line)
     acct_val = str(ev.get("acct") or ev.get("username") or ev.get("login_user") or (acct_m.group(1) if acct_m else "")).strip()
-    if auid_val.lower() in _DAEMON_AUID_VALUES and (not acct_val or acct_val.lower() == "root"):
+    eff_val = str(ev.get("effective_user") or "").strip()
+
+    if acct_val and acct_val.lower() in _SYSTEM_SERVICE_USERS:
+        return None
+    if not acct_val and eff_val and eff_val.lower() in _SYSTEM_SERVICE_USERS:
+        return None
+    if auid_val.lower() in _DAEMON_AUID_VALUES and (not acct_val or not _is_human_login_identity(acct_val)):
+        return None
+    if auid_val.isdigit() and (int(auid_val) < 1000 or int(auid_val) >= 65534):
+        return None
+    if acct_val and not _is_human_login_identity(acct_val, auid_val if auid_val.isdigit() else None):
         return None
 
     ses_m = re.search(r'\bses=(\d+)', raw_line)
@@ -14312,64 +14364,81 @@ def _extract_session_signal_from_audit_event(ev: dict, fallback_dt: Optional[dat
     }
 
 
-def _extract_session_signal_from_log_line(server_id: int, line_str: str, fallback_dt: Optional[datetime] = None) -> Optional[dict]:
-    """Parse real PAM/SSH session open/close log lines into deterministic session signals."""
+def _extract_session_signal_from_log_line(
+    server_id: int,
+    line_str: str,
+    fallback_dt: Optional[datetime] = None,
+    linked_ids: Optional[list] = None,
+) -> Optional[dict]:
+    """Parse real human interactive PAM/SSH login and logout lines (excludes sudo, su, systemd-user, cron, root)."""
     if not line_str:
         return None
     txt = str(line_str).strip()
     low = txt.lower()
-    if "cron:session" in low or "cron[" in low:
+    if any(tok in low for tok in ("cron:session", "cron[", "sudo:", "systemd-user", "pam_unix(su:", "pam_unix(su-l:", "runuser:")):
         return None
 
     ts = fallback_dt or datetime.now(timezone.utc)
+    syslog_hint = None
     m_iso = re.match(r'^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)', txt)
     if m_iso:
         parsed_iso = _parse_db_dt(m_iso.group(1))
         if parsed_iso:
             ts = parsed_iso
+    else:
+        m_sys = re.match(r'^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\b', txt)
+        if m_sys:
+            syslog_hint = " ".join(m_sys.group(1).split())
 
-    # Cache Accepted SSH metadata (method + source IP) keyed by PID & username
+    cache_sids = [int(x) for x in (linked_ids or [int(server_id)])]
+
+    # Cache Accepted SSH metadata (method + source IP) keyed by linked server cluster, PID & username
     m_acc = re.search(
-        r'sshd(?:-session)?\[(\d+)\]:\s+Accepted\s+(publickey|password|keyboard-interactive(?:/pam)?)\s+for\s+(?:invalid user\s+)?([a-zA-Z0-9_\.\-]+)\s+from\s+([\da-fA-F\.:]+)',
+        r'sshd(?:-session)?\[(\d+)\]:\s+Accepted\s+(publickey|password|keyboard-interactive(?:/pam)?)\s+for\s+([a-zA-Z0-9_\.\-]+)\s+from\s+([\da-fA-F\.:]+)',
         txt,
         re.IGNORECASE,
     )
     if m_acc:
         pid, method, user, ip = m_acc.group(1), m_acc.group(2), m_acc.group(3), m_acc.group(4)
+        if not _is_human_login_identity(user):
+            return None
         with _SSH_CACHE_LOCK:
             if len(_SSH_ACCEPTED_CACHE) > 5000:
                 _SSH_ACCEPTED_CACHE.clear()
-            _SSH_ACCEPTED_CACHE[(int(server_id), pid, user.lower())] = (ip, f"sshd/{method.lower()}", ts.timestamp())
+            for sid_k in cache_sids:
+                _SSH_ACCEPTED_CACHE[(sid_k, pid, user.lower())] = (ip, f"sshd/{method.lower()}", ts.timestamp())
         return None
 
     m_open = re.search(
-        r'(?:(\w+)\[(\d+)\]:\s+)?pam_unix\(([^:]+):session\):\s+session opened for user\s+([a-zA-Z0-9_\.\-]+)(?:\(uid=(\d+)\))?(?:\s+by\s+([a-zA-Z0-9_\.\-]*)\(uid=(\d+)\))?',
+        r'(?:([a-zA-Z0-9_\.\-]+)\[(\d+)\]:\s+)?pam_unix\(([^:]+):session\):\s+session opened for user\s+([a-zA-Z0-9_\.\-]+)(?:\(uid=(\d+)\))?(?:\s+by\s+([a-zA-Z0-9_\.\-]*)\(uid=(\d+)\))?',
         txt,
         re.IGNORECASE,
     )
     if m_open:
         proc = (m_open.group(1) or "").lower()
         pid = m_open.group(2)
-        svc = (m_open.group(3) or "pam").lower()
+        svc = (m_open.group(3) or "").lower().strip()
         target_user = m_open.group(4)
         target_uid = m_open.group(5)
-        by_user = m_open.group(6) or ""
         by_uid = m_open.group(7) or ""
-        if svc in ("cron", "crond"):
+        if svc not in _ALLOWED_HUMAN_PAM_SERVICES:
             return None
-        if svc == "systemd-user" and target_user == "root" and (not by_user or by_uid in ("0", "4294967295")):
+        if not _is_human_login_identity(target_user, target_uid):
             return None
-        human_user = by_user if (svc in ("sudo", "su", "su-l") and by_user and by_user != "root") else target_user
-        auid_val = by_uid if (by_uid and by_uid not in _DAEMON_AUID_VALUES and by_uid != "0") else (target_uid or "")
+        auid_val = target_uid if (target_uid and target_uid.isdigit() and 1000 <= int(target_uid) < 65534) else ""
+        if not auid_val and by_uid and by_uid.isdigit() and 1000 <= int(by_uid) < 65534:
+            auid_val = by_uid
         source_ip, auth_method = None, svc
         if pid:
             with _SSH_CACHE_LOCK:
-                cached = _SSH_ACCEPTED_CACHE.get((int(server_id), pid, target_user.lower()))
-                if cached:
-                    source_ip, auth_method, _ = cached
+                for sid_k in cache_sids:
+                    cached = _SSH_ACCEPTED_CACHE.get((sid_k, pid, target_user.lower()))
+                    if cached:
+                        source_ip, auth_method, _ = cached
+                        break
         return {
             "action": "open",
-            "raw_user": human_user,
+            "raw_user": target_user,
             "auid": auid_val or None,
             "effective_user": target_user,
             "audit_session_id": f"pid:{pid}" if pid else None,
@@ -14378,21 +14447,24 @@ def _extract_session_signal_from_log_line(server_id: int, line_str: str, fallbac
             "terminal": svc,
             "event_source": "pam_auth_log",
             "timestamp": ts,
+            "log_ts_hint": syslog_hint,
             "serial": None,
             "epoch": None,
             "raw_line": txt[:1500],
         }
 
     m_close = re.search(
-        r'(?:(\w+)\[(\d+)\]:\s+)?pam_unix\(([^:]+):session\):\s+session closed for user\s+([a-zA-Z0-9_\.\-]+)',
+        r'(?:([a-zA-Z0-9_\.\-]+)\[(\d+)\]:\s+)?pam_unix\(([^:]+):session\):\s+session closed for user\s+([a-zA-Z0-9_\.\-]+)',
         txt,
         re.IGNORECASE,
     )
     if m_close:
         pid = m_close.group(2)
-        svc = (m_close.group(3) or "pam").lower()
+        svc = (m_close.group(3) or "").lower().strip()
         target_user = m_close.group(4)
-        if svc in ("cron", "crond"):
+        if svc not in _ALLOWED_HUMAN_PAM_SERVICES:
+            return None
+        if not _is_human_login_identity(target_user):
             return None
         return {
             "action": "close",
@@ -14405,6 +14477,35 @@ def _extract_session_signal_from_log_line(server_id: int, line_str: str, fallbac
             "terminal": svc,
             "event_source": "pam_auth_log",
             "timestamp": ts,
+            "log_ts_hint": syslog_hint,
+            "serial": None,
+            "epoch": None,
+            "raw_line": txt[:1500],
+        }
+
+    # Explicit SSH logout/disconnect message for authenticated users (never matches invalid/authenticating pre-auth)
+    m_disc = re.search(
+        r'sshd(?:-session)?\[(\d+)\]:\s+Disconnected from user\s+([a-zA-Z0-9_\.\-]+)(?:\s+([\da-fA-F\.:]+))?',
+        txt,
+        re.IGNORECASE,
+    )
+    if m_disc:
+        pid = m_disc.group(1)
+        target_user = m_disc.group(2)
+        if not _is_human_login_identity(target_user):
+            return None
+        return {
+            "action": "close",
+            "raw_user": target_user,
+            "auid": None,
+            "effective_user": target_user,
+            "audit_session_id": f"pid:{pid}" if pid else None,
+            "source_ip": m_disc.group(3) or None,
+            "auth_method": "sshd",
+            "terminal": "sshd",
+            "event_source": "pam_auth_log",
+            "timestamp": ts,
+            "log_ts_hint": syslog_hint,
             "serial": None,
             "epoch": None,
             "raw_line": txt[:1500],
@@ -14412,43 +14513,99 @@ def _extract_session_signal_from_log_line(server_id: int, line_str: str, fallbac
     return None
 
 
-def _apply_session_signal(cur, is_sqlite: bool, server_id: int, sig: dict) -> int:
-    """Persist or close a single verified session open/close signal idempotently."""
-    username = _resolve_audit_username(cur, server_id, raw_user=sig.get("raw_user"), auid=sig.get("auid"))
-    if not username:
+def _apply_session_signal(cur, is_sqlite: bool, server_id: int, sig: dict, linked_ids: Optional[list] = None) -> int:
+    """Persist or close a verified human session open/close signal idempotently across linked server aliases."""
+    eff_linked = [int(x) for x in (linked_ids or [int(server_id)])]
+    username = _resolve_audit_username(
+        cur, server_id, raw_user=sig.get("raw_user"), auid=sig.get("auid"), linked_ids=eff_linked
+    )
+    if not username or not _is_human_login_identity(username, sig.get("auid")):
         return 0
 
+    ph = ",".join(["%s"] * len(eff_linked))
     ev_ts = _parse_db_dt(sig.get("timestamp")) or datetime.now(timezone.utc)
     ses_id = sig.get("audit_session_id")
     serial = sig.get("serial")
     epoch = sig.get("epoch")
 
+    def _enrich_row(row_id: int, cur_row: dict):
+        new_ip = sig.get("source_ip")
+        new_auth = sig.get("auth_method")
+        new_auid = sig.get("auid")
+        new_ses = ses_id if (ses_id and str(ses_id).isdigit() and not str(cur_row.get("audit_session_id") or "").isdigit()) else None
+        cur.execute(
+            """
+            UPDATE user_audit_sessions
+            SET source_ip = COALESCE(NULLIF(source_ip, ''), %s),
+                auth_method = COALESCE(NULLIF(auth_method, ''), %s),
+                auid = COALESCE(NULLIF(auid, ''), %s),
+                audit_session_id = COALESCE(%s, audit_session_id)
+            WHERE id = %s;
+            """,
+            (new_ip, new_auth, new_auid, new_ses, row_id),
+        )
+
     if sig.get("action") == "open":
         if serial and epoch:
             cur.execute(
-                "SELECT id FROM user_audit_sessions WHERE server_id = %s AND open_audit_serial = %s AND open_audit_epoch = %s LIMIT 1;",
-                (server_id, serial, epoch),
+                f"SELECT id, source_ip, auth_method, auid, audit_session_id FROM user_audit_sessions WHERE server_id IN ({ph}) AND open_audit_serial = %s AND open_audit_epoch = %s LIMIT 1;",
+                tuple(eff_linked + [serial, epoch]),
             )
-            if cur.fetchone():
+            ex_se = cur.fetchone()
+            if ex_se:
+                _enrich_row(ex_se["id"] if isinstance(ex_se, dict) else ex_se[0], dict(ex_se) if isinstance(ex_se, dict) else {})
                 return 0
 
         if ses_id:
             cur.execute(
-                "SELECT id, source_ip, auth_method FROM user_audit_sessions WHERE server_id = %s AND audit_session_id = %s AND logout_time IS NULL ORDER BY login_time DESC LIMIT 1;",
-                (server_id, ses_id),
+                f"""
+                SELECT id, source_ip, auth_method, auid, audit_session_id, username, login_time, logout_time
+                FROM user_audit_sessions
+                WHERE server_id IN ({ph}) AND audit_session_id = %s
+                ORDER BY login_time DESC LIMIT 5;
+                """,
+                tuple(eff_linked + [ses_id]),
             )
-            existing = cur.fetchone()
-            if existing:
-                ex_id = existing.get("id") if isinstance(existing, dict) else existing[0]
-                cur.execute(
-                    """
-                    UPDATE user_audit_sessions
-                    SET source_ip = COALESCE(NULLIF(source_ip, ''), %s),
-                        auth_method = COALESCE(NULLIF(auth_method, ''), %s)
-                    WHERE id = %s;
-                    """,
-                    (sig.get("source_ip"), sig.get("auth_method"), ex_id),
-                )
+            for row in (cur.fetchall() or []):
+                r = dict(row)
+                r_login = _parse_db_dt(r.get("login_time"))
+                same_user = str(r.get("username") or "").lower() == username.lower()
+                if r.get("logout_time") is None or (same_user and r_login and abs((r_login - ev_ts).total_seconds()) <= 120.0):
+                    _enrich_row(r["id"], r)
+                    return 0
+
+        # Deduplicate simultaneous twin log/auditd opens for the same user (e.g. auth.log + syslog + auditd within 15s)
+        win_lo = _db_ts_param(ev_ts - timedelta(seconds=20), is_sqlite)
+        win_hi = _db_ts_param(ev_ts + timedelta(seconds=20), is_sqlite)
+        cur.execute(
+            f"""
+            SELECT id, audit_session_id, source_ip, auth_method, auid, login_time, raw_open_event
+            FROM user_audit_sessions
+            WHERE server_id IN ({ph})
+              AND LOWER(username) = LOWER(%s)
+              AND login_time >= %s
+              AND login_time <= %s
+            ORDER BY login_time DESC LIMIT 10;
+            """,
+            tuple(eff_linked + [username, win_lo, win_hi]),
+        )
+        hint_norm = sig.get("log_ts_hint")
+        for row in (cur.fetchall() or []):
+            r = dict(row)
+            r_login = _parse_db_dt(r.get("login_time"))
+            dt_diff = abs((r_login - ev_ts).total_seconds()) if r_login else 999.0
+            ex_ses = str(r.get("audit_session_id") or "")
+            ex_raw_norm = " ".join(str(r.get("raw_open_event") or "")[:40].split())
+            same_syslog_sec = bool(hint_norm and hint_norm in ex_raw_norm)
+            two_distinct_numeric_ses = bool(ses_id and ex_ses and str(ses_id).isdigit() and ex_ses.isdigit() and str(ses_id) != ex_ses)
+            two_distinct_pid_ips = bool(
+                ses_id and ex_ses and str(ses_id).startswith("pid:") and ex_ses.startswith("pid:")
+                and str(ses_id) != ex_ses
+                and sig.get("source_ip") and r.get("source_ip")
+                and sig.get("source_ip") != r.get("source_ip")
+            )
+            if same_syslog_sec or (dt_diff <= 15.0 and not two_distinct_numeric_ses and not two_distinct_pid_ips):
+                _enrich_row(r["id"], r)
                 return 0
 
         cur.execute(
@@ -14461,7 +14618,7 @@ def _apply_session_signal(cur, is_sqlite: bool, server_id: int, sig: dict) -> in
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, 'online', %s, %s, %s, NOW());
             """,
             (
-                server_id,
+                int(server_id),
                 username[:128],
                 (sig.get("auid") or None),
                 (sig.get("effective_user") or None),
@@ -14479,62 +14636,109 @@ def _apply_session_signal(cur, is_sqlite: bool, server_id: int, sig: dict) -> in
         return 1
 
     if sig.get("action") == "close":
-        open_row = None
+        ev_upper = _db_ts_param(ev_ts + timedelta(seconds=10), is_sqlite)
+        to_close = []
         if ses_id:
             cur.execute(
-                """
+                f"""
                 SELECT id, login_time FROM user_audit_sessions
-                WHERE server_id = %s AND audit_session_id = %s AND logout_time IS NULL
-                ORDER BY login_time DESC LIMIT 1;
+                WHERE server_id IN ({ph}) AND audit_session_id = %s
+                  AND logout_time IS NULL AND login_time <= %s
+                ORDER BY login_time DESC;
                 """,
-                (server_id, ses_id),
+                tuple(eff_linked + [ses_id, ev_upper]),
             )
-            open_row = cur.fetchone()
-        if not open_row:
+            to_close = [dict(r) for r in (cur.fetchall() or [])]
+            if not to_close:
+                # If this exact session ID already closed nearby, do not accidentally close another terminal
+                cur.execute(
+                    f"""
+                    SELECT id, logout_time FROM user_audit_sessions
+                    WHERE server_id IN ({ph}) AND audit_session_id = %s AND logout_time IS NOT NULL
+                    ORDER BY logout_time DESC LIMIT 1;
+                    """,
+                    tuple(eff_linked + [ses_id]),
+                )
+                alr = cur.fetchone()
+                if alr:
+                    alr_dt = _parse_db_dt(alr.get("logout_time") if isinstance(alr, dict) else alr[1])
+                    if alr_dt and abs((alr_dt - ev_ts).total_seconds()) <= 120.0:
+                        return 0
+
+        if not to_close:
+            # Companion close lines (e.g. Disconnected right alongside session closed): skip if user closed within 5s
             cur.execute(
-                """
-                SELECT id, login_time FROM user_audit_sessions
-                WHERE server_id = %s AND LOWER(username) = LOWER(%s) AND logout_time IS NULL
-                ORDER BY login_time DESC LIMIT 1;
+                f"""
+                SELECT id, logout_time FROM user_audit_sessions
+                WHERE server_id IN ({ph}) AND LOWER(username) = LOWER(%s) AND logout_time IS NOT NULL
+                ORDER BY logout_time DESC LIMIT 1;
                 """,
-                (server_id, username),
+                tuple(eff_linked + [username]),
             )
-            open_row = cur.fetchone()
-        if not open_row:
+            recent_c = cur.fetchone()
+            if recent_c:
+                rc_dt = _parse_db_dt(recent_c.get("logout_time") if isinstance(recent_c, dict) else recent_c[1])
+                if rc_dt and abs((rc_dt - ev_ts).total_seconds()) <= 5.0:
+                    return 0
+
+            cur.execute(
+                f"""
+                SELECT id, login_time, audit_session_id FROM user_audit_sessions
+                WHERE server_id IN ({ph}) AND LOWER(username) = LOWER(%s)
+                  AND logout_time IS NULL AND login_time <= %s
+                ORDER BY login_time DESC LIMIT 10;
+                """,
+                tuple(eff_linked + [username, ev_upper]),
+            )
+            cand_rows = [dict(r) for r in (cur.fetchall() or [])]
+            if cand_rows:
+                anchor = cand_rows[0]
+                anchor_dt = _parse_db_dt(anchor.get("login_time"))
+                to_close.append(anchor)
+                # Close any duplicate open rows created within 15s of the exact same login burst
+                for extra in cand_rows[1:]:
+                    ex_dt = _parse_db_dt(extra.get("login_time"))
+                    if anchor_dt and ex_dt and abs((anchor_dt - ex_dt).total_seconds()) <= 15.0:
+                        to_close.append(extra)
+
+        if not to_close:
             return 0
 
-        open_id = open_row.get("id") if isinstance(open_row, dict) else open_row[0]
-        raw_login = open_row.get("login_time") if isinstance(open_row, dict) else open_row[1]
-        login_dt = _parse_db_dt(raw_login) or ev_ts
-        dur_sec = max(0, int((ev_ts - login_dt).total_seconds()))
-        cur.execute(
-            """
-            UPDATE user_audit_sessions
-            SET logout_time = %s,
-                duration_seconds = %s,
-                status = 'offline',
-                close_audit_serial = %s,
-                close_audit_epoch = %s,
-                raw_close_event = %s
-            WHERE id = %s;
-            """,
-            (
-                _db_ts_param(ev_ts, is_sqlite),
-                dur_sec,
-                serial,
-                epoch,
-                sig.get("raw_line"),
-                open_id,
-            ),
-        )
-        return 1
+        closed_count = 0
+        for row in to_close:
+            open_id = row["id"]
+            login_dt = _parse_db_dt(row.get("login_time")) or ev_ts
+            dur_sec = max(0, int((ev_ts - login_dt).total_seconds()))
+            cur.execute(
+                """
+                UPDATE user_audit_sessions
+                SET logout_time = %s,
+                    duration_seconds = %s,
+                    status = 'offline',
+                    close_audit_serial = %s,
+                    close_audit_epoch = %s,
+                    raw_close_event = %s
+                WHERE id = %s AND logout_time IS NULL;
+                """,
+                (
+                    _db_ts_param(ev_ts, is_sqlite),
+                    dur_sec,
+                    serial,
+                    epoch,
+                    sig.get("raw_line"),
+                    open_id,
+                ),
+            )
+            closed_count += 1
+        return closed_count
     return 0
 
 
 def record_user_audit_sessions(server_id: int, audit_events: list = None, log_lines: list = None) -> int:
-    """Record real OS session open/close events from auditd and PAM auth logs for a server."""
+    """Record real OS human session open/close events from auditd and PAM auth logs for a server."""
     if not server_id or (not audit_events and not log_lines):
         return 0
+    linked_ids = get_linked_server_ids(server_id) or [int(server_id)]
     signals = []
     for ev in (audit_events or []):
         sig = _extract_session_signal_from_audit_event(ev)
@@ -14542,7 +14746,7 @@ def record_user_audit_sessions(server_id: int, audit_events: list = None, log_li
             signals.append(sig)
     for item in (log_lines or []):
         line_txt = item.get("line", "") if isinstance(item, dict) else str(item or "")
-        sig = _extract_session_signal_from_log_line(server_id, line_txt)
+        sig = _extract_session_signal_from_log_line(server_id, line_txt, linked_ids=linked_ids)
         if sig:
             signals.append(sig)
     if not signals:
@@ -14557,7 +14761,7 @@ def record_user_audit_sessions(server_id: int, audit_events: list = None, log_li
         with conn.cursor() as cur:
             is_sqlite = _is_sqlite_cursor(cur)
             for sig in signals:
-                changed += _apply_session_signal(cur, is_sqlite, int(server_id), sig)
+                changed += _apply_session_signal(cur, is_sqlite, int(server_id), sig, linked_ids=linked_ids)
             if hasattr(conn, "commit"):
                 conn.commit()
         return changed
@@ -14568,8 +14772,8 @@ def record_user_audit_sessions(server_id: int, audit_events: list = None, log_li
         conn.close()
 
 
-def backfill_user_audit_sessions_from_existing(limit_rows: int = 5000, conn=None, cur=None) -> int:
-    """Populate user_audit_sessions once from existing raw_audit_events and PAM pushed_logs without fabricating close times."""
+def backfill_user_audit_sessions_from_existing(limit_rows: int = 50000, conn=None, cur=None) -> int:
+    """Backfill recent human sessions from raw_audit_events, pushed_logs, and logs_eviction_queue in chronological order."""
     owns_conn = conn is None
     if owns_conn:
         conn = get_db_connection()
@@ -14579,51 +14783,85 @@ def backfill_user_audit_sessions_from_existing(limit_rows: int = 5000, conn=None
     try:
         active_cur = cur if cur is not None else conn.cursor()
         is_sqlite = _is_sqlite_cursor(active_cur)
+        cutoff_param = _db_ts_param(datetime.now(timezone.utc) - timedelta(days=90), is_sqlite)
+
+        audit_rows = []
         try:
             active_cur.execute(
                 """
-                SELECT server_id, audit_serial, audit_epoch, audit_key, auid, login_user, effective_user, exe, raw_payload, created_at
+                SELECT id, server_id, audit_serial, audit_epoch, audit_key, auid, login_user, effective_user, exe, raw_payload, created_at
                 FROM raw_audit_events
                 WHERE raw_payload IS NOT NULL
+                  AND created_at >= %s
                   AND (raw_payload LIKE %s OR raw_payload LIKE %s
                        OR raw_payload LIKE %s OR raw_payload LIKE %s
                        OR raw_payload LIKE %s OR raw_payload LIKE %s)
-                ORDER BY created_at ASC, id ASC
+                ORDER BY created_at DESC, id DESC
                 LIMIT %s;
                 """,
-                ("%USER_START%", "%USER_END%", "%USER_LOGIN%", "%USER_LOGOUT%", "%PAM:session_open%", "%PAM:session_close%", int(limit_rows)),
+                (cutoff_param, "%USER_START%", "%USER_END%", "%USER_LOGIN%", "%USER_LOGOUT%", "%PAM:session_open%", "%PAM:session_close%", int(limit_rows)),
             )
-            for row in (active_cur.fetchall() or []):
-                r = dict(row)
-                if not r.get("server_id"):
-                    continue
-                sig = _extract_session_signal_from_audit_event(r, fallback_dt=_parse_db_dt(r.get("created_at")))
-                if sig:
-                    changed += _apply_session_signal(active_cur, is_sqlite, int(r["server_id"]), sig)
+            audit_rows = [dict(r) for r in (active_cur.fetchall() or [])]
         except Exception as ex_raw_bf:
             logger.debug(f"Backfill raw_audit_events note: {ex_raw_bf}")
 
-        try:
-            active_cur.execute(
-                """
-                SELECT server_id, message, created_at
-                FROM pushed_logs
-                WHERE message IS NOT NULL
-                  AND (message LIKE %s OR message LIKE %s OR message LIKE %s)
-                ORDER BY created_at ASC, id ASC
-                LIMIT %s;
-                """,
-                ("%Accepted %from %", "%session opened for user %", "%session closed for user %", int(limit_rows)),
-            )
-            for row in (active_cur.fetchall() or []):
-                r = dict(row)
-                if not r.get("server_id"):
-                    continue
-                sig = _extract_session_signal_from_log_line(int(r["server_id"]), r.get("message", ""), fallback_dt=_parse_db_dt(r.get("created_at")))
-                if sig:
-                    changed += _apply_session_signal(active_cur, is_sqlite, int(r["server_id"]), sig)
-        except Exception as ex_pl_bf:
-            logger.debug(f"Backfill pushed_logs note: {ex_pl_bf}")
+        log_rows = []
+        for tbl in ("logs_eviction_queue", "pushed_logs"):
+            try:
+                active_cur.execute(
+                    f"""
+                    SELECT id, server_id, message, created_at
+                    FROM {tbl}
+                    WHERE message IS NOT NULL
+                      AND created_at >= %s
+                      AND (message LIKE %s OR message LIKE %s OR message LIKE %s OR message LIKE %s)
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT %s;
+                    """,
+                    (cutoff_param, "%Accepted %from %", "%session opened for user %", "%session closed for user %", "%Disconnected from user %", int(limit_rows)),
+                )
+                for row in (active_cur.fetchall() or []):
+                    r = dict(row)
+                    r["_src_tbl"] = tbl
+                    log_rows.append(r)
+            except Exception as ex_pl_bf:
+                logger.debug(f"Backfill {tbl} note: {ex_pl_bf}")
+
+        # Resolve linked server ID clusters before replaying writes
+        sid_set = {int(r["server_id"]) for r in (audit_rows + log_rows) if r.get("server_id")}
+        linked_map = {}
+        for sid in sid_set:
+            linked_map[sid] = get_linked_server_ids(sid) or [sid]
+
+        # Build unified chronologically sorted stream (epoch/timestamp ascending, then id ascending)
+        timeline = []
+        for r in audit_rows:
+            if not r.get("server_id"):
+                continue
+            ts = _parse_audit_event_ts(r.get("audit_epoch"), fallback_dt=_parse_db_dt(r.get("created_at")))
+            timeline.append((ts, 1, int(r.get("id") or 0), "audit", r))
+
+        for r in log_rows:
+            if not r.get("server_id"):
+                continue
+            msg = r.get("message", "")
+            ts = _parse_db_dt(r.get("created_at")) or datetime.now(timezone.utc)
+            m_iso = re.match(r'^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)', str(msg).strip())
+            if m_iso:
+                ts = _parse_db_dt(m_iso.group(1)) or ts
+            tbl_ord = 0 if r.get("_src_tbl") == "logs_eviction_queue" else 1
+            timeline.append((ts, tbl_ord, int(r.get("id") or 0), "log", r))
+
+        timeline.sort(key=lambda item: (item[0], item[1], item[2]))
+        for ts, _, _, kind, r in timeline:
+            sid = int(r["server_id"])
+            lids = linked_map.get(sid) or [sid]
+            if kind == "audit":
+                sig = _extract_session_signal_from_audit_event(r, fallback_dt=ts)
+            else:
+                sig = _extract_session_signal_from_log_line(sid, r.get("message", ""), fallback_dt=ts, linked_ids=lids)
+            if sig:
+                changed += _apply_session_signal(active_cur, is_sqlite, sid, sig, linked_ids=lids)
 
         if cur is None and hasattr(active_cur, "close"):
             try:
@@ -14739,7 +14977,8 @@ def get_server_user_audit(server_id: int, range_key: str = "3d", from_date: str 
         for row in rows:
             r = dict(row)
             uname = str(r.get("username") or "").strip()
-            if not uname:
+            term_low = str(r.get("terminal") or "").strip().lower()
+            if not _is_human_login_identity(uname, r.get("auid")) or term_low in _EXCLUDED_SESSION_TOOLS:
                 continue
             login_dt = _parse_db_dt(r.get("login_time"))
             logout_dt = _parse_db_dt(r.get("logout_time"))
@@ -14790,7 +15029,9 @@ def get_server_user_audit(server_id: int, range_key: str = "3d", from_date: str 
                     u_rec["summary_logout_time"] = sess_entry["logout_time"]
 
         users_out = []
+        total_human_sessions = 0
         for u in users_map.values():
+            total_human_sessions += len(u["sessions"])
             sort_ts = (
                 u["latest_login_dt"].timestamp() if (u["is_online"] and u["latest_login_dt"]) else
                 (u["latest_logout_dt"].timestamp() if u["latest_logout_dt"] else 0.0)
@@ -14820,7 +15061,7 @@ def get_server_user_audit(server_id: int, range_key: str = "3d", from_date: str 
             "end_time": end_dt.isoformat(),
             "total_users": len(users_out),
             "online_users": sum(1 for u in users_out if u["is_online"]),
-            "total_sessions": len(rows),
+            "total_sessions": total_human_sessions,
             "users": users_out,
         }
     except Exception as e:
@@ -14880,7 +15121,8 @@ def get_user_audit_report_users(project_id=None, server_id=None, allowed_project
                 """,
                 tuple(params),
             )
-            return [dict(r) for r in (cur.fetchall() or [])]
+            rows = [dict(r) for r in (cur.fetchall() or [])]
+            return [r for r in rows if _is_human_login_identity(r.get("username"))]
     except Exception as e:
         logger.error(f"get_user_audit_report_users error: {e}")
         return []
@@ -14955,6 +15197,9 @@ def get_user_audit_report_data(
         groups_map = {}
         for row in raw_rows:
             r = dict(row)
+            term_low = str(r.get("terminal") or "").strip().lower()
+            if not _is_human_login_identity(r.get("username"), r.get("auid")) or term_low in _EXCLUDED_SESSION_TOOLS:
+                continue
             login_dt = _parse_db_dt(r.get("login_time"))
             logout_dt = _parse_db_dt(r.get("logout_time"))
             is_active = logout_dt is None

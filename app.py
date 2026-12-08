@@ -13016,6 +13016,10 @@ async def api_push_agent_logs(request: Request):
                 "logs": det_logs,
                 "log_lines": det_lines
             }
+            try:
+                await run_in_threadpool(db.record_user_audit_sessions, server_id, None, det_logs)
+            except Exception as ex_uas_log:
+                logger.debug(f"Pushed logs user audit session error: {ex_uas_log}")
             run_detection_engine(server_id, det_payload)
         except Exception as ex_det:
             logger.error(f"Error running detection engine on pushed logs: {ex_det}")
