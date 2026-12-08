@@ -17,997 +17,508 @@
   box-sizing: border-box;
 }
 
-/* ── BASE RESET FOR SPLIT LOGIN (higher specificity than theme.css loaded after extra_css) ── */
+/* ── RESET FOR CENTERED ENTERPRISE LOGIN ── */
 html,
 html body,
 html[data-theme="light"] body,
 html[data-theme="dark"] body {
-  overflow: hidden !important;
-  height: 100vh !important;
-  width: 100vw !important;
   margin: 0 !important;
   padding: 0 !important;
+  min-height: 100vh !important;
+  width: 100% !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
   font-family: 'Nunito Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif !important;
-  background: #ECE8DF !important;
-  color: var(--text) !important;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-}
-html[data-theme="dark"],
-html[data-theme="dark"] body {
-  background: #080E1B !important;
 }
 
 html body div.page-container {
   padding: 0 !important;
   margin: 0 !important;
-  height: 100vh !important;
-  width: 100vw !important;
+  min-height: 100vh !important;
+  width: 100% !important;
   max-width: none !important;
-  overflow: hidden !important;
 }
 
-/* ── FULL-BLEED SPLIT CONTAINER (Right Backdrop Runs Seamlessly Under Curved Left Panel) ── */
-.login-split {
+/* ── OUTER BACKDROP ── */
+.corp-login-shell {
+  min-height: 100vh;
+  width: 100%;
   display: flex;
-  width: 100vw;
-  height: 100vh;
-  overflow: hidden;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 20px;
   position: relative;
   background:
-    radial-gradient(circle at 86% 16%, rgba(11, 76, 224, 0.08), transparent 52%),
-    radial-gradient(circle at 58% 85%, rgba(11, 76, 224, 0.04), transparent 50%),
-    #ECE8DF;
-  transition: background 0.35s ease;
+    radial-gradient(circle at 12% 18%, rgba(191, 219, 254, 0.82) 0%, transparent 48%),
+    radial-gradient(circle at 88% 82%, rgba(191, 219, 254, 0.72) 0%, transparent 50%),
+    linear-gradient(145deg, #E8F1FC 0%, #F4F8FE 50%, #E3EEFC 100%);
+  transition: background 0.3s ease;
 }
-[data-theme="dark"] .login-split {
+[data-theme="dark"] .corp-login-shell {
   background:
-    radial-gradient(circle at 86% 16%, rgba(29, 99, 240, 0.16), transparent 52%),
-    radial-gradient(circle at 58% 85%, rgba(11, 76, 240, 0.08), transparent 50%),
-    #080E1B;
+    radial-gradient(circle at 14% 18%, rgba(29, 78, 216, 0.22) 0%, transparent 48%),
+    radial-gradient(circle at 86% 82%, rgba(11, 76, 224, 0.16) 0%, transparent 50%),
+    linear-gradient(145deg, #070D1B 0%, #0B1326 50%, #070D1B 100%);
 }
 
-/* ── LEFT SHOWCASE PANEL WITH CURVED S-WAVE EDGE (Static 112vw Compositor Layer) ── */
-.login-left-wrap {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 112vw;
-  height: 100vh;
-  z-index: 14;
-  transform: translate3d(-56vw, 0, 0);
-  will-change: transform;
-  pointer-events: auto;
-}
-
-.login-left {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  background: #020C36;
-  overflow: hidden;
-  color: #ffffff;
-  user-select: none;
-  clip-path: url(#waveEdgeClip);
-  -webkit-clip-path: url(#waveEdgeClip);
-  transition: background 0.35s ease;
-}
-[data-theme="dark"] .login-left {
-  background: #01061A;
-}
-
-.wave-rim-svg {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  z-index: 8;
-}
-
-#bg-soc-canvas {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 112vw;
-  height: 100vh;
-  pointer-events: none;
-  z-index: 1;
-}
-
-/* Pure-GPU Mover Layer Centering Brand Emblem Inside 112vw Showcase */
-.brand-stage-mover {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  z-index: 6;
-  transform: translate3d(26.8vw, -6px, 0);
-  will-change: transform;
-}
-
-/* Center Brand & Studio 3D SOC Vault Stage */
-.brand-center {
-  position: relative;
-  text-align: center;
-  width: 480px;
-  max-width: 92vw;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-
-.emblem-stage {
-  position: relative;
-  width: 236px;
-  height: 236px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 14px;
-  perspective: 960px;
-}
-
-#orb-canvas {
-  position: absolute;
-  inset: -44px;
-  width: 324px;
-  height: 324px;
-  pointer-events: none;
-}
-
-/* Precision Machined Azimuth Compass Ring */
-.azimuth-dial {
-  position: absolute;
-  width: 162px;
-  height: 162px;
-  pointer-events: none;
-  animation: spinSlow 28s linear infinite;
-  opacity: 0.72;
-}
-@keyframes spinSlow {
-  from { transform: rotate(0deg); }
-  to   { transform: rotate(360deg); }
-}
-
-/* Counter-rotating 3D Orbital Gyroscope Rings */
-.orbit-ring {
-  position: absolute;
-  border-radius: 50%;
-  pointer-events: none;
-  transform-style: preserve-3d;
-}
-.orbit-ring.o1 {
-  width: 192px;
-  height: 192px;
-  border: 1.5px solid rgba(191, 219, 254, 0.52);
-  border-top-color: #FFFFFF;
-  border-bottom-color: transparent;
-  box-shadow: 0 0 18px rgba(75, 142, 255, 0.25);
-  animation: gyroA 8.5s linear infinite;
-}
-.orbit-ring.o2 {
-  width: 214px;
-  height: 214px;
-  border: 1.2px dashed rgba(147, 197, 253, 0.34);
-  border-left-color: rgba(255, 255, 255, 0.72);
-  animation: gyroB 13s linear infinite;
-}
-@keyframes gyroA {
-  from { transform: rotateX(66deg) rotateY(-18deg) rotateZ(0deg); }
-  to   { transform: rotateX(66deg) rotateY(-18deg) rotateZ(360deg); }
-}
-@keyframes gyroB {
-  from { transform: rotateX(-58deg) rotateY(24deg) rotateZ(360deg); }
-  to   { transform: rotateX(-58deg) rotateY(24deg) rotateZ(0deg); }
-}
-
-/* Compact Fresnel Crystal Sphere Vault (Zero Expensive Backdrop Copy Stutter) */
-.glass-box {
-  position: relative;
-  width: 128px;
-  height: 128px;
-  border-radius: 50%;
-  background:
-    radial-gradient(circle at 34% 25%, rgba(255, 255, 255, 0.38) 0%, rgba(96, 165, 250, 0.26) 28%, rgba(7, 46, 158, 0.78) 68%, rgba(2, 10, 38, 0.94) 100%);
-  border: 1.5px solid rgba(219, 234, 254, 0.58);
-  box-shadow:
-    0 0 38px rgba(59, 130, 246, 0.48),
-    0 20px 44px rgba(1, 7, 28, 0.56),
-    inset 0 2px 10px rgba(255, 255, 255, 0.58),
-    inset 0 -12px 26px rgba(1, 8, 34, 0.72);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: visible;
-  transform-style: preserve-3d;
-  animation: stageEnter 0.85s cubic-bezier(0.16, 1, 0.3, 1) both;
-  transition: transform 0.52s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.55s ease, border-color 0.45s ease;
-}
-.glass-box::before {
-  content: '';
-  position: absolute;
-  inset: 5px;
-  border-radius: 50%;
-  border: 1.2px solid transparent;
-  border-top-color: rgba(255, 255, 255, 0.68);
-  border-left-color: rgba(191, 219, 254, 0.34);
-  transform: rotate(-18deg);
-  pointer-events: none;
-}
-.emblem-stage.auth-focus .glass-box {
-  box-shadow:
-    0 0 54px rgba(96, 165, 250, 0.75),
-    0 24px 52px rgba(1, 7, 28, 0.64),
-    inset 0 2px 12px rgba(255, 255, 255, 0.65),
-    inset 0 -12px 26px rgba(1, 8, 34, 0.72);
-}
-.emblem-stage.unlocked .glass-box {
-  animation: none;
-  border-color: rgba(186, 230, 253, 0.90);
-  box-shadow:
-    0 0 68px rgba(56, 189, 248, 0.82),
-    0 0 30px rgba(52, 211, 153, 0.32),
-    0 26px 56px rgba(1, 7, 28, 0.62),
-    inset 0 2px 14px rgba(255, 255, 255, 0.80),
-    inset 0 -12px 26px rgba(1, 8, 34, 0.64);
-  transform: scale(1.07);
-}
-.unlock-ring,
-.unlock-ring-2 {
-  position: absolute;
-  width: 128px;
-  height: 128px;
-  border-radius: 50%;
-  border: 2px solid rgba(186, 230, 253, 0.88);
-  box-shadow: 0 0 26px rgba(56, 189, 248, 0.65);
-  opacity: 0;
-  transform: scale(0.92);
-  pointer-events: none;
-}
-.unlock-ring-2 {
-  border-width: 1.2px;
-  border-color: rgba(110, 231, 183, 0.72);
-}
-.emblem-stage.unlocked .unlock-ring {
-  animation: unlockShockwave 1.05s cubic-bezier(0.16, 1, 0.3, 1) 0.14s both;
-}
-.emblem-stage.unlocked .unlock-ring-2 {
-  animation: unlockShockwaveOuter 1.25s cubic-bezier(0.16, 1, 0.3, 1) 0.24s both;
-}
-@keyframes unlockShockwave {
-  0%   { opacity: 0.92; transform: scale(0.94); }
-  100% { opacity: 0; transform: scale(2.25); }
-}
-@keyframes unlockShockwaveOuter {
-  0%   { opacity: 0.72; transform: scale(0.96); }
-  100% { opacity: 0; transform: scale(2.65); }
-}
-@keyframes stageEnter {
-  0%   { opacity: 0; transform: scale(0.22) rotateY(-24deg); }
-  100% { opacity: 1; transform: scale(1) rotateY(0deg); }
-}
-
-/* True-3D Blender-Lit High-DPI Padlock Canvas Inside Fresnel Sphere */
-#lock-3d-canvas {
-  width: 148px;
-  height: 148px;
-  margin: -10px;
-  pointer-events: none;
-  display: block;
-}
-
-/* Stacked Copy Stage: Act 1 Brand -> Act 2 Open-Lock Active Session (Sequential) */
-.brand-copy-stage {
-  display: grid;
-  place-items: start center;
-  width: 100%;
-  margin-top: 2px;
-}
-.brand-idle,
-.brand-session {
-  grid-area: 1 / 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-}
-.brand-idle {
-  transition: opacity 0.34s ease 0.46s, transform 0.44s cubic-bezier(0.4, 0, 0.2, 1) 0.46s;
-}
-.login-split.auth-unlocking .brand-idle {
-  opacity: 0;
-  transform: translate3d(0, -14px, 0) scale(0.95);
-  pointer-events: none;
-}
-.brand-session {
-  opacity: 0;
-  transform: translate3d(0, 18px, 0) scale(0.95);
-  pointer-events: none;
-  padding-top: 4px;
-  transition:
-    opacity 0.54s cubic-bezier(0.16, 1, 0.3, 1),
-    transform 0.66s cubic-bezier(0.22, 1, 0.36, 1);
-}
-.login-split.auth-session-show .brand-session {
-  opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
-  pointer-events: auto;
-}
-
-/* Exact Image 3 Brand Block Below Emblem */
-.brand-title {
-  font-size: 64px;
-  font-weight: 800;
-  letter-spacing: -1px;
-  line-height: 1;
-  color: #ffffff;
-  text-shadow: 0 6px 22px rgba(2, 11, 44, 0.42);
-}
-.brand-title b {
-  color: #60A5FA;
-  font-weight: 900;
-}
-.brand-soc {
-  font-size: 25px;
-  font-weight: 700;
-  letter-spacing: 13px;
-  margin-top: 8px;
-  padding-left: 13px;
-  color: #ffffff;
-}
-.brand-by {
-  margin-top: 16px;
-  font-size: 11px;
-  letter-spacing: 4.2px;
-  color: rgba(255, 255, 255, 0.88);
-  font-weight: 600;
-  text-transform: uppercase;
-}
-
-/* ── RIGHT FORM AREA (~44% — Transparent So Parent Surface Touches Curve Edge Seamlessly) ── */
-.login-right {
-  margin-left: 56%;
-  width: 44%;
-  flex: 0 0 44%;
-  height: 100vh;
-  background: transparent;
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  padding: 20px 28px 20px 10px;
-}
-.login-split.auth-unlocking .login-right {
-  pointer-events: none;
-}
-.login-split.auth-unlocking .login-card {
-  animation: cardSlideExit 0.48s cubic-bezier(0.4, 0, 0.2, 1) forwards;
-  pointer-events: none;
-}
-@keyframes cardSlideExit {
-  0%   { opacity: 1; transform: translateX(0) scale(1); }
-  100% { opacity: 0; transform: translateX(58px) scale(0.95); }
-}
-.login-split.auth-unlocking .login-theme-toggle {
-  opacity: 0 !important;
-  transform: translateY(-10px) scale(0.9) !important;
-  pointer-events: none !important;
-  transition: opacity 0.30s ease, transform 0.30s ease !important;
-}
-
-/* Top Right Theme Toggle */
+/* ── TOP-RIGHT THEME TOGGLE ── */
 .login-theme-toggle {
-  position: absolute !important;
-  top: 28px !important;
-  right: 32px !important;
-  z-index: 25 !important;
-  background: var(--card) !important;
-  border: 1px solid var(--line) !important;
-  box-shadow: var(--shadow) !important;
-  color: var(--text) !important;
+  position: fixed !important;
+  top: 22px !important;
+  right: 26px !important;
+  z-index: 30 !important;
 }
 
-/* Mobile Brand Header (<900px only) */
-.mobile-brand {
-  display: none;
+/* ── CENTERED TWO-COLUMN ENTERPRISE CARD ── */
+.corp-card {
+  width: 100%;
+  max-width: 1000px;
+  min-height: 600px;
+  display: grid;
+  grid-template-columns: 1.04fr 0.96fr;
+  border-radius: 16px;
+  overflow: hidden;
+  background: #FFFFFF;
+  border: 1px solid rgba(203, 213, 225, 0.75);
+  box-shadow:
+    0 24px 60px rgba(15, 38, 92, 0.14),
+    0 4px 16px rgba(15, 38, 92, 0.06);
+}
+[data-theme="dark"] .corp-card {
+  background: #0F172A;
+  border-color: rgba(96, 165, 250, 0.20);
+  box-shadow:
+    0 28px 68px rgba(0, 0, 0, 0.58),
+    0 0 0 1px rgba(96, 165, 250, 0.08);
+}
+
+/* ── LEFT CORPORATE BRAND PANEL ── */
+.corp-left {
+  background:
+    radial-gradient(circle at 85% 15%, rgba(59, 130, 246, 0.24) 0%, transparent 52%),
+    linear-gradient(160deg, #074CA1 0%, #05418C 55%, #03316E 100%);
+  color: #FFFFFF;
+  padding: 40px 44px 32px;
+  display: flex;
   flex-direction: column;
-  align-items: center;
-  text-align: center;
-  margin-bottom: 20px;
-}
-.mobile-brand .brand-logo-box {
-  width: 72px;
-  height: 72px;
-  border-radius: 20px;
-  margin: 0 auto 10px;
-  background: linear-gradient(145deg, #04195E, #0B4CE0 60%, #1D63F0);
-  border: 1px solid rgba(147, 197, 253, 0.35);
-  box-shadow: 0 12px 28px rgba(11, 76, 224, 0.28);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.mobile-brand .mb-title {
-  font-size: 24px;
-  font-weight: 800;
-  color: var(--navy);
-  line-height: 1.1;
-}
-.mobile-brand .mb-title b { color: var(--g1); }
-.mobile-brand .mb-sub {
-  font-size: 9.5px;
-  letter-spacing: 2.6px;
-  color: var(--muted);
-  font-weight: 700;
-  margin-top: 4px;
-}
-
-/* ── COMPACT LUXURY FORM CARD ── */
-.login-card {
+  justify-content: space-between;
   position: relative;
-  width: 376px;
-  max-width: min(376px, calc(100vw - 32px));
-  box-sizing: border-box !important;
-  background: linear-gradient(180deg, #FFFFFF 0%, #FAF8F4 100%);
-  border-radius: 20px;
-  padding: 28px 30px 26px;
-  box-shadow:
-    0 20px 44px rgba(15, 23, 42, 0.09),
-    0 2px 8px rgba(15, 23, 42, 0.04),
-    inset 0 1px 0 #FFFFFF;
-  border: 1px solid rgba(190, 182, 168, 0.78);
-  z-index: 10;
-  transition: opacity 0.4s ease, transform 0.4s ease, background 0.35s ease, border-color 0.35s ease;
-  animation: cardReveal 0.8s cubic-bezier(0.16, 1, 0.3, 1) 0.08s both;
 }
-[data-theme="dark"] .login-card {
-  background: linear-gradient(180deg, #121C30 0%, #0D1526 100%);
-  border-color: rgba(96, 165, 250, 0.22);
-  box-shadow:
-    0 24px 52px rgba(0, 0, 0, 0.56),
-    inset 0 1px 0 rgba(147, 197, 253, 0.10);
+[data-theme="dark"] .corp-left {
+  background:
+    radial-gradient(circle at 85% 15%, rgba(59, 130, 246, 0.22) 0%, transparent 52%),
+    linear-gradient(160deg, #063D85 0%, #042E68 58%, #02204D 100%);
 }
 
-@keyframes cardReveal {
-  0%   { opacity: 0; transform: translateY(14px); }
-  100% { opacity: 1; transform: translateY(0); }
-}
-
-/* Card Header */
-.card-hd {
+.corp-left-head {
   display: flex;
   align-items: center;
-  gap: 13px;
-  margin-bottom: 20px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid #EAE5DC;
+  gap: 14px;
 }
-[data-theme="dark"] .card-hd {
-  border-bottom-color: rgba(75, 142, 255, 0.16);
-}
-.card-mini-logo {
+.corp-app-badge {
   width: 44px;
   height: 44px;
-  border-radius: 13px;
-  background: linear-gradient(145deg, #EDF3FF, #DAE6FE);
-  border: 1px solid rgba(11, 76, 224, 0.18);
-  box-shadow: 0 3px 8px rgba(11, 76, 224, 0.10);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.13);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  box-shadow: 0 4px 14px rgba(2, 16, 56, 0.22);
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
 }
-[data-theme="dark"] .card-mini-logo {
-  background: rgba(29, 99, 240, 0.20);
-  border-color: rgba(96, 165, 250, 0.34);
+.corp-app-name {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
 }
-.card-hd .t {
-  font-size: 19.5px;
+.corp-app-title {
+  font-size: 17px;
   font-weight: 800;
-  color: #0F172A;
-  line-height: 1.15;
+  color: #FFFFFF;
+  letter-spacing: -0.1px;
 }
-[data-theme="dark"] .card-hd .t { color: #FFFFFF; }
-.card-hd .t b { color: #0B4CE0; }
-[data-theme="dark"] .card-hd .t b { color: #60A5FA; }
-.card-hd .u {
+.corp-app-sub {
   font-size: 9px;
-  letter-spacing: 2.2px;
-  color: #526071;
-  margin-top: 3px;
   font-weight: 700;
+  letter-spacing: 1.7px;
   text-transform: uppercase;
-}
-[data-theme="dark"] .card-hd .u { color: #94A3B8; }
-
-/* Form Labels & Fields */
-.form-label {
-  display: block;
-  font-size: 12px;
-  font-weight: 700;
-  color: #1E293B;
-  margin-bottom: 6px;
-}
-[data-theme="dark"] .form-label { color: #CBD5E1; }
-
-.input-wrap {
-  height: 44px;
-  border-radius: 11px;
-  background: #FFFFFF;
-  border: 1.4px solid #D3CCBF;
-  display: flex;
-  align-items: center;
-  padding: 0 13px;
-  gap: 10px;
-  margin-bottom: 15px;
-  color: #1E293B;
-  font-size: 14px;
-  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.03);
-  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
-  position: relative;
-}
-[data-theme="dark"] .input-wrap {
-  background: #09101F;
-  border-color: #24324B;
-  color: #E2E8F0;
-}
-.input-wrap:focus-within {
-  border-color: #0B4CE0;
-  box-shadow: 0 0 0 3.5px rgba(11, 76, 224, 0.14);
-}
-[data-theme="dark"] .input-wrap:focus-within {
-  border-color: #4B8EFF;
-  box-shadow: 0 0 0 3.5px rgba(75, 142, 255, 0.20);
-}
-.input-wrap svg.input-icon {
-  flex: none;
-  stroke: #64748B;
-  width: 17px;
-  height: 17px;
-  transition: stroke 0.2s ease;
-}
-.input-wrap:focus-within svg.input-icon { stroke: #0B4CE0; }
-[data-theme="dark"] .input-wrap:focus-within svg.input-icon { stroke: #60A5FA; }
-
-#login-form .input-wrap input[type="text"],
-#login-form .input-wrap input[type="password"],
-.input-wrap input {
-  flex: 1;
-  min-width: 0 !important;
-  width: 100% !important;
-  height: 100% !important;
-  border: 0 !important;
-  border-width: 0 !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-  outline: none !important;
-  color: inherit !important;
-  font-family: inherit;
-  font-size: 13.5px;
-  font-weight: 500;
-  padding: 0 !important;
-  margin: 0 !important;
-  box-shadow: none !important;
-}
-.input-wrap input::placeholder {
-  color: #94A3B8;
-  opacity: 0.75;
-}
-.input-wrap input:-webkit-autofill,
-.input-wrap input:-webkit-autofill:focus {
-  -webkit-box-shadow: 0 0 0 1000px #FFFFFF inset !important;
-  -webkit-text-fill-color: #1E293B !important;
-}
-[data-theme="dark"] .input-wrap input:-webkit-autofill,
-[data-theme="dark"] .input-wrap input:-webkit-autofill:focus {
-  -webkit-box-shadow: 0 0 0 1000px #09101F inset !important;
-  -webkit-text-fill-color: #E2E8F0 !important;
+  color: rgba(219, 234, 254, 0.80);
+  margin-top: 2px;
 }
 
-/* Password Toggle Icon Button */
-.pw-toggle-btn {
-  background: none;
-  border: none;
-  cursor: pointer;
-  padding: 5px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 7px;
-  color: #64748B;
-  transition: color 0.2s ease;
+.corp-left-hero {
+  margin: auto 0;
+  padding: 28px 0;
 }
-.pw-toggle-btn:hover { color: #0B4CE0; }
-[data-theme="dark"] .pw-toggle-btn:hover { color: #60A5FA; }
-.pw-toggle-btn svg {
-  width: 17px;
-  height: 17px;
-  stroke: currentColor;
-}
-
-/* Remember Me & Forgot Password Row */
-.form-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin: 0 0 18px;
-  font-size: 12px;
-}
-.cb-label {
-  display: flex;
+.corp-eyebrow {
+  display: inline-flex;
   align-items: center;
   gap: 8px;
-  color: #475569;
-  cursor: pointer;
-  font-weight: 600;
-  user-select: none;
-}
-[data-theme="dark"] .cb-label { color: #94A3B8; }
-.cb-label .sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  border: 0;
-}
-.cb-box {
-  width: 16px;
-  height: 16px;
-  border-radius: 5px;
-  background: linear-gradient(135deg, #0738B8, #1D63F0);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: opacity 0.2s ease, transform 0.2s ease;
-}
-.cb-box svg { display: block; }
-.cb-label input:not(:checked) + .cb-box {
-  background: #FFFFFF;
-  border: 1.5px solid #D3CCBF;
-}
-[data-theme="dark"] .cb-label input:not(:checked) + .cb-box {
-  background: #09101F;
-  border-color: #24324B;
-}
-.cb-label input:not(:checked) + .cb-box svg { display: none; }
-
-.fg-link {
-  color: #0B4CE0;
-  font-weight: 700;
-  text-decoration: none;
-  cursor: pointer;
-}
-[data-theme="dark"] .fg-link { color: #60A5FA; }
-.fg-link:hover { text-decoration: underline; }
-
-/* Error Banner */
-.login-error-banner {
-  background: rgba(229, 72, 77, 0.12);
-  border: 1.5px solid var(--red);
-  color: var(--red);
-  font-size: 12px;
-  font-weight: 600;
-  padding: 9px 12px;
-  border-radius: 10px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 1.8px;
+  text-transform: uppercase;
+  color: rgba(219, 234, 254, 0.90);
   margin-bottom: 16px;
-  display: none;
-  animation: shake 0.35s ease;
 }
-@keyframes shake {
-  0%, 100% { transform: translateX(0); }
-  25% { transform: translateX(-6px); }
-  75% { transform: translateX(6px); }
-}
-
-/* Primary Access Button */
-.access-btn {
-  width: 100%;
-  height: 46px;
-  border: none;
-  border-radius: 11px;
-  background: linear-gradient(135deg, #0738B8 0%, #0B4CE0 52%, #1D63F0 100%);
-  color: #ffffff;
-  font-weight: 700;
-  font-size: 13.5px;
-  letter-spacing: 2.5px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  box-shadow:
-    0 12px 24px rgba(11, 76, 224, 0.28),
-    inset 0 1px 0 rgba(255, 255, 255, 0.28);
-  cursor: pointer;
-  transition: transform 0.2s ease, box-shadow 0.2s ease, opacity 0.2s ease;
-}
-.access-btn:hover {
-  transform: translateY(-1px);
-  box-shadow:
-    0 16px 32px rgba(11, 76, 224, 0.36),
-    inset 0 1px 0 rgba(255, 255, 255, 0.35);
-}
-.access-btn:active { transform: translateY(0); }
-.access-btn:disabled { opacity: 0.65; cursor: not-allowed; transform: none; }
-
-.access-spinner {
-  display: inline-block;
-  width: 18px;
-  height: 18px;
-  border: 2.5px solid rgba(255, 255, 255, 0.35);
-  border-top-color: #ffffff;
-  border-radius: 50%;
-  animation: spinBtn 0.8s linear infinite;
-}
-@keyframes spinBtn { to { transform: rotate(360deg); } }
-
-/* ── IN-STAGE SESSION ACTIVE COPY (Renders Directly Under Open 3D Padlock) ── */
-.ls-granted {
-  font-size: 12px;
-  font-weight: 800;
-  letter-spacing: 5.5px;
-  color: #93C5FD;
-  text-transform: uppercase;
-  margin-bottom: 10px;
-  text-shadow: 0 0 22px rgba(96, 165, 250, 0.72);
-}
-.ls-username {
-  font-size: 38px;
-  font-weight: 900;
-  color: #ffffff;
-  letter-spacing: 3px;
-  line-height: 1.1;
-  margin-bottom: 18px;
-  min-height: 42px;
-  text-shadow: 0 6px 26px rgba(1, 8, 34, 0.65);
-  opacity: 0;
-  filter: blur(8px);
-  transform: translate3d(0, 6px, 0) scale(0.96);
-  transition:
-    opacity 0.52s cubic-bezier(0.22, 1, 0.36, 1) 0.12s,
-    filter 0.58s cubic-bezier(0.22, 1, 0.36, 1) 0.12s,
-    letter-spacing 0.66s cubic-bezier(0.22, 1, 0.36, 1) 0.12s,
-    transform 0.58s cubic-bezier(0.22, 1, 0.36, 1) 0.12s;
-}
-.login-split.auth-session-show .ls-username {
-  opacity: 1;
-  filter: blur(0px);
-  letter-spacing: 3px;
-  transform: translate3d(0, 0, 0) scale(1);
-}
-.ls-statusbar {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  background: rgba(15, 48, 128, 0.46);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(147, 197, 253, 0.44);
-  border-radius: 9999px;
-  padding: 8px 20px;
-  box-shadow: 0 10px 28px rgba(1, 10, 42, 0.42);
-}
-.ls-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #34D399;
-  box-shadow: 0 0 12px rgba(52, 211, 153, 0.92);
-  animation: pulseActiveDot 1.35s ease-in-out infinite;
-}
-@keyframes pulseActiveDot {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50%      { transform: scale(1.3); opacity: 0.72; }
-}
-.ls-stxt {
-  font-size: 11px;
-  font-weight: 800;
-  color: #EFF6FF;
-  letter-spacing: 2.6px;
-  text-transform: uppercase;
-}
-
-/* ── RESPONSIVE RULES ── */
-@media (max-width: 1120px) {
-  .login-left-wrap { transform: translate3d(-59.5vw, 0, 0); }
-  .brand-stage-mover { transform: translate3d(28.0vw, -6px, 0); }
-  .login-right { margin-left: 52%; width: 48%; flex: 0 0 48%; }
-  .emblem-stage { width: 200px; height: 200px; }
-  .brand-title { font-size: 54px; }
-  .brand-soc { font-size: 21px; }
-}
-
-@media (max-width: 900px) {
-  html, body, .page-container {
-    overflow-x: hidden !important;
-    width: 100% !important;
-    max-width: 100vw !important;
-  }
-  .login-split {
-    flex-direction: column !important;
-    overflow-y: auto !important;
-    overflow-x: hidden !important;
-    width: 100% !important;
-    max-width: 100vw !important;
-    height: 100vh !important;
-  }
-  .login-left-wrap { display: none !important; }
-  .login-split.auth-unlocking .login-left-wrap {
-    display: block !important;
-    position: fixed !important;
-    inset: 0 !important;
-    width: 100vw !important;
-    max-width: 100vw !important;
-    transform: translate3d(0, 0, 0) !important;
-    z-index: 40 !important;
-    animation: mobileStageIn 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
-  }
-  .login-split.auth-unlocking .login-left {
-    clip-path: none !important;
-    -webkit-clip-path: none !important;
-  }
-  .login-split.auth-unlocking .brand-stage-mover {
-    transform: translate3d(0, -10px, 0) !important;
-  }
-  @keyframes mobileStageIn {
-    from { opacity: 0; }
-    to   { opacity: 1; }
-  }
-  .login-right {
-    margin-left: 0 !important;
-    flex: none !important;
-    width: 100% !important;
-    max-width: 100vw !important;
-    min-height: 100vh !important;
-    height: auto !important;
-    padding: 36px 16px !important;
-    overflow-y: auto !important;
-    overflow-x: hidden !important;
-    display: flex !important;
-    flex-direction: column !important;
-    align-items: center !important;
-    justify-content: center !important;
-  }
-  .login-card {
-    width: 100% !important;
-    max-width: 376px !important;
-    padding: 26px 24px 24px !important;
-    margin: 0 auto !important;
-  }
-  .card-hd { display: none !important; }
-  .mobile-brand { display: flex !important; }
-  .right-corner-brand {
-    position: relative !important;
-    right: auto !important;
-    bottom: auto !important;
-    margin-top: 22px !important;
-  }
-}
-
-/* ── BOTTOM-LEFT SUBTLE SOC TAGLINE & BOTTOM-RIGHT BCITS 25 YEARS BADGE ── */
-.left-corner-note {
-  position: absolute;
-  left: calc(56vw + 30px);
-  bottom: 24px;
-  z-index: 6;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.4px;
-  color: rgba(219, 234, 254, 0.72);
-  pointer-events: none;
-  transition: opacity 0.25s ease;
-}
-.left-corner-note .lcn-dot {
+.corp-eyebrow-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #60A5FA;
-  box-shadow: 0 0 8px rgba(96, 165, 250, 0.85);
+  background: #38BDF8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.85);
 }
-.login-split.auth-unlocking .left-corner-note,
-.login-split.auth-unlocking .right-corner-brand {
-  opacity: 0;
+.corp-hero-title {
+  margin: 0 0 18px;
+  font-size: 35px;
+  font-weight: 800;
+  line-height: 1.15;
+  letter-spacing: -0.6px;
+  color: #FFFFFF;
+}
+.corp-hero-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: rgba(226, 238, 255, 0.85);
+  max-width: 390px;
+  font-weight: 500;
 }
 
-.right-corner-brand {
-  position: absolute;
-  right: 32px;
-  bottom: 22px;
-  z-index: 6;
+.corp-left-foot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 1.6px;
+  text-transform: uppercase;
+  color: rgba(219, 234, 254, 0.74);
+}
+.corp-foot-line {
+  width: 24px;
+  height: 1px;
+  background: rgba(219, 234, 254, 0.36);
+}
+
+/* ── RIGHT SIGN-IN PANEL ── */
+.corp-right {
+  background: #FFFFFF;
+  padding: 40px 46px 32px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+[data-theme="dark"] .corp-right {
+  background: #0F172A;
+}
+
+.corp-right-main {
+  margin: auto 0;
+}
+.corp-right-logo {
+  margin-bottom: 24px;
+}
+.bcits-badge {
   display: inline-flex;
   align-items: center;
-  gap: 11px;
-  user-select: none;
-  pointer-events: none;
-  opacity: 0.92;
-  transition: opacity 0.25s ease;
+  gap: 10px;
+  padding: 0;
+  background: transparent;
 }
-.rcb-years {
+.bcits-25-col {
   display: flex;
   flex-direction: column;
   align-items: center;
   line-height: 1;
 }
-.rcb-25 {
-  font-size: 22px;
-  font-weight: 900;
-  letter-spacing: -0.6px;
-  line-height: 0.92;
-  background: linear-gradient(145deg, #B87B0E 0%, #9E6608 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-[data-theme="dark"] .rcb-25 {
-  background: linear-gradient(145deg, #F8D97C 0%, #D99B26 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-.rcb-ylbl {
-  font-size: 7.5px;
+.bcits-25-num {
+  font-size: 23px;
   font-weight: 800;
-  letter-spacing: 2.2px;
+  letter-spacing: -1px;
+  line-height: 0.92;
+  background: linear-gradient(180deg, #DFB349 0%, #B8861B 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+[data-theme="dark"] .bcits-25-num {
+  background: linear-gradient(180deg, #F6D277 0%, #D49A2A 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.bcits-25-yrs {
+  font-size: 6.5px;
+  font-weight: 800;
+  letter-spacing: 2px;
+  color: #B4821A;
   margin-top: 2px;
-  color: #9A670A;
-  text-transform: uppercase;
 }
-[data-theme="dark"] .rcb-ylbl {
-  color: rgba(235, 191, 96, 0.85);
-}
-.rcb-div {
+[data-theme="dark"] .bcits-25-yrs { color: rgba(235, 191, 96, 0.88); }
+.bcits-vbar {
   width: 1px;
-  height: 27px;
-  background: rgba(17, 24, 39, 0.16);
+  height: 28px;
+  background: #D8DEE9;
 }
-[data-theme="dark"] .rcb-div {
-  background: rgba(148, 163, 184, 0.24);
-}
-.rcb-bcits {
+[data-theme="dark"] .bcits-vbar { background: rgba(148, 163, 184, 0.25); }
+.bcits-word-col {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  line-height: 1.05;
+  line-height: 1;
 }
-.rcb-word {
-  font-size: 18px;
+.bcits-word {
+  font-size: 20px;
   font-weight: 900;
-  letter-spacing: -0.35px;
-  line-height: 0.98;
-  color: #0B4CE0;
+  letter-spacing: -0.6px;
+  color: #0B418C;
+  line-height: 0.95;
 }
-[data-theme="dark"] .rcb-word {
-  color: #60A5FA;
-}
-.rcb-tm {
-  font-size: 7px;
+[data-theme="dark"] .bcits-word { color: #60A5FA; }
+.bcits-word .bc-dot-i { color: #0284C7; }
+[data-theme="dark"] .bcits-word .bc-dot-i { color: #38BDF8; }
+.bcits-word sup {
+  font-size: 6.5px;
   font-weight: 700;
-  vertical-align: super;
-  margin-left: 1.5px;
-  opacity: 0.85;
+  color: #64748B;
+  margin-left: 1px;
 }
-.rcb-sub {
-  font-size: 9px;
+[data-theme="dark"] .bcits-word sup { color: #94A3B8; }
+.bcits-sub {
+  font-size: 7.5px;
   font-weight: 700;
-  letter-spacing: 0.35px;
-  margin-top: 2.5px;
-  color: #4B5563;
+  color: #475569;
+  letter-spacing: 0.2px;
+  margin-top: 2px;
 }
-[data-theme="dark"] .rcb-sub {
+[data-theme="dark"] .bcits-sub { color: #94A3B8; }
+
+.corp-right-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.8px;
+  text-transform: uppercase;
   color: #94A3B8;
+  margin-bottom: 8px;
 }
-@media (max-width: 1120px) {
-  .left-corner-note { left: calc(59.5vw + 24px); }
+.corp-right-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2563EB;
+}
+.corp-welcome {
+  margin: 0 0 6px;
+  font-size: 27px;
+  font-weight: 800;
+  letter-spacing: -0.4px;
+  color: #06489A;
+}
+[data-theme="dark"] .corp-welcome { color: #60A5FA; }
+.corp-welcome-sub {
+  margin: 0 0 24px;
+  font-size: 13px;
+  color: #64748B;
+  font-weight: 500;
+}
+[data-theme="dark"] .corp-welcome-sub { color: #94A3B8; }
+
+.corp-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 700;
+  color: #334155;
+  margin-bottom: 6px;
+}
+[data-theme="dark"] .corp-label { color: #CBD5E1; }
+
+.corp-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 44px;
+  border-radius: 8px;
+  border: 1px solid #E2E8F0;
+  background: #FFFFFF;
+  margin-bottom: 16px;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+[data-theme="dark"] .corp-input-wrap {
+  background: #16223A;
+  border-color: rgba(148, 163, 184, 0.24);
+}
+.corp-input-wrap:focus-within {
+  border-color: #074CA1;
+  box-shadow: 0 0 0 3px rgba(7, 76, 161, 0.12);
+}
+[data-theme="dark"] .corp-input-wrap:focus-within {
+  border-color: #3B82F6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+}
+.corp-input-ico {
+  width: 16px;
+  height: 16px;
+  margin-left: 14px;
+  stroke: #94A3B8;
+  flex-shrink: 0;
+}
+.corp-input-wrap:focus-within .corp-input-ico { stroke: #074CA1; }
+[data-theme="dark"] .corp-input-wrap:focus-within .corp-input-ico { stroke: #60A5FA; }
+
+.corp-input-wrap input {
+  width: 100%;
+  height: 100%;
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  padding: 0 12px;
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #0F172A !important;
+}
+[data-theme="dark"] .corp-input-wrap input { color: #F8FAFC !important; }
+.corp-input-wrap input::placeholder {
+  color: #94A3B8 !important;
+  font-weight: 500;
 }
 
-/* ── SIGN-IN & ACCOUNT HELP MODAL (Matches BSmart SOC Dark & Light Theme) ── */
+.pw-toggle-btn {
+  border: none;
+  background: transparent;
+  color: #64748B;
+  width: 38px;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.pw-toggle-btn:hover { color: #0F172A; }
+[data-theme="dark"] .pw-toggle-btn { color: #94A3B8; }
+[data-theme="dark"] .pw-toggle-btn:hover { color: #FFFFFF; }
+
+.corp-form-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 2px 0 22px;
+  font-size: 12px;
+}
+.corp-remember {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #475569;
+  font-weight: 600;
+  cursor: pointer;
+}
+[data-theme="dark"] .corp-remember { color: #94A3B8; }
+.corp-remember input {
+  accent-color: #074CA1;
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+}
+
+.corp-link {
+  color: #074CA1;
+  font-weight: 700;
+  text-decoration: none;
+}
+.corp-link:hover { text-decoration: underline; }
+[data-theme="dark"] .corp-link { color: #60A5FA; }
+
+.login-error-banner {
+  display: none;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #FEF2F2;
+  border: 1px solid #FECACA;
+  color: #B91C1C;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+[data-theme="dark"] .login-error-banner {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(248, 113, 113, 0.32);
+  color: #FCA5A5;
+}
+
+.corp-submit-btn {
+  width: 100%;
+  height: 44px;
+  border: none;
+  border-radius: 8px;
+  background: #06489A;
+  color: #FFFFFF;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  padding: 0 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(6, 72, 154, 0.24);
+  transition: background 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+}
+.corp-submit-btn:hover:not(:disabled) {
+  background: #053B80;
+  transform: translateY(-1px);
+  box-shadow: 0 8px 22px rgba(6, 72, 154, 0.32);
+}
+.corp-submit-btn:disabled {
+  opacity: 0.72;
+  cursor: wait;
+}
+[data-theme="dark"] .corp-submit-btn {
+  background: #1D63F0;
+  box-shadow: 0 6px 18px rgba(29, 99, 240, 0.34);
+}
+[data-theme="dark"] .corp-submit-btn:hover:not(:disabled) { background: #1553D6; }
+
+.access-spinner {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+  border-radius: 50%;
+  animation: corpSpin 0.65s linear infinite;
+}
+@keyframes corpSpin { to { transform: rotate(360deg); } }
+
+.corp-right-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #94A3B8;
+  font-weight: 600;
+  margin-top: 22px;
+  padding-top: 12px;
+  border-top: 1px solid #F1F5F9;
+}
+[data-theme="dark"] .corp-right-foot {
+  border-top-color: rgba(148, 163, 184, 0.12);
+  color: #64748B;
+}
+.corp-sec-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* ── SIGN-IN & ACCOUNT HELP MODAL ── */
 .forgot-modal-backdrop {
   position: fixed;
   inset: 0;
@@ -1033,19 +544,19 @@ html body div.page-container {
 .forgot-modal {
   width: 100%;
   max-width: 470px;
-  border-radius: 18px;
+  border-radius: 16px;
   overflow: hidden;
   background: #FFFFFF;
-  border: 1px solid rgba(190, 182, 168, 0.82);
-  box-shadow: 0 26px 56px rgba(15, 23, 42, 0.22), inset 0 1px 0 #FFFFFF;
+  border: 1px solid rgba(203, 213, 225, 0.85);
+  box-shadow: 0 26px 56px rgba(15, 23, 42, 0.22);
   color: #0F172A;
   transform: translateY(10px) scale(0.985);
-  transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
 [data-theme="dark"] .forgot-modal {
-  background: linear-gradient(180deg, #121C30 0%, #0D1526 100%);
+  background: #0F172A;
   border-color: rgba(96, 165, 250, 0.24);
-  box-shadow: 0 28px 64px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(147, 197, 253, 0.10);
+  box-shadow: 0 28px 64px rgba(0, 0, 0, 0.65);
   color: #F8FAFC;
 }
 .forgot-modal-backdrop.open .forgot-modal {
@@ -1057,12 +568,12 @@ html body div.page-container {
   justify-content: space-between;
   gap: 12px;
   padding: 18px 22px;
-  background: linear-gradient(180deg, #F4F7FD 0%, #FFFFFF 100%);
-  border-bottom: 1px solid #EAE5DC;
+  background: #F8FAFC;
+  border-bottom: 1px solid #E2E8F0;
 }
 [data-theme="dark"] .fm-head {
-  background: linear-gradient(180deg, rgba(29, 99, 240, 0.14) 0%, rgba(255, 255, 255, 0.02) 100%);
-  border-bottom-color: rgba(75, 142, 255, 0.16);
+  background: rgba(29, 99, 240, 0.10);
+  border-bottom-color: rgba(96, 165, 250, 0.16);
 }
 .fm-head-left {
   display: flex;
@@ -1079,9 +590,9 @@ html body div.page-container {
   flex-shrink: 0;
 }
 .fm-ico-blue {
-  background: rgba(11, 76, 224, 0.10);
-  border: 1px solid rgba(11, 76, 224, 0.22);
-  color: #0B4CE0;
+  background: rgba(6, 72, 154, 0.10);
+  border: 1px solid rgba(6, 72, 154, 0.20);
+  color: #06489A;
 }
 [data-theme="dark"] .fm-ico-blue {
   background: rgba(59, 130, 246, 0.16);
@@ -1170,19 +681,19 @@ html body div.page-container {
   margin-top: 2px;
   padding: 15px 16px 16px;
   border-radius: 12px;
-  background: #F7F5F0;
-  border: 1px solid #E3DDD0;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
 }
 [data-theme="dark"] .fm-support-box {
-  background: rgba(8, 15, 31, 0.72);
-  border-color: rgba(96, 165, 250, 0.20);
+  background: #16223A;
+  border-color: rgba(96, 165, 250, 0.22);
 }
 .fm-support-lbl {
   font-size: 10.5px;
   font-weight: 800;
   letter-spacing: 1px;
   text-transform: uppercase;
-  color: #0B4CE0;
+  color: #06489A;
   margin-bottom: 5px;
 }
 [data-theme="dark"] .fm-support-lbl { color: #38BDF8; }
@@ -1203,8 +714,8 @@ html body div.page-container {
 .fm-email-btn {
   flex: 1;
   height: 39px;
-  border-radius: 9px;
-  background: linear-gradient(135deg, #0B4CE0 0%, #1D63F0 100%);
+  border-radius: 8px;
+  background: #06489A;
   color: #FFFFFF;
   font-size: 13px;
   font-weight: 700;
@@ -1213,19 +724,21 @@ html body div.page-container {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  box-shadow: 0 6px 16px rgba(11, 76, 224, 0.28);
-  transition: transform 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+  box-shadow: 0 4px 12px rgba(6, 72, 154, 0.22);
+  transition: background 0.15s ease, transform 0.15s ease;
 }
 .fm-email-btn:hover {
+  background: #053B80;
   transform: translateY(-1px);
-  box-shadow: 0 9px 20px rgba(11, 76, 224, 0.36);
 }
+[data-theme="dark"] .fm-email-btn { background: #1D63F0; }
+[data-theme="dark"] .fm-email-btn:hover { background: #1553D6; }
 .fm-copy-btn {
   height: 39px;
   padding: 0 14px;
-  border-radius: 9px;
+  border-radius: 8px;
   background: #FFFFFF;
-  border: 1px solid #D5CEC0;
+  border: 1px solid #CBD5E1;
   color: #1E293B;
   font-family: inherit;
   font-size: 12.5px;
@@ -1238,8 +751,8 @@ html body div.page-container {
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 .fm-copy-btn:hover {
-  background: #F1EFEA;
-  border-color: #B9B0A0;
+  background: #F1F5F9;
+  border-color: #94A3B8;
 }
 [data-theme="dark"] .fm-copy-btn {
   background: rgba(255, 255, 255, 0.05);
@@ -1258,181 +771,141 @@ html body div.page-container {
   border-color: rgba(52, 211, 153, 0.65);
   color: #34D399;
 }
+
+@media (max-width: 860px) {
+  .corp-login-shell { padding: 16px; }
+  .corp-card {
+    grid-template-columns: 1fr;
+    max-width: 460px;
+    min-height: auto;
+  }
+  .corp-left { padding: 28px 26px 24px; }
+  .corp-hero-title { font-size: 26px; }
+  .corp-right { padding: 28px 26px 24px; }
+}
 </style>
 {% endblock %}
 
 {% block content %}
-<div class="login-split" id="login-split">
-  <!-- SVG Clip Definition for Graceful Curved Wave Divider Inside 112vw Compositor Layer -->
-  <svg width="0" height="0" style="position:absolute; pointer-events:none;">
-    <defs>
-      <clipPath id="waveEdgeClip" clipPathUnits="objectBoundingBox">
-        <path id="waveClipPath" d="M 0,0 L 0.940,0 C 1.018,0.28 1.018,0.74 0.940,1 L 0,1 Z" />
-      </clipPath>
-    </defs>
-  </svg>
+<div class="corp-login-shell">
+  <button id="theme-toggle-btn" class="theme-toggle-btn login-theme-toggle" onclick="toggleTheme()" type="button" title="Switch Theme (Light / Dark)" aria-label="Switch Theme">
+    <svg class="theme-icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+    <svg class="theme-icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+  </button>
 
-  <!-- ── LEFT CURVED SOC BRAND PANEL (Static 112vw Pure-GPU Slide Layer) ── -->
-  <div class="login-left-wrap" id="left-wrap">
-    <div class="login-left" id="left-panel">
-      <!-- Pre-Baked Full-Width SOC Constellation + Hex Radar + Horizon Plane -->
-      <canvas id="bg-soc-canvas"></canvas>
+  <div class="corp-card">
+    <!-- ── LEFT CORPORATE SOC PANEL ── -->
+    <div class="corp-left">
+      <div class="corp-left-head">
+        <div class="corp-app-badge" aria-hidden="true">
+          <svg viewBox="0 0 100 100" width="24" height="24">
+            <circle cx="50" cy="50" r="42" fill="none" stroke="rgba(255,255,255,0.45)" stroke-width="2.5" stroke-dasharray="8 6" stroke-linecap="round"/>
+            <path d="M37 45 V 36 A 13 13 0 0 1 63 36 V 45" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round"/>
+            <rect x="27" y="44" width="46" height="34" rx="7" ry="7" fill="#ffffff"/>
+            <circle cx="50" cy="55" r="4.5" fill="#06489A"/>
+            <path d="M48 57 L46 66 L54 66 L52 57 Z" fill="#06489A"/>
+          </svg>
+        </div>
+        <div class="corp-app-name">
+          <span class="corp-app-title">BSmart SOC</span>
+          <span class="corp-app-sub">SECURITY OPERATIONS</span>
+        </div>
+      </div>
 
-      <!-- Lightweight Vector Rim & Soft Edge Depth -->
-      <svg class="wave-rim-svg" viewBox="0 0 100 100" preserveAspectRatio="none" overflow="visible">
-        <path d="M 94.0,0 C 101.8,28 101.8,74 94.0,100" fill="none" stroke="rgba(2,10,38,0.38)" vector-effect="non-scaling-stroke" stroke-width="12" />
-        <path d="M 94.0,0 C 101.8,28 101.8,74 94.0,100" fill="none" stroke="rgba(219,234,254,0.56)" vector-effect="non-scaling-stroke" stroke-width="1.6" />
-      </svg>
+      <div class="corp-left-hero">
+        <div class="corp-eyebrow">
+          <span class="corp-eyebrow-dot"></span>
+          <span>SECURE ENTERPRISE COMMAND</span>
+        </div>
+        <h1 class="corp-hero-title">Welcome to Smarter<br/>Security Operations.</h1>
+        <p class="corp-hero-desc">
+          Continuous Threat Detection. Proactive Defense. Unify real-time security monitoring, alert correlation, and incident response in one command center.
+        </p>
+      </div>
 
-      <!-- Pure-GPU Centered Emblem + Branding -> Sequential Open Lock + Session Reveal -->
-      <div class="brand-stage-mover" id="brand-stage-mover">
-        <div class="brand-center">
-          <div class="emblem-stage" id="emblem-stage">
-            <canvas id="orb-canvas"></canvas>
+      <div class="corp-left-foot">
+        <span>REAL-TIME DETECTION</span>
+        <span class="corp-foot-line"></span>
+        <span>ZERO-TRUST SOC</span>
+      </div>
+    </div>
 
-            <svg class="azimuth-dial" viewBox="0 0 100 100">
-              <circle cx="50" cy="50" r="46" fill="none" stroke="rgba(191,219,254,0.28)" stroke-width="0.7" stroke-dasharray="1.5 4.5"/>
-              <circle cx="50" cy="50" r="42" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="0.5" stroke-dasharray="12 10"/>
+    <!-- ── RIGHT SIGN-IN PANEL ── -->
+    <div class="corp-right">
+      <div class="corp-right-main">
+        <div class="corp-right-logo">
+          <div class="bcits-badge" aria-label="25 Years of BCITS Smarter Solutions">
+            <div class="bcits-25-col">
+              <span class="bcits-25-num">25</span>
+              <span class="bcits-25-yrs">YEARS</span>
+            </div>
+            <span class="bcits-vbar" aria-hidden="true"></span>
+            <div class="bcits-word-col">
+              <span class="bcits-word">bc<span class="bc-dot-i">i</span>ts<sup>&trade;</sup></span>
+              <span class="bcits-sub">Smarter Solutions</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="corp-right-eyebrow">
+          <span class="corp-right-dot"></span>
+          <span>YOUR SOC WORKSPACE AWAITS</span>
+        </div>
+        <h2 class="corp-welcome">Welcome back</h2>
+        <p class="corp-welcome-sub">Sign in to continue to your workspace.</p>
+
+        <form id="login-form" autocomplete="on">
+          <label class="corp-label" for="username">Username</label>
+          <div class="corp-input-wrap">
+            <svg class="corp-input-ico" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="8" r="4"/>
+              <path d="M4 21c1-4 4-6 8-6s7 2 8 6"/>
             </svg>
-
-            <div class="orbit-ring o1"></div>
-            <div class="orbit-ring o2"></div>
-            <div class="unlock-ring"></div>
-            <div class="unlock-ring-2"></div>
-
-            <div class="glass-box" id="glass-box">
-              <canvas id="lock-3d-canvas"></canvas>
-            </div>
+            <input type="text" id="username" name="username" placeholder="Enter your username" required autofocus tabindex="1" autocomplete="username" />
           </div>
 
-          <div class="brand-copy-stage">
-            <div class="brand-idle">
-              <div class="brand-title"><b>B</b>Smart</div>
-              <div class="brand-soc">SOC</div>
-              <div class="brand-by">BY BCITS SMARTER SOLUTIONS</div>
-            </div>
-            <div class="brand-session" id="login-success" aria-live="polite">
-              <div class="ls-granted">ACCESS GRANTED</div>
-              <div class="ls-username" id="ls-username"></div>
-              <div class="ls-statusbar">
-                <div class="ls-dot"></div>
-                <span class="ls-stxt">SESSION ACTIVE</span>
-              </div>
-            </div>
+          <label class="corp-label" for="password">Password</label>
+          <div class="corp-input-wrap">
+            <svg class="corp-input-ico" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="11" width="16" height="10" rx="3"/>
+              <path d="M8 11V8a4 4 0 0 1 8 0v3"/>
+            </svg>
+            <input type="password" id="password" name="password" placeholder="Enter your password" required tabindex="2" autocomplete="current-password" />
+            <button type="button" id="pw-toggle" class="pw-toggle-btn" onclick="togglePw()" tabindex="3" title="Toggle password visibility" aria-label="Toggle password visibility">
+              <svg id="pw-eye" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </button>
           </div>
-        </div>
-      </div>
 
-      <div class="left-corner-note">
-        <span class="lcn-dot"></span>
-        <span>Autonomous Endpoint Telemetry &amp; Real-Time Threat Defense</span>
-      </div>
-    </div>
-  </div>
+          <div class="corp-form-row">
+            <label class="corp-remember" for="remember-me">
+              <input type="checkbox" id="remember-me" tabindex="4" checked />
+              <span>Remember me</span>
+            </label>
+            <a href="#" class="corp-link" id="forgot-link" tabindex="5">Forgot Password?</a>
+          </div>
 
-  <!-- ── RIGHT FORM AREA (~44%) ── -->
-  <div class="login-right">
-    <button id="theme-toggle-btn" class="theme-toggle-btn login-theme-toggle" onclick="toggleTheme()" type="button" title="Switch Theme (Light / Dark)" aria-label="Switch Theme">
-      <svg class="theme-icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-      <svg class="theme-icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
-    </button>
+          <div id="login-error" class="login-error-banner"></div>
 
-    <div class="mobile-brand">
-      <div class="brand-logo-box">
-        <svg viewBox="0 0 100 100" width="44" height="44">
-          <path d="M37 45 V 36 A 13 13 0 0 1 63 36 V 45" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round"></path>
-          <rect x="27" y="44" width="46" height="34" rx="7" ry="7" fill="#ffffff"></rect>
-          <circle cx="50" cy="55" r="4.2" fill="#0B4CE0"></circle>
-          <path d="M48 57 L46 66 L54 66 L52 57 Z" fill="#0B4CE0"></path>
-        </svg>
-      </div>
-      <div class="mb-title"><b>B</b>Smart SOC</div>
-      <div class="mb-sub">BY BCITS SMARTER SOLUTIONS</div>
-    </div>
-
-    <div class="login-card" id="login-card">
-      <div class="card-hd">
-        <div class="card-mini-logo">
-          <svg viewBox="0 0 100 100" width="26" height="26">
-            <defs>
-              <linearGradient id="padlockGradCard" x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stop-color="#246BFD" />
-                <stop offset="100%" stop-color="#093BC2" />
-              </linearGradient>
-            </defs>
-            <circle cx="50" cy="50" r="42" fill="none" stroke="#0B4CE0" stroke-width="2.5" stroke-dasharray="8 6" stroke-linecap="round" stroke-opacity="0.6">
-              <animateTransform attributeName="transform" type="rotate" from="0 50 50" to="360 50 50" dur="20s" repeatCount="indefinite" />
-            </circle>
-            <path d="M37 45 V 36 A 13 13 0 0 1 63 36 V 45" fill="none" stroke="url(#padlockGradCard)" stroke-width="7" stroke-linecap="round"></path>
-            <rect x="27" y="44" width="46" height="34" rx="7" ry="7" fill="url(#padlockGradCard)"></rect>
-            <circle cx="50" cy="55" r="4.5" fill="#ffffff"></circle>
-            <path d="M48 57 L46 66 L54 66 L52 57 Z" fill="#ffffff"></path>
-          </svg>
-        </div>
-        <div>
-          <div class="t"><b>B</b>Smart SOC</div>
-          <div class="u">BY BCITS SMARTER SOLUTIONS</div>
-        </div>
-      </div>
-
-      <form id="login-form" autocomplete="on">
-        <label class="form-label" for="username">Identifier</label>
-        <div class="input-wrap">
-          <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="8" r="4"/>
-            <path d="M4 21c1-4 4-6 8-6s7 2 8 6"/>
-          </svg>
-          <input type="text" id="username" name="username" required autofocus tabindex="1" autocomplete="username" />
-        </div>
-
-        <label class="form-label" for="password">Authorization</label>
-        <div class="input-wrap">
-          <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="4" y="11" width="16" height="10" rx="3"/>
-            <path d="M8 11V8a4 4 0 0 1 8 0v3"/>
-          </svg>
-          <input type="password" id="password" name="password" placeholder="••••••••••" required tabindex="2" autocomplete="current-password" />
-          <button type="button" id="pw-toggle" class="pw-toggle-btn" onclick="togglePw()" tabindex="3" title="Toggle password visibility" aria-label="Toggle password visibility">
-            <svg id="pw-eye" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/>
-              <circle cx="12" cy="12" r="3"/>
+          <button type="submit" class="corp-submit-btn" id="login-btn" tabindex="6">
+            <span id="login-btn-txt">Sign in</span>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>
             </svg>
           </button>
-        </div>
-
-        <div class="form-row">
-          <label class="cb-label" for="remember-me">
-            <input type="checkbox" id="remember-me" tabindex="4" class="sr-only" checked />
-            <div class="cb-box">
-              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M5 12l5 5 9-10"/>
-              </svg>
-            </div>
-            <span>Remember Me</span>
-          </label>
-          <a href="#" class="fg-link" id="forgot-link" tabindex="5">Forgot?</a>
-        </div>
-
-        <div id="login-error" class="login-error-banner"></div>
-
-        <button type="submit" class="access-btn" id="login-btn" tabindex="6">
-          <span id="login-btn-txt">ACCESS</span>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>
-          </svg>
-        </button>
-      </form>
-    </div>
-
-    <div class="right-corner-brand" aria-label="25 Years of BCITS Smarter Solutions">
-      <div class="rcb-years">
-        <span class="rcb-25">25</span>
-        <span class="rcb-ylbl">YEARS</span>
+        </form>
       </div>
-      <div class="rcb-div" aria-hidden="true"></div>
-      <div class="rcb-bcits">
-        <span class="rcb-word">bcits<sup class="rcb-tm">&trade;</sup></span>
-        <span class="rcb-sub">Smarter Solutions</span>
+
+      <div class="corp-right-foot">
+        <span class="corp-sec-badge">
+          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>
+          </svg>
+          <span>Secure sign-in</span>
+        </span>
+        <span>&copy; BCITS Pvt. Ltd.</span>
       </div>
     </div>
   </div>
@@ -1523,762 +996,13 @@ html body div.page-container {
     }
   })();
 
-  // ── STUDIO PURE-GPU SLIDE + BLENDER-LIT 3D PADLOCK + SILK ORB ENGINE ──
-  (function initSocStudioScene() {
-    const leftWrap = document.getElementById('left-wrap');
-    const panel = document.getElementById('left-panel');
-    const mover = document.getElementById('brand-stage-mover');
-    const stage = document.getElementById('emblem-stage');
-    const bgCanvas = document.getElementById('bg-soc-canvas');
-    const orbCanvas = document.getElementById('orb-canvas');
-    const lockCanvas = document.getElementById('lock-3d-canvas');
-    const glass = document.getElementById('glass-box');
-    if (!panel || !bgCanvas || !orbCanvas || !lockCanvas) return;
-
-    const bgCtx = bgCanvas.getContext('2d');
-    const orbCtx = orbCanvas.getContext('2d');
-    const lockCtx = lockCanvas.getContext('2d');
-    if (!bgCtx || !orbCtx || !lockCtx) return;
-
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    let vw = 1280, vh = 900, panelW = 1434;
-    let baseOrbOffsetY = -88;
-
-    // Pre-baked offscreen hex shield lattice canvas (1x GPU blit per frame)
-    const hexCache = document.createElement('canvas');
-    const hexCtx = hexCache.getContext('2d');
-
-    function rebuildHexCache() {
-      if (!hexCtx) return;
-      hexCache.width = Math.round(panelW * dpr);
-      hexCache.height = Math.round(vh * dpr);
-      hexCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      hexCtx.clearRect(0, 0, panelW, vh);
-
-      const hexR = Math.max(26, Math.round(Math.min(vw * 0.56, vh) * 0.044));
-      const dxStep = hexR * Math.sqrt(3);
-      const dyStep = hexR * 1.5;
-      hexCtx.strokeStyle = 'rgba(147, 197, 253, 0.055)';
-      hexCtx.lineWidth = 0.85;
-      hexCtx.beginPath();
-      for (let row = 0; row * dyStep < vh + hexR; row++) {
-        for (let col = 0; col * dxStep < panelW + hexR; col++) {
-          const hx = col * dxStep + (row % 2 ? dxStep * 0.5 : 0);
-          const hy = row * dyStep;
-          for (let k = 0; k < 6; k++) {
-            const a = (k * Math.PI) / 3 + Math.PI / 6;
-            const px = hx + Math.cos(a) * (hexR - 1.8);
-            const py = hy + Math.sin(a) * (hexR - 1.8);
-            if (k === 0) hexCtx.moveTo(px, py);
-            else hexCtx.lineTo(px, py);
-          }
-          hexCtx.closePath();
-        }
-      }
-      hexCtx.stroke();
-    }
-
-    function measureSceneLayout() {
-      vw = Math.max(window.innerWidth || 0, 800);
-      vh = Math.max(window.innerHeight || 0, 600);
-      panelW = Math.ceil(vw * 1.12);
-
-      bgCanvas.width = Math.round(panelW * dpr);
-      bgCanvas.height = Math.round(vh * dpr);
-      bgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      rebuildHexCache();
-
-      if (glass && mover) {
-        const gr = glass.getBoundingClientRect();
-        const mr = mover.getBoundingClientRect();
-        if (gr.height > 0 && mr.height > 0) {
-          baseOrbOffsetY = (gr.top + gr.height * 0.5) - (mr.top + mr.height * 0.5);
-        }
-      }
-    }
-    measureSceneLayout();
-    window.addEventListener('resize', measureSceneLayout);
-
-    let ow = 324, oh = 324;
-    function resizeOrb() {
-      const r = orbCanvas.getBoundingClientRect();
-      ow = Math.max(200, r.width || 324);
-      oh = Math.max(200, r.height || 324);
-      orbCanvas.width = Math.round(ow * dpr);
-      orbCanvas.height = Math.round(oh * dpr);
-      orbCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
-    resizeOrb();
-    window.addEventListener('resize', resizeOrb);
-
-    const lw = 148, lh = 148;
-    lockCanvas.width = Math.round(lw * dpr);
-    lockCanvas.height = Math.round(lh * dpr);
-    lockCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    // Choreography State Machine:
-    // Phase 0 = Idle
-    // Phase 1 = Sliding left showcase across to full screen (0..840ms, lock stays closed)
-    // Phase 2 = Lock open Blender animation + Session reveal (starts strictly after slide finishes)
-    let animPhase = 0;
-    let slideStart = 0;
-    const SLIDE_DUR = 840;
-    let lockAnimStart = 0;
-
-    let targetX = 0, targetY = 0, curX = 0, curY = 0;
-    panel.addEventListener('mousemove', e => {
-      if (animPhase > 0) return;
-      const r = panel.getBoundingClientRect();
-      targetX = ((e.clientX - r.left) / r.width - 0.5) * 2;
-      targetY = ((e.clientY - r.top) / r.height - 0.5) * 2;
-      if (glass) {
-        glass.style.transform = `rotateY(${(targetX * 14).toFixed(1)}deg) rotateX(${(-targetY * 11).toFixed(1)}deg)`;
-      }
-    });
-    panel.addEventListener('mouseleave', () => {
-      targetX = 0;
-      targetY = 0;
-      if (glass && animPhase === 0) glass.style.transform = '';
-    });
-
-    const pwInput = document.getElementById('password');
-    const userInput = document.getElementById('username');
-    [pwInput, userInput].forEach(inp => {
-      if (!inp || !stage) return;
-      inp.addEventListener('focus', () => stage.classList.add('auth-focus'));
-      inp.addEventListener('blur', () => stage.classList.remove('auth-focus'));
-    });
-
-    window.__startSlideSequence = function() {
-      if (animPhase > 0) return;
-      animPhase = 1;
-      slideStart = performance.now();
-      targetX = 0;
-      targetY = 0;
-      if (glass) glass.style.transform = '';
-    };
-
-    window.__startLockOpenSequence = function() {
-      animPhase = 2;
-      lockAnimStart = performance.now();
-    };
-
-    function easeInOutQuart(x) {
-      return x < 0.5 ? 8 * x * x * x * x : 1 - Math.pow(-2 * x + 2, 4) / 2;
-    }
-    function easeOutCubic(x) {
-      return 1 - Math.pow(1 - x, 3);
-    }
-    function easeOutBackGentle(x) {
-      const c1 = 1.25;
-      const c3 = c1 + 1;
-      return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
-    }
-
-    // ── TRUE 3D BLENDER-LIT PADLOCK RENDERER ──
-    const SLAB_HW = 26, SLAB_TOP = -5, SLAB_BOT = 35, SLAB_R = 9.5, SLAB_HZ = 7.5;
-    const slabOutline = [];
-    (function buildSlabOutline() {
-      const arcs = [
-        { cx: SLAB_HW - SLAB_R, cy: SLAB_TOP + SLAB_R, a0: -Math.PI / 2, a1: 0 },
-        { cx: SLAB_HW - SLAB_R, cy: SLAB_BOT - SLAB_R, a0: 0, a1: Math.PI / 2 },
-        { cx: -SLAB_HW + SLAB_R, cy: SLAB_BOT - SLAB_R, a0: Math.PI / 2, a1: Math.PI },
-        { cx: -SLAB_HW + SLAB_R, cy: SLAB_TOP + SLAB_R, a0: Math.PI, a1: Math.PI * 1.5 },
-      ];
-      arcs.forEach(arc => {
-        const steps = 8;
-        for (let s = 0; s <= steps; s++) {
-          const a = arc.a0 + (arc.a1 - arc.a0) * (s / steps);
-          slabOutline.push({
-            x: arc.cx + Math.cos(a) * SLAB_R,
-            y: arc.cy + Math.sin(a) * SLAB_R,
-            nx: Math.cos(a),
-            ny: Math.sin(a),
-          });
-        }
-      });
-    })();
-
-    const SHACKLE_BASE = [];
-    (function buildShackleCenterline() {
-      const rx = 13.5, topArchY = -18.5;
-      // Longer right hinge post (10.5 -> -18.5) stays anchored cleanly inside body bore when lifted
-      for (let i = 0; i <= 7; i++) {
-        SHACKLE_BASE.push({ x: rx, y: 10.5 - (29.0 * (i / 7)), z: 0 });
-      }
-      const archSegs = 20;
-      for (let i = 1; i < archSegs; i++) {
-        const a = (i / archSegs) * Math.PI;
-        SHACKLE_BASE.push({ x: Math.cos(a) * rx, y: topArchY - Math.sin(a) * rx, z: 0 });
-      }
-      // Left locking tip (-18.5 -> -1.5) clears body completely when lifted
-      for (let i = 0; i <= 5; i++) {
-        SHACKLE_BASE.push({ x: -rx, y: topArchY + (17.0 * (i / 5)), z: 0 });
-      }
-    })();
-
-    function project3D(px, py, pz, cx, cy, cosY, sinY, cosP, sinP, sX, sY, fov) {
-      const sx = px * sX;
-      const sy = py * sY;
-      const x1 = sx * cosY - pz * sinY;
-      const z1 = sx * sinY + pz * cosY;
-      const y2 = sy * cosP - z1 * sinP;
-      const z2 = sy * sinP + z1 * cosP;
-      const p = fov / (fov - z2);
-      return { x: cx + x1 * p, y: cy + y2 * p, z: z2, p: p };
-    }
-
-    function strokeSegmentedTube(ctx, pts, scale) {
-      if (pts.length < 2) return;
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-
-      // Depth shadow rim (3D cylindrical thickness)
-      for (let i = 0; i < pts.length - 1; i++) {
-        const a = pts[i], b = pts[i + 1];
-        const w = 9.0 * scale * ((a.p + b.p) * 0.5);
-        ctx.strokeStyle = 'rgba(29, 78, 216, 0.72)';
-        ctx.lineWidth = w;
-        ctx.beginPath();
-        ctx.moveTo(a.x + 1.1, a.y + 1.4);
-        ctx.lineTo(b.x + 1.1, b.y + 1.4);
-        ctx.stroke();
-      }
-
-      // Satin porcelain-titanium core gradient tube
-      const gTube = ctx.createLinearGradient(pts[0].x - 24, pts[0].y - 36, pts[0].x + 28, pts[0].y + 10);
-      gTube.addColorStop(0, '#FFFFFF');
-      gTube.addColorStop(0.5, '#E2EEFF');
-      gTube.addColorStop(1, '#93C5FD');
-      for (let i = 0; i < pts.length - 1; i++) {
-        const a = pts[i], b = pts[i + 1];
-        const w = 7.6 * scale * ((a.p + b.p) * 0.5);
-        ctx.strokeStyle = gTube;
-        ctx.lineWidth = w;
-        ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.stroke();
-      }
-
-      // Blender top-left key specular filament highlight
-      for (let i = 0; i < pts.length - 1; i++) {
-        const a = pts[i], b = pts[i + 1];
-        const w = 2.4 * scale * ((a.p + b.p) * 0.5);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
-        ctx.lineWidth = w;
-        ctx.beginPath();
-        ctx.moveTo(a.x - 1.2, a.y - 1.3);
-        ctx.lineTo(b.x - 1.2, b.y - 1.3);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    function drawBlenderLock(ctx, t, now) {
-      ctx.clearRect(0, 0, lw, lh);
-
-      let bodyYaw = Math.sin(t * 0.85) * 0.21 + curX * 0.24;
-      let bodyPitch = 0.08 + Math.cos(t * 1.15) * 0.06 - curY * 0.16;
-      let bodyY = Math.sin(t * 1.5) * 2.2;
-      let sX = 1, sY = 1;
-      let shackleLift = 0;
-      let shackleYaw = 0;
-      let keyGlow = 0;
-      let centerShiftX = 0;
-      let scale = 1.14;
-
-      if (animPhase === 1) {
-        const sp = Math.min(1, (now - slideStart) / SLIDE_DUR);
-        const settle = easeOutCubic(Math.min(1, sp * 1.4));
-        bodyYaw = bodyYaw * (1 - settle) + (-0.07) * settle;
-        bodyPitch = bodyPitch * (1 - settle) + 0.07 * settle;
-        bodyY = bodyY * (1 - settle);
-      } else if (animPhase === 2) {
-        const uMs = Math.max(0, now - lockAnimStart);
-        if (uMs < 140) {
-          const p = Math.sin((uMs / 140) * Math.PI * 0.5);
-          bodyY = 4.0 * p;
-          sX = 1 + 0.06 * p;
-          sY = 1 - 0.075 * p;
-          bodyYaw = -0.07 - 0.04 * p;
-          bodyPitch = 0.07 + 0.10 * p;
-        } else {
-          const pRebound = Math.min(1, (uMs - 140) / 280);
-          const eRebound = easeOutBackGentle(pRebound);
-          const pLift = Math.min(1, (uMs - 140) / 300);
-          const eLift = easeOutBackGentle(pLift);
-          const pSwivel = Math.min(1, Math.max(0, (uMs - 290) / 580));
-          const eSwivel = easeOutBackGentle(pSwivel);
-          const pGlow = Math.min(1, Math.max(0, (uMs - 260) / 420));
-
-          const idleTail = Math.max(0, (uMs - 880) * 0.001);
-          bodyY = 4.0 * (1 - eRebound) - 1.2 * Math.sin(Math.min(1, pRebound) * Math.PI) + Math.sin(idleTail * 1.6) * 1.6;
-          sX = 1 + 0.06 * (1 - eRebound);
-          sY = 1 - 0.075 * (1 - eRebound);
-          bodyYaw = -0.11 - 0.24 * Math.sin(Math.min(1, (uMs - 140) / 620) * Math.PI * 0.65) + Math.sin(idleTail * 0.8) * 0.06;
-          bodyPitch = 0.17 - 0.09 * eRebound + Math.cos(idleTail * 1.1) * 0.03;
-
-          shackleLift = 11.5 * eLift;
-          shackleYaw = 2.42 * eSwivel;
-          centerShiftX = -5.5 * easeOutCubic(pSwivel);
-          keyGlow = easeOutCubic(pGlow);
-          scale = 1.14 + 0.02 * easeOutCubic(pRebound);
-        }
-      }
-
-      const cx = lw * 0.5 + centerShiftX;
-      const cy = lh * 0.575 + bodyY;
-      const cosY = Math.cos(bodyYaw), sinY = Math.sin(bodyYaw);
-      const cosP = Math.cos(bodyPitch), sinP = Math.sin(bodyPitch);
-      const fov = 340;
-
-      const backPts = [];
-      const frontPts = [];
-      for (let i = 0; i < slabOutline.length; i++) {
-        const o = slabOutline[i];
-        backPts.push(project3D(o.x * scale, o.y * scale, -SLAB_HZ * scale, cx, cy, cosY, sinY, cosP, sinP, sX, sY, fov));
-        frontPts.push(project3D(o.x * scale, o.y * scale, SLAB_HZ * scale, cx, cy, cosY, sinY, cosP, sinP, sX, sY, fov));
-      }
-
-      const quads = [];
-      for (let i = 0; i < slabOutline.length; i++) {
-        const j = (i + 1) % slabOutline.length;
-        const o = slabOutline[i];
-        const nx = o.nx * cosY;
-        const nz = o.nx * sinY * cosP - o.ny * sinP;
-        const midZ = (backPts[i].z + backPts[j].z + frontPts[i].z + frontPts[j].z) * 0.25;
-        quads.push({ i, j, nx, ny: o.ny, nz, midZ });
-      }
-      quads.sort((a, b) => a.midZ - b.midZ);
-
-      for (let q = 0; q < quads.length; q++) {
-        const { i, j, nx, ny, nz } = quads[q];
-        const light = Math.max(0, Math.min(1, (-nx * 0.45 - ny * 0.55 + nz * 0.55) * 0.65 + 0.42));
-        const rC = Math.round(14 + light * 140);
-        const gC = Math.round(52 + light * 155);
-        const bC = Math.round(148 + light * 107);
-        const fill = `rgb(${rC},${gC},${bC})`;
-        ctx.fillStyle = fill;
-        ctx.strokeStyle = fill;
-        ctx.lineWidth = 0.8;
-        ctx.beginPath();
-        ctx.moveTo(backPts[i].x, backPts[i].y);
-        ctx.lineTo(backPts[j].x, backPts[j].y);
-        ctx.lineTo(frontPts[j].x, frontPts[j].y);
-        ctx.lineTo(frontPts[i].x, frontPts[i].y);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      }
-
-      const hxRight = 13.5;
-      [-13.5, 13.5].forEach((bx, idx) => {
-        const bProj = project3D(bx * scale, (SLAB_TOP + 0.4) * scale, 0, cx, cy, cosY, sinY, cosP, sinP, sX, sY, fov);
-        ctx.save();
-        ctx.fillStyle = idx === 0 && keyGlow > 0.2 ? `rgba(14, 165, 233, ${(0.4 + keyGlow * 0.45).toFixed(2)})` : '#041A63';
-        ctx.strokeStyle = 'rgba(219, 234, 254, 0.72)';
-        ctx.lineWidth = 1.0;
-        ctx.beginPath();
-        ctx.ellipse(bProj.x, bProj.y, 4.4 * bProj.p * scale, Math.max(1.2, 2.2 * Math.abs(Math.sin(bodyPitch) + 0.35)) * bProj.p * scale, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-        ctx.restore();
-      });
-
-      const cosSh = Math.cos(shackleYaw), sinSh = Math.sin(shackleYaw);
-      const shPts = SHACKLE_BASE.map(pt => {
-        const dx = pt.x - hxRight;
-        const dz = pt.z;
-        const rx = hxRight + dx * cosSh;
-        const rz = -dx * sinSh + dz;
-        const ry = pt.y - shackleLift;
-        const pr = project3D(rx * scale, ry * scale, rz * scale, cx, cy, cosY, sinY, cosP, sinP, sX, sY, fov);
-        return { x: pr.x, y: pr.y, z: pr.z, p: pr.p, localY: ry, localZ: rz };
-      });
-
-      const stemOnlyPts = shPts.filter(p => p.localY > SLAB_TOP - 1.5);
-      if (stemOnlyPts.length >= 2) {
-        strokeSegmentedTube(ctx, stemOnlyPts, scale);
-      }
-
-      const upperPts = shPts.filter(p => p.localY <= SLAB_TOP + 0.5);
-      const shackleFrontCount = shPts.filter(p => p.localZ > SLAB_HZ).length;
-      if (shackleFrontCount < 4) {
-        strokeSegmentedTube(ctx, upperPts, scale);
-      }
-
-      ctx.save();
-      ctx.beginPath();
-      for (let i = 0; i < frontPts.length; i++) {
-        if (i === 0) ctx.moveTo(frontPts[i].x, frontPts[i].y);
-        else ctx.lineTo(frontPts[i].x, frontPts[i].y);
-      }
-      ctx.closePath();
-
-      const gFace = ctx.createLinearGradient(cx - 28, cy - 10, cx + 28, cy + 40);
-      gFace.addColorStop(0, '#FFFFFF');
-      gFace.addColorStop(0.56, '#EEF5FF');
-      gFace.addColorStop(1, '#C3DAFF');
-      ctx.fillStyle = gFace;
-      ctx.fill();
-
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-
-      ctx.clip();
-      const sheenCycle = (t * 0.42) % 1;
-      const sheenX = (cx - 65) + sheenCycle * 150;
-      const gSheen = ctx.createLinearGradient(sheenX - 18, cy - 20, sheenX + 18, cy + 40);
-      gSheen.addColorStop(0, 'rgba(255,255,255,0)');
-      gSheen.addColorStop(0.5, 'rgba(255,255,255,0.52)');
-      gSheen.addColorStop(1, 'rgba(255,255,255,0)');
-      ctx.fillStyle = gSheen;
-      ctx.beginPath();
-      ctx.moveTo(sheenX - 12, cy - 20);
-      ctx.lineTo(sheenX + 10, cy - 20);
-      ctx.lineTo(sheenX - 6, cy + 46);
-      ctx.lineTo(sheenX - 28, cy + 46);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.beginPath();
-      for (let i = 0; i < slabOutline.length; i++) {
-        const o = slabOutline[i];
-        const ip = project3D(o.x * 0.83 * scale, (15 + (o.y - 15) * 0.80) * scale, SLAB_HZ * scale, cx, cy, cosY, sinY, cosP, sinP, sX, sY, fov);
-        if (i === 0) ctx.moveTo(ip.x, ip.y);
-        else ctx.lineTo(ip.x, ip.y);
-      }
-      ctx.closePath();
-      ctx.strokeStyle = 'rgba(11, 76, 224, 0.16)';
-      ctx.lineWidth = 1.0;
-      ctx.stroke();
-
-      const khDot = project3D(0, 11.5 * scale, SLAB_HZ * scale, cx, cy, cosY, sinY, cosP, sinP, sX, sY, fov);
-      const khL = project3D(-3.3 * scale, 24.5 * scale, SLAB_HZ * scale, cx, cy, cosY, sinY, cosP, sinP, sX, sY, fov);
-      const khR = project3D(3.3 * scale, 24.5 * scale, SLAB_HZ * scale, cx, cy, cosY, sinY, cosP, sinP, sX, sY, fov);
-      const khTopL = project3D(-1.9 * scale, 14.2 * scale, SLAB_HZ * scale, cx, cy, cosY, sinY, cosP, sinP, sX, sY, fov);
-      const khTopR = project3D(1.9 * scale, 14.2 * scale, SLAB_HZ * scale, cx, cy, cosY, sinY, cosP, sinP, sX, sY, fov);
-
-      const kR = Math.round(5 - keyGlow * 2);
-      const kG = Math.round(35 + keyGlow * 95);
-      const kB = Math.round(122 + keyGlow * 68);
-      const khColor = `rgb(${kR},${kG},${kB})`;
-      if (keyGlow > 0.05) {
-        const gKey = ctx.createRadialGradient(khDot.x, khDot.y + 4, 2, khDot.x, khDot.y + 4, 18 * keyGlow);
-        gKey.addColorStop(0, `rgba(16, 185, 129, ${(0.38 * keyGlow).toFixed(2)})`);
-        gKey.addColorStop(1, 'rgba(6, 182, 212, 0)');
-        ctx.fillStyle = gKey;
-        ctx.beginPath();
-        ctx.arc(khDot.x, khDot.y + 4, 18 * keyGlow, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.fillStyle = khColor;
-      ctx.beginPath();
-      ctx.arc(khDot.x, khDot.y, 4.4 * khDot.p * scale, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.moveTo(khTopL.x, khTopL.y);
-      ctx.lineTo(khTopR.x, khTopR.y);
-      ctx.lineTo(khR.x, khR.y);
-      ctx.lineTo(khL.x, khL.y);
-      ctx.closePath();
-      ctx.fill();
-      ctx.restore();
-
-      if (shackleFrontCount >= 4) {
-        strokeSegmentedTube(ctx, upperPts, scale);
-      }
-    }
-
-    // ── MULTI-DEPTH SOC TELEMETRY CONSTELLATION ──
-    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-    const NET_NODES = 32;
-    const netNodes = [];
-    for (let i = 0; i < NET_NODES; i++) {
-      const y = 1 - (i / (NET_NODES - 1)) * 2;
-      const r = Math.sqrt(Math.max(0, 1 - y * y));
-      const theta = goldenAngle * i;
-      netNodes.push({ x: Math.cos(theta) * r, y, z: Math.sin(theta) * r, phase: i * 0.65, isHub: i % 5 === 0 });
-    }
-    const netEdges = [];
-    for (let i = 0; i < NET_NODES; i++) {
-      for (let j = i + 1; j < NET_NODES; j++) {
-        const dx = netNodes[i].x - netNodes[j].x, dy = netNodes[i].y - netNodes[j].y, dz = netNodes[i].z - netNodes[j].z;
-        if (Math.sqrt(dx * dx + dy * dy + dz * dz) < 0.74) netEdges.push([i, j]);
-      }
-    }
-    const streams = [];
-    for (let s = 0; s < 7; s++) {
-      streams.push({ idx: (s * 4 + 1) % NET_NODES, speed: 0.22 + (s % 3) * 0.08, offset: s * 0.14, curveSign: s % 2 === 0 ? 1 : -1 });
-    }
-
-    function drawSocBackground(ctx, t, slideEase) {
-      ctx.clearRect(0, 0, panelW, vh);
-
-      const isTablet = vw <= 1120 && vw > 900;
-      const isMobile = vw <= 900;
-      const idleWrapVw = isMobile ? 0 : (isTablet ? -59.5 : -56.0);
-      const idleMoverVw = isMobile ? 0 : (isTablet ? 28.0 : 26.8);
-      const centerMoverVw = isMobile ? 0 : -6.0;
-
-      const curWrapVw = idleWrapVw * (1 - slideEase);
-      const curMoverVw = idleMoverVw + (centerMoverVw - idleMoverVw) * slideEase;
-      if (leftWrap && !isMobile) {
-        leftWrap.style.transform = `translate3d(${curWrapVw.toFixed(3)}vw, 0, 0)`;
-      }
-      if (mover && !isMobile) {
-        mover.style.transform = `translate3d(${curMoverVw.toFixed(3)}vw, ${(-6 - 4 * slideEase).toFixed(2)}px, 0)`;
-      }
-
-      const moverOffsetX = isMobile ? vw * 0.5 : vw * (0.56 + curMoverVw * 0.01);
-      const coreX = moverOffsetX + curX * 12;
-      const coreY = vh * 0.5 + baseOrbOffsetY + curY * 9;
-      const radarAng = t * 0.36;
-
-      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-      const auraR = Math.max(vw, vh) * 0.78;
-      const gAura = ctx.createRadialGradient(coreX, coreY, 0, coreX, coreY, auraR);
-      if (isDark) {
-        gAura.addColorStop(0, '#1248BF');
-        gAura.addColorStop(0.36, '#062278');
-        gAura.addColorStop(0.72, '#031144');
-        gAura.addColorStop(1, '#01061A');
-      } else {
-        gAura.addColorStop(0, '#1B64F2');
-        gAura.addColorStop(0.35, '#093BC4');
-        gAura.addColorStop(0.70, '#041D73');
-        gAura.addColorStop(1, '#020C36');
-      }
-      ctx.fillStyle = gAura;
-      ctx.fillRect(0, 0, panelW, vh);
-
-      ctx.drawImage(hexCache, 0, 0, panelW, vh);
-
-      for (let p = 0; p < 2; p++) {
-        const rProg = ((t * 0.20) + p * 0.5) % 1;
-        const rCur = 85 + rProg * (Math.min(vw, vh) * 0.36);
-        ctx.strokeStyle = `rgba(147, 197, 253, ${((1 - rProg) * 0.16).toFixed(3)})`;
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.arc(coreX, coreY, rCur, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      if (ctx.createConicGradient) {
-        const beam = ctx.createConicGradient(radarAng - 0.50, coreX, coreY);
-        beam.addColorStop(0, 'rgba(96, 165, 250, 0)');
-        beam.addColorStop(0.08, 'rgba(96, 165, 250, 0.09)');
-        beam.addColorStop(0.105, 'rgba(219, 234, 254, 0.16)');
-        beam.addColorStop(0.11, 'rgba(96, 165, 250, 0)');
-        beam.addColorStop(1, 'rgba(96, 165, 250, 0)');
-        ctx.fillStyle = beam;
-        ctx.beginPath();
-        ctx.arc(coreX, coreY, Math.max(vw, vh) * 0.72, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      const horizonY = vh * 0.72;
-      const vpY = vh * 0.36;
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, horizonY - 12, panelW, vh - horizonY + 12);
-      ctx.clip();
-      ctx.strokeStyle = 'rgba(147, 197, 253, 0.075)';
-      ctx.lineWidth = 0.8;
-      ctx.beginPath();
-      for (let i = -10; i <= 10; i++) {
-        ctx.moveTo(coreX + i * 24, vpY);
-        ctx.lineTo(coreX + i * 115, vh + 15);
-      }
-      ctx.stroke();
-      for (let row = 0; row < 9; row++) {
-        const p = ((row / 9) + (t * 0.12)) % 1;
-        const yLine = horizonY + p * p * (vh - horizonY + 10);
-        ctx.strokeStyle = `rgba(147, 197, 253, ${(0.02 + p * 0.085).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.moveTo(0, yLine);
-        ctx.lineTo(panelW, yLine);
-        ctx.stroke();
-      }
-      ctx.restore();
-
-      const Rmesh = Math.min(vw * 0.56, vh) * 0.44;
-      const ry = t * 0.14 + curX * 0.32;
-      const rx = 0.28 + curY * 0.24;
-      const cY = Math.cos(ry), sY = Math.sin(ry);
-      const cX = Math.cos(rx), sX = Math.sin(rx);
-      const fov = 760;
-
-      const pNodes = netNodes.map(n => {
-        const x1 = n.x * cY - n.z * sY;
-        const z1 = n.x * sY + n.z * cY;
-        const y2 = n.y * cX - z1 * sX;
-        const z2 = n.y * sX + z1 * cX;
-        const persp = fov / (fov - z2 * Rmesh);
-        return { x: coreX + x1 * Rmesh * persp, y: coreY + y2 * Rmesh * persp, z: z2, p: persp, phase: n.phase, isHub: n.isHub };
-      });
-
-      for (let e = 0; e < netEdges.length; e++) {
-        const a = pNodes[netEdges[e][0]], b = pNodes[netEdges[e][1]];
-        const avgZ = (a.z + b.z) * 0.5;
-        ctx.strokeStyle = `rgba(147, 197, 253, ${(0.04 + ((avgZ + 1) * 0.5) * 0.12).toFixed(3)})`;
-        ctx.lineWidth = 0.8;
-        ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.stroke();
-      }
-
-      for (let i = 0; i < pNodes.length; i++) {
-        const pn = pNodes[i];
-        const depth = (pn.z + 1) * 0.5;
-        if (depth < 0.2) continue;
-        const pulse = 0.65 + 0.35 * Math.sin(t * 2.1 + pn.phase);
-        const rad = (pn.isHub ? 3.2 : 1.7) * (0.65 + depth * 0.65) * pn.p;
-        if (pn.isHub && depth > 0.55) {
-          const gHub = ctx.createRadialGradient(pn.x, pn.y, 0, pn.x, pn.y, rad * 4);
-          gHub.addColorStop(0, `rgba(191, 219, 254, ${(0.45 * pulse).toFixed(2)})`);
-          gHub.addColorStop(1, 'rgba(96, 165, 250, 0)');
-          ctx.fillStyle = gHub;
-          ctx.beginPath();
-          ctx.arc(pn.x, pn.y, rad * 4, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.fillStyle = `rgba(219, 234, 254, ${(0.18 + depth * 0.52 * pulse).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(pn.x, pn.y, rad, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      for (let s = 0; s < streams.length; s++) {
-        const st = streams[s], src = pNodes[st.idx];
-        if (src.z < -0.25) continue;
-        const prog = (t * st.speed + st.offset) % 1;
-        const midX = (src.x + coreX) * 0.5 + (coreY - src.y) * 0.24 * st.curveSign;
-        const midY = (src.y + coreY) * 0.5 + (src.x - coreX) * 0.24 * st.curveSign;
-
-        ctx.strokeStyle = 'rgba(96, 165, 250, 0.13)';
-        ctx.lineWidth = 0.9;
-        ctx.beginPath();
-        ctx.moveTo(src.x, src.y);
-        ctx.quadraticCurveTo(midX, midY, coreX, coreY);
-        ctx.stroke();
-
-        for (let trail = 0; trail < 3; trail++) {
-          const tp = Math.max(0, prog - trail * 0.032);
-          const inv = 1 - tp;
-          const px = inv * inv * src.x + 2 * inv * tp * midX + tp * tp * coreX;
-          const py = inv * inv * src.y + 2 * inv * tp * midY + tp * tp * coreY;
-          const fade = Math.sin(tp * Math.PI) * (1 - trail * 0.34);
-          if (fade <= 0) continue;
-          ctx.fillStyle = `rgba(224, 242, 254, ${(0.88 * fade).toFixed(3)})`;
-          ctx.beginPath();
-          ctx.arc(px, py, 3.0 - trail * 0.75, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-    }
-
-    const introStart = performance.now();
-    let prevNow = introStart;
-    let spinAccum = 0;
-    const RIBBONS = 24;
-
-    function frame(now) {
-      const dt = Math.min(0.05, Math.max(0, (now - prevNow) * 0.001));
-      prevNow = now;
-      const t = (now - introStart) * 0.001;
-      const pIntro = Math.min(1, t / 0.85);
-      const sIntro = 1 - Math.pow(1 - pIntro, 3);
-
-      curX += (targetX - curX) * 0.08;
-      curY += (targetY - curY) * 0.08;
-
-      let slideEase = 0;
-      let orbPulse = 0;
-      let orbBoost = 0;
-
-      if (animPhase === 1) {
-        const p = Math.min(1, (now - slideStart) / SLIDE_DUR);
-        slideEase = easeInOutQuart(p);
-      } else if (animPhase === 2) {
-        slideEase = 1;
-        const uSec = Math.max(0, (now - lockAnimStart) * 0.001);
-        orbPulse = uSec > 0.14 ? Math.sin(Math.min(1, (uSec - 0.14) / 0.85) * Math.PI) : 0;
-        orbBoost = uSec > 0.14 ? 1.15 * Math.exp(-(uSec - 0.14) * 1.55) : 0;
-      }
-
-      spinAccum += dt * (0.42 + orbBoost);
-
-      drawSocBackground(bgCtx, t, slideEase);
-      drawBlenderLock(lockCtx, t, now);
-
-      orbCtx.clearRect(0, 0, ow, oh);
-      const cx = ow * 0.5, cy = oh * 0.5;
-      const R = Math.min(ow, oh) * 0.37 * sIntro * (1 + 0.12 * orbPulse);
-      if (R >= 3) {
-        const gOuter = orbCtx.createRadialGradient(cx - R * 0.14, cy - R * 0.16, R * 0.12, cx, cy, R * 1.24);
-        gOuter.addColorStop(0, animPhase === 2 ? 'rgba(224, 242, 254, 0.74)' : 'rgba(191, 219, 254, 0.58)');
-        gOuter.addColorStop(0.42, 'rgba(29, 99, 240, 0.44)');
-        gOuter.addColorStop(0.76, 'rgba(7, 41, 138, 0.22)');
-        gOuter.addColorStop(1, 'rgba(3, 19, 71, 0)');
-        orbCtx.fillStyle = gOuter;
-        orbCtx.beginPath();
-        orbCtx.arc(cx, cy, R * 1.24, 0, Math.PI * 2);
-        orbCtx.fill();
-
-        orbCtx.save();
-        orbCtx.globalCompositeOperation = 'lighter';
-        for (let r = 0; r < RIBBONS; r++) {
-          const frac = r / RIBBONS;
-          const tilt = frac * Math.PI + curY * 0.38;
-          const spin = spinAccum + frac * Math.PI * 2 + curX * 0.55;
-          const rad = R * (0.68 + Math.sin(frac * Math.PI) * 0.24);
-
-          orbCtx.beginPath();
-          for (let a = 0; a <= 52; a++) {
-            const ang = (a / 52) * Math.PI * 2;
-            const wave = Math.sin(ang * 3 + t * 1.45 + r * 0.5) * (R * 0.055) * sIntro;
-            const rx = (rad + wave) * Math.cos(ang);
-            const rz = (rad + wave) * Math.sin(ang);
-            const ry = Math.sin(ang * 2 + spin) * rad * 0.28;
-
-            const x3 = rx * Math.cos(spin) - rz * Math.sin(spin);
-            const z3 = rx * Math.sin(spin) + rz * Math.cos(spin);
-            const y3 = ry * Math.cos(tilt) - z3 * Math.sin(tilt);
-            const z4 = ry * Math.sin(tilt) + z3 * Math.cos(tilt);
-
-            const persp = 360 / (360 - z4);
-            const px = cx + x3 * persp;
-            const py = cy + y3 * persp;
-            if (a === 0) orbCtx.moveTo(px, py);
-            else orbCtx.lineTo(px, py);
-          }
-          orbCtx.closePath();
-          const isHero = (r % 6 === 0);
-          orbCtx.strokeStyle = isHero
-            ? (animPhase === 2 ? 'rgba(224, 242, 254, 0.38)' : 'rgba(191, 219, 254, 0.28)')
-            : 'rgba(59, 130, 246, 0.15)';
-          orbCtx.lineWidth = isHero ? 2.1 : 1.3;
-          orbCtx.stroke();
-        }
-        orbCtx.restore();
-      }
-
-      requestAnimationFrame(frame);
-    }
-    requestAnimationFrame(frame);
-  })();
-
   localStorage.removeItem('sp_token');
   localStorage.removeItem('sp_user');
 
   function togglePw() {
     const pw = document.getElementById('password');
     const eye = document.getElementById('pw-eye');
+    if (!pw || !eye) return;
     if (pw.type === 'password') {
       pw.type = 'text';
       eye.innerHTML = '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>';
@@ -2286,77 +1010,6 @@ html body div.page-container {
       pw.type = 'password';
       eye.innerHTML = '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>';
     }
-  }
-
-  const GLITCH_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@#$%&*!?';
-  function glitchReveal(el, finalText, duration = 1200) {
-    el.textContent = '';
-    const steps = 18;
-    const interval = duration / steps;
-    let step = 0;
-
-    const timer = setInterval(() => {
-      step++;
-      const progress = step / steps;
-      const resolvedLen = Math.floor(progress * finalText.length);
-
-      let display = '';
-      for (let i = 0; i < finalText.length; i++) {
-        if (i < resolvedLen) {
-          display += finalText[i];
-        } else {
-          display += GLITCH_CHARS[Math.floor(Math.random() * GLITCH_CHARS.length)];
-        }
-      }
-      el.textContent = display;
-
-      if (step >= steps) {
-        clearInterval(timer);
-        el.textContent = finalText;
-      }
-    }, interval);
-  }
-
-  function showSuccess(fullName, redirectUrl) {
-    const nameStr = (fullName || 'SYSTEM ADMIN').toString();
-    const targetUrl = redirectUrl || '/dashboard';
-
-    const split = document.getElementById('login-split');
-    const stage = document.getElementById('emblem-stage');
-    const usernameEl = document.getElementById('ls-username');
-    if (usernameEl) {
-      usernameEl.textContent = nameStr.toUpperCase();
-    }
-
-    // ACT 1 (0 -> 840ms): Pure-GPU slide across smoothly & center orb (lock stays CLOSED)
-    if (split) split.classList.add('auth-unlocking');
-    if (typeof window.__startSlideSequence === 'function') {
-      window.__startSlideSequence();
-    }
-
-    // ACT 2 (860ms+): Slide finished! Now run Blender 3D padlock unlock + reveal session
-    setTimeout(() => {
-      if (typeof window.__startLockOpenSequence === 'function') {
-        window.__startLockOpenSequence();
-      }
-      if (stage) stage.classList.add('unlocked');
-    }, 860);
-
-    setTimeout(() => {
-      if (split) split.classList.add('auth-session-show');
-    }, 1260);
-
-    if (targetUrl !== '#') {
-      setTimeout(() => {
-        window.location.href = targetUrl;
-      }, 2850);
-    }
-  }
-
-  if (new URLSearchParams(window.location.search).get('preview_success')) {
-    setTimeout(() => {
-      showSuccess('MANNAN', '#');
-    }, 650);
   }
 
   document.getElementById('login-form').addEventListener('submit', async function(e) {
@@ -2399,13 +1052,13 @@ html body div.page-container {
         full_name: data.full_name || 'System Administrator', is_admin: true,
       }));
 
-      showSuccess((data.user && data.user.username) || data.full_name || data.username || 'admin', data.redirect_url || '/dashboard');
+      window.location.href = data.redirect_url || '/dashboard';
 
     } catch (ex) {
       err.textContent = '⚠ ' + ex.message;
       err.style.display = 'block';
       btn.disabled = false;
-      btnTxt.textContent = 'ACCESS';
+      btnTxt.textContent = 'Sign in';
     }
   });
 
