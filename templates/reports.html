@@ -7,41 +7,41 @@
 <div class="fade-in no-print">
 
     <!-- MTTD / MTTR KPI Row -->
-    <div class="stats-grid" style="margin-bottom:24px" id="kpi-row">
-        <div class="card glass" style="display:flex; align-items:center; gap:16px; padding:20px">
-            <div class="stat-icon blue">
-                <svg viewBox="0 0 24 24" width="24" height="24" stroke="var(--cyan)" fill="none" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+    <div class="stats-grid" style="display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:14px; margin-bottom:20px" id="kpi-row">
+        <div class="card glass" style="display:flex; align-items:center; gap:14px; padding:14px 18px; margin:0">
+            <div class="stat-icon blue" style="width:36px; height:36px; flex-shrink:0">
+                <svg viewBox="0 0 24 24" width="20" height="20" stroke="var(--cyan)" fill="none" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
             </div>
-            <div>
-                <div class="stat-value" id="kpi-mttd" style="color:var(--cyan)">—</div>
-                <div class="stat-label">MTTD (Mean Time to Detect)</div>
-            </div>
-        </div>
-        <div class="card glass" style="display:flex; align-items:center; gap:16px; padding:20px">
-            <div class="stat-icon green">
-                <svg viewBox="0 0 24 24" width="24" height="24" stroke="var(--green)" fill="none" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
-            </div>
-            <div>
-                <div class="stat-value" id="kpi-mttr" style="color:var(--green)">—</div>
-                <div class="stat-label">MTTR (Mean Time to Resolve)</div>
+            <div style="min-width:0">
+                <div class="stat-value" id="kpi-mttd" style="color:var(--cyan); font-size:20px; line-height:1.15">—</div>
+                <div class="stat-label" style="margin-top:3px">MTTD (Mean Time to Detect)</div>
             </div>
         </div>
-        <div class="card glass" style="display:flex; align-items:center; gap:16px; padding:20px">
-            <div class="stat-icon orange">
-                <svg viewBox="0 0 24 24" width="24" height="24" stroke="var(--amber)" fill="none" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>
+        <div class="card glass" style="display:flex; align-items:center; gap:14px; padding:14px 18px; margin:0">
+            <div class="stat-icon green" style="width:36px; height:36px; flex-shrink:0">
+                <svg viewBox="0 0 24 24" width="20" height="20" stroke="var(--green)" fill="none" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
             </div>
-            <div>
-                <div class="stat-value" id="kpi-open-alerts" style="color:var(--amber)">—</div>
-                <div class="stat-label">Open Alerts (Last 24h)</div>
+            <div style="min-width:0">
+                <div class="stat-value" id="kpi-mttr" style="color:var(--green); font-size:20px; line-height:1.15">—</div>
+                <div class="stat-label" style="margin-top:3px">MTTR (Mean Time to Resolve)</div>
             </div>
         </div>
-        <div class="card glass" style="display:flex; align-items:center; gap:16px; padding:20px">
-            <div class="stat-icon red">
-                <svg viewBox="0 0 24 24" width="24" height="24" stroke="var(--red)" fill="none" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <div class="card glass" style="display:flex; align-items:center; gap:14px; padding:14px 18px; margin:0">
+            <div class="stat-icon orange" style="width:36px; height:36px; flex-shrink:0">
+                <svg viewBox="0 0 24 24" width="20" height="20" stroke="var(--amber)" fill="none" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>
             </div>
-            <div>
-                <div class="stat-value" id="kpi-sla-breach" style="color:var(--red)">0</div>
-                <div class="stat-label">SLA Breach Risk</div>
+            <div style="min-width:0">
+                <div class="stat-value" id="kpi-open-alerts" style="color:var(--amber); font-size:20px; line-height:1.15">—</div>
+                <div class="stat-label" style="margin-top:3px">Open Alerts (Last 24h)</div>
+            </div>
+        </div>
+        <div class="card glass" style="display:flex; align-items:center; gap:14px; padding:14px 18px; margin:0">
+            <div class="stat-icon red" style="width:36px; height:36px; flex-shrink:0">
+                <svg viewBox="0 0 24 24" width="20" height="20" stroke="var(--red)" fill="none" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </div>
+            <div style="min-width:0">
+                <div class="stat-value" id="kpi-sla-breach" style="color:var(--red); font-size:20px; line-height:1.15">0</div>
+                <div class="stat-label" style="margin-top:3px">SLA Breach Risk</div>
             </div>
         </div>
     </div>
