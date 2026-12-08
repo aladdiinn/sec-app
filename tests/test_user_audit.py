@@ -341,6 +341,158 @@ class TestUserAuditFeature(unittest.TestCase):
         users_scoped = _call_asgi(app_mod.app, "GET", "/api/reports/user-audit/users?project_id=all").json()["users"]
         self.assertEqual([u["username"] for u in users_scoped], [])
 
+    def test_t8_excludes_root_sudo_systemd_user_and_dedups_same_time(self):
+        now = datetime.now(timezone.utc)
+        t_iso = (now - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+        t_iso_plus1 = (now - timedelta(minutes=15) + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+        ep_in = (now - timedelta(minutes=15) + timedelta(seconds=1)).timestamp()
+
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                # Real human login arriving duplicated from auth.log and syslog + systemd-user + sudo noise
+                {"line": f"{t_iso} soc-server sshd[4100]: Accepted password for mannan from 192.168.10.179 port 51234 ssh2"},
+                {"line": f"{t_iso} soc-server sshd[4100]: pam_unix(sshd:session): session opened for user mannan(uid=1000) by (uid=0)"},
+                {"line": f"{t_iso_plus1} soc-server sshd[4100]: pam_unix(sshd:session): session opened for user mannan(uid=1000) by (uid=0)"},
+                {"line": f"{t_iso} soc-server systemd[4105]: pam_unix(systemd-user:session): session opened for user mannan(uid=1000) by (uid=0)"},
+                {"line": f"{t_iso} soc-server sudo: mannan : TTY=pts/0 ; PWD=/home/mannan ; USER=root ; COMMAND=/bin/bash"},
+                {"line": f"{t_iso} soc-server sudo: pam_unix(sudo:session): session opened for user root(uid=0) by mannan(uid=1000)"},
+                {"line": f"{t_iso} soc-server sudo: pam_unix(sudo-i:session): session opened for user root(uid=0) by mannan(uid=1000)"},
+                {"line": f"{t_iso} soc-server su[4120]: pam_unix(su:session): session opened for user root(uid=0) by mannan(uid=1000)"},
+                {"line": f"{t_iso} soc-server CRON[4130]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)"},
+                {"line": f"{t_iso} soc-server sshd[4140]: pam_unix(sshd:session): session opened for user www-data(uid=33) by (uid=0)"},
+            ],
+            audit_events=[
+                # Auditd companion USER_LOGIN + USER_START for same human session + blocked sudo/systemd events
+                {"record_type": "USER_START", "auid": "1000", "username": "mannan", "ses": "88", "epoch": ep_in, "serial": "901", "exe": "/usr/sbin/sshd", "terminal": "ssh", "line": "type=USER_START auid=1000 ses=88 acct=\"mannan\" exe=\"/usr/sbin/sshd\" terminal=ssh op=PAM:session_open"},
+                {"record_type": "USER_START", "auid": "1000", "username": "root", "ses": "89", "epoch": ep_in + 2, "serial": "902", "exe": "/usr/bin/sudo", "terminal": "/dev/pts/0", "line": "type=USER_START auid=1000 ses=89 acct=\"root\" exe=\"/usr/bin/sudo\" op=PAM:session_open"},
+                {"record_type": "USER_START", "auid": "1000", "username": "mannan", "ses": "90", "epoch": ep_in + 2, "serial": "903", "exe": "/usr/lib/systemd/systemd", "line": "type=USER_START auid=1000 ses=90 acct=\"mannan\" exe=\"/usr/lib/systemd/systemd\" op=PAM:session_open"},
+            ],
+        )
+
+        r = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual([u["username"] for u in body["users"]], ["mannan"])
+        self.assertEqual(body["total_sessions"], 1)
+        sess = body["users"][0]["sessions"][0]
+        self.assertEqual(sess["source_ip"], "192.168.10.179")
+        self.assertEqual(sess["auth_method"], "sshd/password")
+        self.assertTrue(sess["is_active"])
+
+        # Same syslog timestamp line arriving twice 1s apart without ISO prefix must still collapse to 1 row
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                {"line": "Dec  8 13:01:33 soc-server sshd[5100]: pam_unix(sshd:session): session opened for user bob(uid=1005) by (uid=0)"},
+            ],
+        )
+        time.sleep(0.05)
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                {"line": "Dec  8 13:01:33 soc-server sshd[5100]: pam_unix(sshd:session): session opened for user bob(uid=1005) by (uid=0)"},
+            ],
+        )
+        r_bob = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        bob_rec = next(u for u in r_bob["users"] if u["username"] == "bob")
+        self.assertEqual(bob_rec["session_count"], 1)
+
+    def test_t9_linked_alias_close_and_sshd_disconnect_and_v2_backfill(self):
+        now = datetime.now(timezone.utc)
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                # Create alias server record sharing IP with server 10
+                cur.execute(
+                    "INSERT INTO servers (id, name, hostname, ip, ip_address, project_id, status) VALUES "
+                    "(30, 'soc-srv-x-old', 'soc-srv-x', '10.0.1.10', '10.0.1.10', 101, 'offline');"
+                )
+                conn.commit()
+
+        # Terminal 1 opened on alias server_id 30 (T-2h), Terminal 2 opened on primary server_id 10 (T-1h)
+        t1_in = (now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+        t2_in = (now - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        t2_out = (now - timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
+        t1_out = (now - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+
+        db.record_user_audit_sessions(30, log_lines=[
+            {"line": f"{t1_in} soc-srv-x sshd[6101]: Accepted password for mannan from 192.168.10.179 port 50001 ssh2"},
+            {"line": f"{t1_in} soc-srv-x sshd[6101]: pam_unix(sshd:session): session opened for user mannan(uid=1000) by (uid=0)"},
+        ])
+        db.record_user_audit_sessions(10, log_lines=[
+            {"line": f"{t2_in} soc-srv-x sshd[6102]: Accepted password for mannan from 192.168.10.179 port 50002 ssh2"},
+            {"line": f"{t2_in} soc-srv-x sshd[6102]: pam_unix(sshd:session): session opened for user mannan(uid=1000) by (uid=0)"},
+            # Terminal 2 logs out emitting BOTH pam session closed AND sshd Disconnected
+            {"line": f"{t2_out} soc-srv-x sshd[6102]: pam_unix(sshd:session): session closed for user mannan"},
+            {"line": f"{t2_out} soc-srv-x sshd[6102]: Disconnected from user mannan 192.168.10.179 port 50002"},
+        ])
+
+        mid = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()["users"][0]
+        # Terminal 2 must be offline, Terminal 1 must STILL be online
+        self.assertEqual(mid["status"], "online")
+        self.assertEqual(len(mid["sessions"]), 2)
+        self.assertEqual(sum(1 for s in mid["sessions"] if s["is_active"]), 1)
+
+        # Now Terminal 1 disconnects via sshd Disconnected on primary server 10 across linked alias 30
+        db.record_user_audit_sessions(10, log_lines=[
+            {"line": f"{t1_out} soc-srv-x sshd[6101]: Disconnected from user mannan 192.168.10.179 port 50001"},
+            # Pre-auth invalid user disconnect must be ignored
+            {"line": f"{t1_out} soc-srv-x sshd[6999]: Disconnected from invalid user attacker 203.0.113.55 port 9999"},
+        ])
+        after = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()["users"][0]
+        self.assertEqual(after["status"], "offline")
+        self.assertEqual(sum(1 for s in after["sessions"] if s["is_active"]), 0)
+
+        # Verify v2 heavy migration wipes legacy root/systemd rows & chronologically correlates evicted + recent logs
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM user_audit_sessions;")
+                cur.execute("DELETE FROM schema_migrations WHERE version = %s;", ("20261208_user_audit_sessions_human_clean_v2",))
+                # Insert legacy polluted row directly to confirm v2 wipes it
+                cur.execute(
+                    "INSERT INTO user_audit_sessions (server_id, username, terminal, login_time, status) "
+                    "VALUES (10, 'root', 'sudo', %s, 'online');",
+                    ((now - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S"),),
+                )
+                # Put SSH open in logs_eviction_queue and close in pushed_logs
+                cur.execute(
+                    "INSERT INTO logs_eviction_queue (id, server_id, log_type, message, created_at) VALUES "
+                    "(9001, 30, 'os', %s, %s);",
+                    (
+                        f"{t1_in} soc-srv-x sshd[7100]: pam_unix(sshd:session): session opened for user evictuser(uid=1006) by (uid=0)",
+                        t1_in,
+                    ),
+                )
+                cur.execute(
+                    "INSERT INTO pushed_logs (server_id, log_type, message, created_at) VALUES "
+                    "(10, 'os', %s, %s), "
+                    "(10, 'os', %s, %s);",
+                    (
+                        f"{t1_in} soc-srv-x sudo: pam_unix(sudo:session): session opened for user root(uid=0) by evictuser(uid=1006)",
+                        t1_in,
+                        f"{t1_out} soc-srv-x sshd[7100]: pam_unix(sshd:session): session closed for user evictuser",
+                        t1_out,
+                    ),
+                )
+                conn.commit()
+
+        db.init_db(run_heavy_migrations=True)
+        bf_res = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        self.assertEqual([u["username"] for u in bf_res["users"]], ["evictuser"])
+        self.assertEqual(bf_res["users"][0]["status"], "offline")
+        self.assertIsNotNone(bf_res["users"][0]["sessions"][0]["logout_time"])
+
+        # Re-running init_db(run_heavy_migrations=True) must NOT wipe already-migrated live sessions
+        db.record_user_audit_sessions(10, log_lines=[
+            {"line": f"{t2_in} soc-srv-x sshd[7200]: pam_unix(sshd:session): session opened for user liveuser(uid=1007) by (uid=0)"},
+        ])
+        db.init_db(run_heavy_migrations=True)
+        bf_res2 = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        self.assertIn("liveuser", [u["username"] for u in bf_res2["users"]])
+
+        # Confirm log push route invokes user audit session recording
+        self.assertIn("db.record_user_audit_sessions", Path("app.py").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
