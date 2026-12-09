@@ -2896,7 +2896,7 @@ function renderModalIncidentDetails(inc, ev, targetName, fullDate) {
             <div style="flex:1; min-width:0;">
                 <div style="font-size:15px; font-weight:700; color:var(--navy); margin-bottom:4px; line-height:1.35;">${escapeHtml(titleText)}</div>
                 <div style="font-size:12.5px; color:var(--text2); line-height:1.5;">${escapeHtml(descText)}</div>
-                ${occ > 1 ? `<div style="font-size:11px; color:var(--green-1); margin-top:6px; font-weight:600;">🔄 Aggregated: Occurred ${occ} times between ${inc.first_seen ? new Date(inc.first_seen).toLocaleTimeString() : 'start'} and ${inc.last_seen ? new Date(inc.last_seen).toLocaleTimeString() : 'now'}</div>` : ''}
+                ${occ > 1 ? `<div style="font-size:11px; color:var(--green-1); margin-top:6px; font-weight:600;">🔄 Aggregated: Occurred ${occ} times between ${inc.first_seen ? new Date(inc.first_seen).toLocaleString() : 'start'} and ${inc.last_seen ? new Date(inc.last_seen).toLocaleString() : 'now'}</div>` : ''}
             </div>
             <div style="display:flex; gap:6px; flex-wrap:wrap; flex-shrink:0;">
                 ${!isClosed ? `
