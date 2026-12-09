@@ -2,7 +2,7 @@ import os, sys, time, json, socket, subprocess, glob, re, hashlib, gzip, threadi
 import urllib.request, urllib.error
 from datetime import datetime, timezone
 
-AGENT_VERSION = "2.2.0"
+AGENT_VERSION = "2.2.2"
 APP_BRAND = "BSMART SOC"
 SOC_URL = "https://soc.bsmartone.com:3443".rstrip("/")
 TARGET_IP = "$NODE_IP"
@@ -309,6 +309,7 @@ class HeartbeatThread(threading.Thread):
                 "agent_token": tok,
                 "token": tok,
                 "agent_version": AGENT_VERSION,
+                "tz_offset_seconds": _get_tz_offset_seconds(),
                 "machine_id": mid,
                 "hostname": get_node_name(),
                 "server_ip": get_node_ip(),
@@ -2871,8 +2872,12 @@ def get_bash_commands():
         if not os.path.exists(hp): continue
         try:
             size = os.path.getsize(hp)
-            pos = bash_positions.get(hp, max(0, size - 3000))
+            pos = bash_positions.get(hp)
+            if pos is None:
+                bash_positions[hp] = size
+                continue
             if size < pos: pos = 0
+            if size == pos: continue
             with open(hp, "r", errors="ignore") as f:
                 f.seek(pos)
                 for line in f:
@@ -2886,6 +2891,39 @@ def get_bash_commands():
 
 # Log tail positions per file
 log_positions = {}
+_journal_primed = set()
+_journal_seen = {}
+
+def _get_tz_offset_seconds():
+    try:
+        off = datetime.now().astimezone().utcoffset()
+        return int(off.total_seconds()) if off is not None else 0
+    except Exception:
+        return 0
+
+def _filter_unseen_journal_lines(src_key, lines):
+    seen_list = _journal_seen.setdefault(src_key, [])
+    seen_set = set(seen_list)
+    if src_key not in _journal_primed:
+        _journal_primed.add(src_key)
+        for ln in lines:
+            ln_s = ln.strip()
+            if ln_s and ln_s not in seen_set:
+                seen_list.append(ln_s)
+                seen_set.add(ln_s)
+        if len(seen_list) > 400:
+            del seen_list[:-400]
+        return []
+    fresh = []
+    for ln in lines:
+        ln_s = ln.strip()
+        if ln_s and ln_s not in seen_set:
+            seen_list.append(ln_s)
+            seen_set.add(ln_s)
+            fresh.append(ln_s)
+    if len(seen_list) > 400:
+        del seen_list[:-400]
+    return fresh
 
 def get_new_log_lines(max_lines_per_file=100):
     cat_lines = {"auth": [], "os": [], "tomcat": [], "postgres": [], "other": []}
@@ -2901,8 +2939,8 @@ def get_new_log_lines(max_lines_per_file=100):
             pos = log_positions.get(path)
             if pos is None:
                 # First start: seek to END of file — only push new real-time lines, not old history
-                # For small new files (< 10 KB) read last 50 lines as initial context
-                pos = max(0, size - 15000)
+                log_positions[path] = size
+                continue
             elif pos > size:
                 # File was rotated / truncated — restart from end of new file
                 pos = size
@@ -2950,34 +2988,28 @@ def get_new_log_lines(max_lines_per_file=100):
     if "systemd/journal" in discovered_paths or not cat_lines["os"]:
         try:
             out = subprocess.check_output(["journalctl", "-n", "35", "--no-pager", "-o", "short-iso"], stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
-            for line in out.strip().split("\n"):
-                line = line.strip()
-                if line:
-                    j_item = {"line": line, "source": "systemd/journal", "log_type": "os"}
-                    if any(tok in line for tok in ("session opened", "session closed", "Accepted ", "Disconnected from user", "Connection closed by user", "Connection reset by user", "Removed session ", "USER_START", "USER_END")):
-                        cat_lines["auth"].append(j_item)
-                    else:
-                        cat_lines["os"].append(j_item)
+            for line in _filter_unseen_journal_lines("systemd/journal", out.strip().split("\n")):
+                j_item = {"line": line, "source": "systemd/journal", "log_type": "os"}
+                if any(tok in line for tok in ("session opened", "session closed", "Accepted ", "Disconnected from user", "Connection closed by user", "Connection reset by user", "Removed session ", "USER_START", "USER_END")):
+                    cat_lines["auth"].append(j_item)
+                else:
+                    cat_lines["os"].append(j_item)
         except: pass
 
     # If systemd/tomcat registered, read from journalctl
     if "systemd/tomcat" in discovered_paths:
         try:
             out = subprocess.check_output(["journalctl", "-u", "tomcat", "-u", "tomcat9", "-u", "tomcat10", "-n", "35", "--no-pager", "-o", "short-iso"], stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
-            for line in out.strip().split("\n"):
-                line = line.strip()
-                if line:
-                    cat_lines["tomcat"].append({"line": line, "source": "systemd/tomcat", "log_type": "tomcat"})
+            for line in _filter_unseen_journal_lines("systemd/tomcat", out.strip().split("\n")):
+                cat_lines["tomcat"].append({"line": line, "source": "systemd/tomcat", "log_type": "tomcat"})
         except: pass
 
     # If systemd/postgresql registered, read from journalctl
     if "systemd/postgresql" in discovered_paths:
         try:
             out = subprocess.check_output(["journalctl", "-u", "postgresql", "-n", "35", "--no-pager", "-o", "short-iso"], stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
-            for line in out.strip().split("\n"):
-                line = line.strip()
-                if line:
-                    cat_lines["postgres"].append({"line": line, "source": "systemd/postgresql", "log_type": "postgres"})
+            for line in _filter_unseen_journal_lines("systemd/postgresql", out.strip().split("\n")):
+                cat_lines["postgres"].append({"line": line, "source": "systemd/postgresql", "log_type": "postgres"})
         except: pass
 
     # Balance lines across categories: preserve auth/session audit lines with priority
@@ -3098,6 +3130,7 @@ def main():
                 "agent_token": tok,
                 "token": tok,
                 "agent_version": AGENT_VERSION,
+                "tz_offset_seconds": _get_tz_offset_seconds(),
                 "server_ip": cur_ip,
                 "public_ip": get_public_ip(),
                 "active_sessions": get_active_sessions(),
@@ -3202,6 +3235,7 @@ def main():
                     "agent_token": tok,
                     "token": tok,
                     "machine_id": get_machine_id(),
+                    "tz_offset_seconds": _get_tz_offset_seconds(),
                     "lines": log_lines[:200]
                 }
                 ldata = json.dumps(log_payload).encode("utf-8")
