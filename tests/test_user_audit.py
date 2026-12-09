@@ -635,6 +635,166 @@ class TestUserAuditFeature(unittest.TestCase):
         self.assertIn('cat_lines["auth"]', body_txt)
         self.assertIn("type=USER_END", body_txt)
 
+    def test_t12_utmp_auditd_and_who_offline_reconciliation(self):
+        """Reconcile dropped auth.log closes using real wtmp/utmp auditd close events + who -u confirmation without fabricating timestamps."""
+        db._WHO_OFFLINE_STATE.clear()
+        now = datetime.now(timezone.utc)
+        t_login1 = now - timedelta(hours=18)
+        t_login2 = now - timedelta(hours=17)
+        t_logout1 = now - timedelta(hours=16)
+        t_stray_utmp = now - timedelta(hours=15, minutes=30)
+        t_logout2 = now - timedelta(hours=15)
+
+        # Open 2 human sessions via auth.log (with Accepted line only on #2), plus login-time utmp/wtmp writes
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                {"line": f"{t_login1.strftime('%Y-%m-%dT%H:%M:%SZ')} host sshd[1001]: pam_unix(sshd:session): session opened for user mannan(uid=1000) by (uid=0)"},
+                {"line": f"{t_login2.strftime('%Y-%m-%dT%H:%M:%SZ')} host sshd[2002]: Accepted password for mannan from 192.168.10.179 port 51200 ssh2"},
+                {"line": f"{t_login2.strftime('%Y-%m-%dT%H:%M:%SZ')} host sshd[2002]: pam_unix(sshd:session): session opened for user mannan(uid=1000) by (uid=0)"},
+            ],
+            active_sessions=[{"user": "mannan", "tty": "pts/0", "ip": "192.168.10.179"}],
+        )
+
+        # Seed login-time AND real logout-time wtmp/utmp key=session audit events (PAM close lines dropped by legacy agent slice)
+        db.record_raw_audit_events(
+            10,
+            [
+                {
+                    "serial": "9001",
+                    "epoch": f"{t_login1.timestamp() + 1.0:.3f}",
+                    "key": "session",
+                    "auid": "4294967295",
+                    "login_user": "unset",
+                    "process": "sshd",
+                    "exe": "/usr/sbin/sshd",
+                    "target_path": "/var/log/wtmp",
+                    "raw_payload": f"type=SYSCALL msg=audit({t_login1.timestamp() + 1.0:.3f}:9001): auid=4294967295 pid=1001 exe=\"/usr/sbin/sshd\" name=\"/var/log/wtmp\"",
+                },
+                {
+                    "serial": "9002",
+                    "epoch": f"{t_login2.timestamp() + 1.0:.3f}",
+                    "key": "session",
+                    "auid": "4294967295",
+                    "login_user": "unset",
+                    "process": "sshd",
+                    "exe": "/usr/sbin/sshd",
+                    "target_path": "/var/log/wtmp",
+                    "raw_payload": f"type=SYSCALL msg=audit({t_login2.timestamp() + 1.0:.3f}:9002): auid=4294967295 pid=2002 exe=\"/usr/sbin/sshd\" name=\"/var/log/wtmp\"",
+                },
+                {
+                    "serial": "9003",
+                    "epoch": f"{t_logout1.timestamp():.3f}",
+                    "key": "session",
+                    "auid": "1000",
+                    "login_user": "mannan",
+                    "process": "sshd",
+                    "exe": "/usr/sbin/sshd",
+                    "target_path": "/var/run/utmp",
+                    "raw_payload": f"type=SYSCALL msg=audit({t_logout1.timestamp():.3f}:9003): auid=1000 pid=1001 exe=\"/usr/sbin/sshd\" name=\"/var/run/utmp\"",
+                },
+                {
+                    "serial": "9004",
+                    "epoch": f"{t_logout1.timestamp() + 0.05:.3f}",
+                    "key": "session",
+                    "auid": "1000",
+                    "login_user": "mannan",
+                    "process": "sshd",
+                    "exe": "/usr/sbin/sshd",
+                    "target_path": "/var/log/wtmp",
+                    "raw_payload": f"type=SYSCALL msg=audit({t_logout1.timestamp() + 0.05:.3f}:9004): auid=1000 pid=1001 exe=\"/usr/sbin/sshd\" name=\"/var/log/wtmp\"",
+                },
+                {
+                    "serial": "9005",
+                    "epoch": f"{t_stray_utmp.timestamp():.3f}",
+                    "key": "session",
+                    "auid": "4294967295",
+                    "login_user": "unset",
+                    "process": "utempter",
+                    "exe": "/usr/libexec/utempter/utempter",
+                    "target_path": "/var/run/utmp",
+                    "raw_payload": f"type=SYSCALL msg=audit({t_stray_utmp.timestamp():.3f}:9005): auid=4294967295 pid=9999 exe=\"/usr/libexec/utempter/utempter\" name=\"/var/run/utmp\"",
+                },
+                {
+                    "serial": "9006",
+                    "epoch": f"{t_logout2.timestamp():.3f}",
+                    "key": "session",
+                    "auid": "4294967295",
+                    "login_user": "unset",
+                    "process": "systemd-update-utmp",
+                    "exe": "/lib/systemd/systemd-update-utmp",
+                    "target_path": "/var/log/wtmp",
+                    "raw_payload": f"type=SYSCALL msg=audit({t_logout2.timestamp():.3f}:9006): auid=4294967295 pid=8888 exe=\"/lib/systemd/systemd-update-utmp\" name=\"/var/log/wtmp\"",
+                },
+            ],
+        )
+
+        # Push 1 with empty who -u -> zero_streak=1 -> MUST stay active until confirmed by 2nd push
+        db.record_user_audit_sessions(10, audit_events=[], log_lines=[], active_sessions=[])
+        mid = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()["users"][0]
+        self.assertEqual(mid["status"], "online")
+        self.assertEqual(sum(1 for s in mid["sessions"] if s["is_active"]), 2)
+
+        # Push 2 with empty who -u -> zero_streak=2 -> closes BOTH sessions with real wtmp epochs (not fabricated now)
+        db.record_user_audit_sessions(10, audit_events=[], log_lines=[], active_sessions=[])
+        after = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()["users"][0]
+        self.assertEqual(after["username"], "mannan")
+        self.assertEqual(after["status"], "offline")
+        self.assertEqual(after["session_count"], 2)
+        self.assertEqual(sum(1 for s in after["sessions"] if s["is_active"]), 0)
+
+        # Verify timestamps match real recorded wtmp close epochs (~T-15h and ~T-16h), not login2 (T-17h) or now
+        sess_by_login = sorted(after["sessions"], key=lambda s: s["login_time"])
+        out1 = db._parse_db_dt(sess_by_login[0]["logout_time"])
+        out2 = db._parse_db_dt(sess_by_login[1]["logout_time"])
+        self.assertIsNotNone(out1)
+        self.assertIsNotNone(out2)
+        self.assertLess(abs((out1 - t_logout1).total_seconds()), 2.0)
+        self.assertLess(abs((out2 - t_logout2).total_seconds()), 2.0)
+
+        # Verify open session with NO wtmp/utmp close event stays "still active" even after 3 empty who -u pushes
+        t_ghost = now - timedelta(hours=2)
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[{"line": f"{t_ghost.strftime('%Y-%m-%dT%H:%M:%SZ')} host sshd[3333]: pam_unix(sshd:session): session opened for user ghostuser(uid=1002) by (uid=0)"}],
+            active_sessions=[{"user": "ghostuser", "tty": "pts/2", "ip": "10.0.0.5"}],
+        )
+        for _ in range(3):
+            db.record_user_audit_sessions(10, audit_events=[], log_lines=[], active_sessions=[])
+        res_ghost = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()["users"]
+        ghost = next(u for u in res_ghost if u["username"] == "ghostuser")
+        self.assertEqual(ghost["status"], "online")
+        self.assertIsNone(ghost["sessions"][0]["logout_time"])
+        self.assertTrue(ghost["sessions"][0]["is_active"])
+
+        # Verify very fresh login (<45s) is not prematurely checked even if who -u is empty
+        t_fresh = now - timedelta(seconds=10)
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[{"line": f"{t_fresh.strftime('%Y-%m-%dT%H:%M:%SZ')} host sshd[4444]: pam_unix(sshd:session): session opened for user freshuser(uid=1003) by (uid=0)"}],
+            active_sessions=[],
+        )
+        db.record_user_audit_sessions(
+            10,
+            audit_events=[
+                {
+                    "serial": "9010",
+                    "epoch": f"{t_fresh.timestamp() + 4.0:.3f}",
+                    "key": "session",
+                    "auid": "4294967295",
+                    "login_user": "unset",
+                    "exe": "/usr/sbin/sshd",
+                    "target_path": "/var/log/wtmp",
+                }
+            ],
+            log_lines=[],
+            active_sessions=[],
+        )
+        res_fresh = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()["users"]
+        fresh = next(u for u in res_fresh if u["username"] == "freshuser")
+        self.assertEqual(fresh["status"], "online")
+        self.assertIsNone(fresh["sessions"][0]["logout_time"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

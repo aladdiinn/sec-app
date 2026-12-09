@@ -14246,6 +14246,14 @@ _EXCLUDED_SESSION_TOOLS = {
 }
 _SSH_ACCEPTED_CACHE = {}  # {(server_id, pid, username): (ip, method, ts_epoch)}
 _SSH_CACHE_LOCK = threading.Lock()
+_WHO_OFFLINE_STATE = {}  # {(primary_server_id, username_lower): [streak, last_seen_epoch]}
+_WHO_LOCK = threading.Lock()
+_UTMP_EXCLUDED_BIN_NAMES = frozenset({
+    "cron", "crond", "anacron", "sudo", "su", "runuser",
+    "polkitd", "pkexec", "chpasswd", "passwd", "useradd",
+    "usermod", "groupadd", "tmux", "screen", "logrotate",
+    "rsyslogd", "systemd-journald",
+})
 
 
 def _is_human_login_identity(username: Optional[str], uid_str: Optional[str] = None) -> bool:
@@ -15009,9 +15017,480 @@ def _apply_session_signal(cur, is_sqlite: bool, server_id: int, sig: dict, linke
     return 0
 
 
-def record_user_audit_sessions(server_id: int, audit_events: list = None, log_lines: list = None) -> int:
+def _extract_row_pid(raw_text: Optional[str], audit_session_id: Optional[str] = None) -> Optional[str]:
+    ses = str(audit_session_id or "").strip()
+    if ses.startswith("pid:"):
+        val = ses[4:].strip()
+        if val.isdigit():
+            return val
+    txt = str(raw_text or "")
+    if not txt:
+        return None
+    m = re.search(r'\[(\d+)\]:', txt) or re.search(r'\bpid=(\d+)\b', txt)
+    return m.group(1) if m else None
+
+
+def _extract_utmp_event_meta(ev: dict, is_db_row: bool = False) -> Optional[dict]:
+    if not isinstance(ev, dict):
+        return None
+    audit_key = str(ev.get("audit_key") or ev.get("key") or "").strip().lower()
+    target_path = str(ev.get("target_path") or ev.get("name") or "").strip().lower()
+    raw_payload = str(ev.get("raw_payload") or ev.get("line") or ev.get("raw") or ev.get("raw_line") or "").strip()
+    raw_low = raw_payload.lower()
+    exe = str(ev.get("exe") or "").strip()
+    if not exe and raw_payload:
+        m_exe = re.search(r'\bexe="([^"]+)"', raw_payload)
+        if m_exe:
+            exe = m_exe.group(1)
+    proc = str(ev.get("process") or ev.get("comm") or "").strip()
+    if not proc and raw_payload:
+        m_proc = re.search(r'\bcomm="([^"]+)"', raw_payload)
+        if m_proc:
+            proc = m_proc.group(1)
+
+    has_wtmp = ("wtmp" in target_path) or ("wtmp" in raw_low)
+    has_utmp = ("utmp" in target_path) or ("utmp" in raw_low)
+    if ("btmp" in target_path or "lastlog" in target_path or "faillog" in target_path) and not (has_wtmp or has_utmp):
+        return None
+    if audit_key != "session" and not (has_wtmp or has_utmp):
+        return None
+
+    bin_exe = os.path.basename(exe.strip('"')).lower() if exe else ""
+    bin_proc = proc.strip('"').lower() if proc else ""
+    if (bin_exe in _UTMP_EXCLUDED_BIN_NAMES) or (bin_proc in _UTMP_EXCLUDED_BIN_NAMES):
+        return None
+
+    serial = str(ev.get("audit_serial") or ev.get("serial") or "").strip() or None
+    epoch = str(ev.get("audit_epoch") or ev.get("epoch") or "").strip() or None
+    fallback_dt = _parse_db_dt(ev.get("created_at")) if is_db_row else None
+    ts = _parse_audit_event_ts(epoch, fallback_dt=fallback_dt)
+
+    auid = str(ev.get("auid") or "").strip()
+    if not auid and raw_payload:
+        m_auid = re.search(r'\bauid=(\d+)', raw_payload)
+        if m_auid:
+            auid = m_auid.group(1)
+    if auid.lower() in ("-1", "4294967295", "unset", "none"):
+        auid = ""
+
+    pid = str(ev.get("pid") or "").strip()
+    if not pid and raw_payload:
+        m_pid = re.search(r'\bpid=(\d+)', raw_payload)
+        if m_pid:
+            pid = m_pid.group(1)
+    if not pid.isdigit():
+        pid = None
+
+    ses = str(ev.get("ses") or ev.get("audit_session_id") or "").strip()
+    if not ses and raw_payload:
+        m_ses = re.search(r'\bses=(\d+)', raw_payload)
+        if m_ses:
+            ses = m_ses.group(1)
+    if ses.lower() in ("", "-1", "4294967295", "unset", "none"):
+        ses = None
+
+    raw_lu = str(ev.get("login_user") or ev.get("username") or "").strip()
+    lu_low = raw_lu.lower()
+    human_user = None
+    if lu_low not in ("", "unset", "unknown", "(unknown)", "none", "root", "-1", "4294967295"):
+        if _is_human_login_identity(raw_lu, auid):
+            human_user = lu_low
+
+    is_pref_src = has_wtmp or any(tok in bin_exe for tok in ("sshd", "login", "systemd", "utempter"))
+    return {
+        "serial": serial,
+        "epoch": epoch,
+        "ts": ts,
+        "pid": pid,
+        "ses": ses,
+        "auid": auid,
+        "human_user": human_user,
+        "has_wtmp": has_wtmp,
+        "has_utmp": has_utmp,
+        "bin_exe": bin_exe,
+        "is_pref_src": is_pref_src,
+        "raw_payload": raw_payload or f"audit(key={audit_key or 'session'}, path={target_path or 'utmp/wtmp'})",
+    }
+
+
+def _reconcile_utmp_closes_with_who(
+    cur,
+    is_sqlite: bool,
+    server_id: int,
+    linked_ids: list,
+    active_sessions,
+    current_audit_events: list = None,
+) -> int:
+    """Reconcile unclosed sessions when `who -u` reports 0 active logins AND real `utmp`/`wtmp` audit close events exist.
+
+    Strictly preserves Accuracy Requirement 4: never fabricates or guesses a logout timestamp from
+    heartbeats or `who -u` timestamps alone; only applies an actual recorded `utmp`/`wtmp` audit event.
+    """
+    if not isinstance(active_sessions, list):
+        return 0
+    sids = sorted({int(x) for x in (linked_ids or [server_id]) if x})
+    if not sids:
+        return 0
+    primary_sid = sids[0]
+    ph_sid = ", ".join(["%s"] * len(sids))
+
+    who_users_online = set()
+    for entry in active_sessions:
+        if isinstance(entry, dict):
+            u = str(entry.get("user") or entry.get("username") or "").strip().lower()
+            if u:
+                who_users_online.add(u)
+        elif isinstance(entry, str) and entry.strip():
+            who_users_online.add(entry.strip().lower())
+
+    cur.execute(
+        f"""
+        SELECT id, server_id, username, auid, audit_session_id, login_time,
+               open_audit_serial, open_audit_epoch, raw_open_event
+        FROM user_audit_sessions
+        WHERE server_id IN ({ph_sid})
+          AND logout_time IS NULL
+        ORDER BY login_time ASC, id ASC;
+        """,
+        tuple(sids),
+    )
+    open_rows = [dict(r) for r in (cur.fetchall() or [])]
+
+    now_utc = datetime.now(timezone.utc)
+    now_epoch = time.time()
+
+    with _WHO_LOCK:
+        for u_on in who_users_online:
+            _WHO_OFFLINE_STATE[(primary_sid, u_on)] = [0, now_epoch]
+        if not open_rows:
+            for k in [k for k in _WHO_OFFLINE_STATE if k[0] == primary_sid and k[1] not in who_users_online]:
+                _WHO_OFFLINE_STATE.pop(k, None)
+            return 0
+        seen_open_users = set()
+        user_streaks = {}
+        for row in open_rows:
+            u_low = str(row.get("username") or "").strip().lower()
+            if not u_low or u_low in seen_open_users:
+                continue
+            seen_open_users.add(u_low)
+            if u_low in who_users_online:
+                _WHO_OFFLINE_STATE[(primary_sid, u_low)] = [0, now_epoch]
+                user_streaks[u_low] = 0
+            else:
+                prev = _WHO_OFFLINE_STATE.get((primary_sid, u_low))
+                if not prev or (now_epoch - prev[1]) > 180.0:
+                    nxt = 1
+                else:
+                    nxt = int(prev[0]) + 1
+                _WHO_OFFLINE_STATE[(primary_sid, u_low)] = [nxt, now_epoch]
+                user_streaks[u_low] = nxt
+
+    candidate_rows = []
+    min_login_dt = None
+    for row in open_rows:
+        u_low = str(row.get("username") or "").strip().lower()
+        if user_streaks.get(u_low, 0) < 2:
+            continue
+        login_dt = _parse_db_dt(row.get("login_time"))
+        if not login_dt or (now_utc - login_dt).total_seconds() < 45.0:
+            continue
+        row["_login_dt"] = login_dt
+        row["_u_low"] = u_low
+        row["_pid"] = _extract_row_pid(row.get("raw_open_event"), row.get("audit_session_id"))
+        row["_ses_num"] = str(row.get("audit_session_id") or "").strip() if str(row.get("audit_session_id") or "").strip().isdigit() else None
+        candidate_rows.append(row)
+        if min_login_dt is None or login_dt < min_login_dt:
+            min_login_dt = login_dt
+
+    if not candidate_rows or min_login_dt is None:
+        return 0
+
+    sess_cutoff = _db_ts_param(min_login_dt - timedelta(minutes=2), is_sqlite)
+    raw_cutoff = _db_ts_param(min_login_dt - timedelta(days=2), is_sqlite)
+
+    cur.execute(
+        f"""
+        SELECT id, username, auid, audit_session_id, login_time, logout_time,
+               close_audit_serial, close_audit_epoch, raw_open_event, raw_close_event
+        FROM user_audit_sessions
+        WHERE server_id IN ({ph_sid})
+          AND (login_time >= %s OR logout_time IS NULL);
+        """,
+        tuple(sids) + (sess_cutoff,),
+    )
+    all_recent_sessions = [dict(r) for r in (cur.fetchall() or [])]
+
+    cur.execute(
+        f"""
+        SELECT audit_serial, audit_epoch, audit_key, auid, login_user, process, exe, target_path, raw_payload, created_at
+        FROM raw_audit_events
+        WHERE server_id IN ({ph_sid})
+          AND created_at >= %s
+          AND (
+              audit_key = 'session'
+              OR LOWER(COALESCE(target_path, '')) LIKE %s
+              OR LOWER(COALESCE(target_path, '')) LIKE %s
+              OR LOWER(COALESCE(raw_payload, '')) LIKE %s
+              OR LOWER(COALESCE(raw_payload, '')) LIKE %s
+          )
+        ORDER BY created_at DESC, id DESC
+        LIMIT 2000;
+        """,
+        tuple(sids) + (raw_cutoff, "%utmp%", "%wtmp%", "%utmp%", "%wtmp%"),
+    )
+    raw_rows = [dict(r) for r in (cur.fetchall() or [])]
+
+    by_key = {}
+    fallback_evs = []
+    for ev_src, is_db in ([(r, True) for r in raw_rows] + [(e, False) for e in (current_audit_events or [])]):
+        meta = _extract_utmp_event_meta(ev_src, is_db_row=is_db)
+        if not meta:
+            continue
+        if meta["serial"] and meta["epoch"]:
+            k = (meta["serial"], meta["epoch"])
+            ex = by_key.get(k)
+            if not ex:
+                by_key[k] = meta
+            else:
+                ex["has_wtmp"] = ex["has_wtmp"] or meta["has_wtmp"]
+                ex["has_utmp"] = ex["has_utmp"] or meta["has_utmp"]
+                ex["is_pref_src"] = ex["is_pref_src"] or meta["is_pref_src"]
+                if not ex["pid"] and meta["pid"]:
+                    ex["pid"] = meta["pid"]
+                if not ex["ses"] and meta["ses"]:
+                    ex["ses"] = meta["ses"]
+                if not ex["human_user"] and meta["human_user"]:
+                    ex["human_user"] = meta["human_user"]
+                if not ex["auid"] and meta["auid"]:
+                    ex["auid"] = meta["auid"]
+        else:
+            fallback_evs.append(meta)
+
+    raw_metas = list(by_key.values()) + fallback_evs
+    if not raw_metas:
+        return 0
+    raw_metas.sort(key=lambda m: (m["ts"], m.get("serial") or ""))
+
+    clusters = []
+    for m in raw_metas:
+        merged = False
+        if clusters:
+            prev = clusters[-1]
+            dt_gap = (m["ts"] - prev["ts"]).total_seconds()
+            same_pid = bool(m["pid"] and m["pid"] in prev["pids"])
+            same_ses = bool(m["ses"] and m["ses"] in prev["sess"])
+            pid_conflict = bool(m["pid"] and prev["pids"] and m["pid"] not in prev["pids"])
+            ses_conflict = bool(m["ses"] and prev["sess"] and m["ses"] not in prev["sess"])
+            complementary_utmp_wtmp = (
+                dt_gap <= 1.0
+                and not pid_conflict
+                and not ses_conflict
+                and (not prev["bin_exe"] or not m["bin_exe"] or prev["bin_exe"] == m["bin_exe"])
+                and ((m["has_wtmp"] and not prev["has_wtmp"]) or (m["has_utmp"] and not m["has_utmp"] and not prev["has_wtmp"]))
+            )
+            if (dt_gap <= 1.5 and (same_pid or same_ses)) or complementary_utmp_wtmp:
+                if m["ts"] > prev["ts"]:
+                    prev["ts"] = m["ts"]
+                if m["has_wtmp"] and not prev["has_wtmp"]:
+                    prev["serial"] = m["serial"] or prev["serial"]
+                    prev["epoch"] = m["epoch"] or prev["epoch"]
+                    prev["raw_payload"] = m["raw_payload"] or prev["raw_payload"]
+                prev["has_wtmp"] = prev["has_wtmp"] or m["has_wtmp"]
+                prev["has_utmp"] = prev["has_utmp"] or m["has_utmp"]
+                prev["is_pref_src"] = prev["is_pref_src"] or m["is_pref_src"]
+                if m["pid"]:
+                    prev["pids"].add(m["pid"])
+                if m["ses"]:
+                    prev["sess"].add(m["ses"])
+                if m["auid"]:
+                    prev["auids"].add(m["auid"])
+                if m["human_user"]:
+                    prev["human_users"].add(m["human_user"])
+                if m["serial"] and m["epoch"]:
+                    prev["serial_epochs"].add((m["serial"], m["epoch"]))
+                merged = True
+        if not merged:
+            se_set = {(m["serial"], m["epoch"])} if (m["serial"] and m["epoch"]) else set()
+            clusters.append({
+                "ts": m["ts"],
+                "serial": m["serial"],
+                "epoch": m["epoch"],
+                "pids": {m["pid"]} if m["pid"] else set(),
+                "sess": {m["ses"]} if m["ses"] else set(),
+                "auids": {m["auid"]} if m["auid"] else set(),
+                "human_users": {m["human_user"]} if m["human_user"] else set(),
+                "has_wtmp": m["has_wtmp"],
+                "has_utmp": m["has_utmp"],
+                "is_pref_src": m["is_pref_src"],
+                "bin_exe": m["bin_exe"],
+                "raw_payload": m["raw_payload"],
+                "serial_epochs": se_set,
+            })
+
+    used_close_audit_keys = set()
+    login_windows = []
+    logout_windows = []
+    known_other_sess = set()
+    cand_id_set = {int(c["id"]) for c in candidate_rows}
+    cand_sess_pids = set()
+    for c in candidate_rows:
+        if c["_ses_num"]:
+            cand_sess_pids.add(("ses", c["_ses_num"]))
+        if c["_pid"]:
+            cand_sess_pids.add(("pid", c["_pid"]))
+
+    for r in all_recent_sessions:
+        rid = int(r["id"])
+        rses = str(r.get("audit_session_id") or "").strip()
+        rses_num = rses if rses.isdigit() else None
+        rpid = _extract_row_pid(r.get("raw_open_event"), rses)
+        if rid not in cand_id_set and rses_num:
+            known_other_sess.add(rses_num)
+        l_dt = _parse_db_dt(r.get("login_time"))
+        if l_dt:
+            login_windows.append((l_dt, rses_num, rpid))
+        if r.get("close_audit_serial") and r.get("close_audit_epoch"):
+            used_close_audit_keys.add((str(r["close_audit_serial"]), str(r["close_audit_epoch"])))
+        o_dt = _parse_db_dt(r.get("logout_time"))
+        if o_dt:
+            cpid = _extract_row_pid(r.get("raw_close_event"), rses)
+            logout_windows.append((o_dt, rses_num, rpid, cpid))
+
+    cand_ses_set = {v for k, v in cand_sess_pids if k == "ses"}
+    cand_pid_set = {v for k, v in cand_sess_pids if k == "pid"}
+
+    filtered_clusters = []
+    for idx_c, cl in enumerate(clusters):
+        if cl["serial_epochs"] & used_close_audit_keys:
+            continue
+        ts_c = cl["ts"]
+        matches_cand = bool((cl["sess"] & cand_ses_set) or (cl["pids"] & cand_pid_set))
+
+        skip_as_login = False
+        for l_dt, rses_num, rpid in login_windows:
+            delta = (ts_c - l_dt).total_seconds()
+            if -5.0 <= delta <= 8.0:
+                matches_login_row = bool((rses_num and rses_num in cl["sess"]) or (rpid and rpid in cl["pids"]))
+                if matches_login_row or not matches_cand:
+                    skip_as_login = True
+                    break
+        if skip_as_login:
+            continue
+
+        skip_as_closed = False
+        for o_dt, rses_num, rpid, cpid in logout_windows:
+            delta = (ts_c - o_dt).total_seconds()
+            if -5.0 <= delta <= 8.0:
+                matches_closed_row = bool(
+                    (rses_num and rses_num in cl["sess"])
+                    or (rpid and rpid in cl["pids"])
+                    or (cpid and cpid in cl["pids"])
+                )
+                if matches_closed_row or not matches_cand:
+                    skip_as_closed = True
+                    break
+        if skip_as_closed:
+            continue
+
+        cl["_idx"] = idx_c
+        filtered_clusters.append(cl)
+
+    if not filtered_clusters:
+        return 0
+
+    def _is_compatible(cand_row: dict, cl: dict) -> bool:
+        if cl["ts"] <= cand_row["_login_dt"] + timedelta(seconds=3):
+            return False
+        if cl["human_users"] and cand_row["_u_low"] not in cl["human_users"]:
+            return False
+        c_auid = str(cand_row.get("auid") or "").strip()
+        non_daemon_auids = {a for a in cl["auids"] if a not in ("", "0")}
+        if non_daemon_auids and c_auid not in ("", "0", "-1", "4294967295"):
+            if c_auid not in non_daemon_auids:
+                return False
+        c_ses = cand_row["_ses_num"]
+        if cl["sess"] and (not c_ses or c_ses not in cl["sess"]) and (cl["sess"] <= known_other_sess):
+            return False
+        return True
+
+    consumed_clusters = set()
+    assignments = []  # [(cand_row, cluster)]
+
+    # Pass 1: exact audit session ID or PID match
+    remaining_cands = []
+    for cand in candidate_rows:
+        exact_matches = [
+            cl for cl in filtered_clusters
+            if cl["_idx"] not in consumed_clusters
+            and _is_compatible(cand, cl)
+            and (
+                (cand["_ses_num"] and cand["_ses_num"] in cl["sess"])
+                or (cand["_pid"] and cand["_pid"] in cl["pids"])
+            )
+        ]
+        if exact_matches:
+            best_cl = max(
+                exact_matches,
+                key=lambda cl: (1 if cl["has_wtmp"] else 0, 1 if cl["is_pref_src"] else 0, cl["ts"]),
+            )
+            consumed_clusters.add(best_cl["_idx"])
+            assignments.append((cand, best_cl))
+        else:
+            remaining_cands.append(cand)
+
+    # Pass 2: newest-to-oldest remaining open candidates -> best unused close cluster (`wtmp` + `sshd` + latest ts)
+    remaining_cands.sort(key=lambda r: (r["_login_dt"], int(r["id"])), reverse=True)
+    for cand in remaining_cands:
+        avail = [
+            cl for cl in filtered_clusters
+            if cl["_idx"] not in consumed_clusters and _is_compatible(cand, cl)
+        ]
+        if not avail:
+            continue
+        best_cl = max(
+            avail,
+            key=lambda cl: (1 if cl["has_wtmp"] else 0, 1 if cl["is_pref_src"] else 0, cl["ts"]),
+        )
+        consumed_clusters.add(best_cl["_idx"])
+        assignments.append((cand, best_cl))
+
+    closed_count = 0
+    for cand, cl in assignments:
+        close_dt = cl["ts"]
+        dur_sec = max(0, int((close_dt - cand["_login_dt"]).total_seconds()))
+        cur.execute(
+            """
+            UPDATE user_audit_sessions
+            SET logout_time = %s,
+                duration_seconds = %s,
+                status = 'offline',
+                close_audit_serial = %s,
+                close_audit_epoch = %s,
+                raw_close_event = %s
+            WHERE id = %s AND logout_time IS NULL;
+            """,
+            (
+                _db_ts_param(close_dt, is_sqlite),
+                dur_sec,
+                cl["serial"],
+                cl["epoch"],
+                cl["raw_payload"],
+                int(cand["id"]),
+            ),
+        )
+        if getattr(cur, "rowcount", 1):
+            closed_count += 1
+    return closed_count
+
+
+def record_user_audit_sessions(
+    server_id: int,
+    audit_events: list = None,
+    log_lines: list = None,
+    active_sessions: list = None,
+) -> int:
     """Record real OS human session open/close events from auditd and PAM auth logs for a server."""
-    if not server_id or (not audit_events and not log_lines):
+    if not server_id or (not audit_events and not log_lines and active_sessions is None):
         return 0
     linked_ids = get_linked_server_ids(server_id) or [int(server_id)]
     signals = []
@@ -15024,7 +15503,7 @@ def record_user_audit_sessions(server_id: int, audit_events: list = None, log_li
         sig = _extract_session_signal_from_log_line(server_id, line_txt, linked_ids=linked_ids)
         if sig:
             signals.append(sig)
-    if not signals:
+    if not signals and active_sessions is None:
         return 0
 
     signals.sort(key=lambda s: (_parse_db_dt(s.get("timestamp")) or datetime.now(timezone.utc), 0 if s.get("action") == "open" else 1))
@@ -15037,6 +15516,15 @@ def record_user_audit_sessions(server_id: int, audit_events: list = None, log_li
             is_sqlite = _is_sqlite_cursor(cur)
             for sig in signals:
                 changed += _apply_session_signal(cur, is_sqlite, int(server_id), sig, linked_ids=linked_ids)
+            if active_sessions is not None:
+                changed += _reconcile_utmp_closes_with_who(
+                    cur,
+                    is_sqlite,
+                    int(server_id),
+                    linked_ids,
+                    active_sessions,
+                    current_audit_events=audit_events,
+                )
             if hasattr(conn, "commit"):
                 conn.commit()
         return changed
