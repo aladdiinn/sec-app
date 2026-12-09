@@ -450,7 +450,7 @@
                     notifList.innerHTML = res.map(n => `
                         <div class="notif-item ${n.is_read ? '' : 'unread'}" onclick="window.location.href='/cases/${n.case_id}'">
                             <div class="notif-msg">${n.message}</div>
-                            <div class="notif-time">${new Date(n.created_at).toLocaleTimeString()}</div>
+                            <div class="notif-time">${new Date(n.created_at).toLocaleString()}</div>
                         </div>
                     `).join('');
                 }

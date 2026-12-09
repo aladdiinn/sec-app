@@ -539,6 +539,12 @@ let currentAppDetails = null;
 let cachedEvents = [];
 let eventRefreshTimer = null;
 
+function formatAppDateTime(val) {
+    if (!val) return '';
+    const d = new Date(val);
+    return isNaN(d.getTime()) ? String(val) : d.toLocaleString();
+}
+
 // Modal Open & Close
 async function openAppDetailsModal(id) {
     activeModalAppId = id;
@@ -1059,7 +1065,7 @@ async function loadAppEvents(appId, silent = false) {
                         else if (ev.severity === 'medium') { sevBg = 'rgba(56,189,248,0.2)'; sevFg = 'var(--cyan)'; }
 
                         const isClosed = ev.status === 'closed';
-                        const timeStr = ev.event_time ? new Date(ev.event_time).toLocaleTimeString() : 'now';
+                        const timeStr = ev.event_time ? formatAppDateTime(ev.event_time) : 'now';
                         const hasUrlPath = Boolean(ev.url_path && ev.url_path !== '-');
                         const safePath = hasUrlPath ? redactClientParams(ev.url_path) : '';
                         const safeLogFile = ev.log_file || '';
@@ -1239,7 +1245,7 @@ async function loadAppIncidents(appId) {
                             </div>
                         </div>
                         <div style="text-align:right">
-                            <div style="font-size:11px; color:var(--text3)">Last seen: <b>${i.last_event_at ? new Date(i.last_event_at).toLocaleTimeString() : 'now'}</b></div>
+                            <div style="font-size:11px; color:var(--text3)">Last seen: <b>${i.last_event_at ? formatAppDateTime(i.last_event_at) : 'now'}</b></div>
                             <div style="margin-top:6px">
                                 <div style="display:flex; gap:4px; align-items:center; justify-content:flex-end">
                                     <button class="btn btn-ghost" onclick="event.preventDefault(); event.stopPropagation(); submitVerdict('incident', ${i.id}, 'true_positive', '${escapeHtml(i.title)}')" style="font-size:10px; padding:3px 8px; color:var(--cyan)" title="Confirm True Positive">✓ True</button>
@@ -1284,7 +1290,7 @@ async function loadAppIncidents(appId) {
                             ${timeline.map((step, idx) => `
                             <div style="display:flex; align-items:center; gap:8px; font-size:11px; background:var(--bg); padding:6px 10px; border-radius:6px; border:1px solid var(--border)">
                                 <span style="font-weight:700; color:var(--cyan); font-family:var(--font-mono), monospace">#${idx+1}</span>
-                                <span style="color:var(--text3); font-size:10px">${step.event_time ? new Date(step.event_time).toLocaleTimeString() : ''}</span>
+                                <span style="color:var(--text3); font-size:10px; white-space:nowrap">${step.event_time ? formatAppDateTime(step.event_time) : ''}</span>
                                 <span style="color:var(--text); font-weight:600">${escapeHtml(step.rule_name || '')}:</span>
                                 <span style="color:var(--text2); font-family:var(--font-mono), monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${escapeHtml(redactClientParams(step.step_summary || ''))}</span>
                             </div>
@@ -1424,8 +1430,8 @@ async function loadAppUsers(appId) {
                                     ${u.peak_severity || 'info'}
                                 </span>
                             </td>
-                            <td style="padding:8px 12px; color:var(--text3)">${u.first_seen ? new Date(u.first_seen).toLocaleTimeString() : '-'}</td>
-                            <td style="padding:8px 12px; color:var(--text3)">${u.last_seen ? new Date(u.last_seen).toLocaleTimeString() : '-'}</td>
+                            <td style="padding:8px 12px; color:var(--text3)">${u.first_seen ? formatAppDateTime(u.first_seen) : '-'}</td>
+                            <td style="padding:8px 12px; color:var(--text3)">${u.last_seen ? formatAppDateTime(u.last_seen) : '-'}</td>
                             <td style="padding:8px 12px; text-align:right">
                                 ${isClosed ? `
                                     <span class="badge" title="Closed by ${escapeHtml(u.closed_by || 'user')}${u.closed_note ? ': ' + escapeHtml(u.closed_note) : ''}" style="background:rgba(16,185,129,0.15); color:var(--green); border:1px solid rgba(16,185,129,0.3); font-size:9px; cursor:pointer" onclick="batchReopenRows('users', '${escapeHtml(rowKey)}')">
@@ -1596,7 +1602,7 @@ async function generateTabReport(tab, isPreview=false) {
                                 const sevFg = sevLow === 'critical' ? '#dc2626' : (sevLow === 'high' ? '#d97706' : (sevLow === 'medium' ? '#0284c7' : '#475569'));
                                 return `
                                 <tr style="border-bottom:1px solid #f1f5f9">
-                                    <td style="padding:6px 8px; color:#64748b; white-space:nowrap; vertical-align:top">${ev.event_time ? new Date(ev.event_time).toLocaleTimeString() : '-'}</td>
+                                    <td style="padding:6px 8px; color:#64748b; white-space:nowrap; vertical-align:top">${ev.event_time ? formatAppDateTime(ev.event_time) : '-'}</td>
                                     <td style="padding:6px 8px; font-weight:bold; white-space:nowrap; vertical-align:top">${escapeHtml(ev.event_type || 'HTTP')}</td>
                                     <td style="padding:6px 8px; white-space:nowrap; vertical-align:top"><span style="padding:1px 6px; border-radius:3px; font-size:9.5px; font-weight:bold; text-transform:uppercase; background:${sevBg}; color:${sevFg}">${escapeHtml(ev.severity)}</span></td>
                                     <td style="padding:6px 8px; font-family:monospace; white-space:nowrap; vertical-align:top">${escapeHtml(ev.client_ip || '-')} ${ev.user_name ? `(${escapeHtml(ev.user_name)})` : ''}</td>
@@ -1629,7 +1635,7 @@ async function generateTabReport(tab, isPreview=false) {
                             <div style="font-size:11.5px; color:#475569; margin-top:4px">Attacker: <b>${escapeHtml(i.client_ip || i.attacker_key || 'Unknown')}</b> • Severity: <b>${i.severity}</b> • Events: <b>${i.events_count}</b></div>
                             ${i.timeline && i.timeline.length ? `
                                 <div style="margin-top:6px; font-size:11px; color:#334155">
-                                    ${i.timeline.map((st, idx) => `<div>#${idx+1} ${st.event_time ? new Date(st.event_time).toLocaleTimeString() : ''} - <b>${escapeHtml(st.rule_name || '')}</b>: <code style="word-break:break-all; overflow-wrap:anywhere">${escapeHtml(st.step_summary || '')}</code></div>`).join('')}
+                                    ${i.timeline.map((st, idx) => `<div>#${idx+1} ${st.event_time ? formatAppDateTime(st.event_time) : ''} - <b>${escapeHtml(st.rule_name || '')}</b>: <code style="word-break:break-all; overflow-wrap:anywhere">${escapeHtml(st.step_summary || '')}</code></div>`).join('')}
                                 </div>
                             ` : ''}
                         </div>

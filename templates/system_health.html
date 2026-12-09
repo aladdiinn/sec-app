@@ -85,7 +85,7 @@
             `).join('');
 
             document.getElementById('db-lag').innerText = data.db.replication_lag_ms + 'ms';
-            document.getElementById('db-backup').innerText = new Date(data.db.last_backup).toLocaleTimeString();
+            document.getElementById('db-backup').innerText = new Date(data.db.last_backup).toLocaleString();
         } catch (e) { showToast('Failed to load system health', 'error'); }
     }
 
