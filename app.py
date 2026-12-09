@@ -3815,6 +3815,7 @@ AUDIT_EOF
     add_path_watch /var/log/faillog wa logins
     add_path_watch /var/log/lastlog wa logins
     add_path_watch /var/run/utmp wa session
+    add_path_watch /run/utmp wa session
     add_path_watch /var/log/wtmp wa session
     add_path_watch /var/log/btmp wa session
 
@@ -5840,7 +5841,12 @@ def _handle_agent_push_sync(request: Request, data: dict):
                 logger.debug(f"Error recording raw audit events: {e_raw}")
 
     try:
-        db.record_user_audit_sessions(server_id, audit_events=data.get("audit_events", []), log_lines=logs)
+        db.record_user_audit_sessions(
+            server_id,
+            audit_events=data.get("audit_events", []),
+            log_lines=logs,
+            active_sessions=data.get("active_sessions"),
+        )
     except Exception as e_uas:
         logger.warning(f"Error recording user audit sessions: {e_uas}")
 
