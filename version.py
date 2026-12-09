@@ -7,8 +7,8 @@ verify autonomous agent self-updates.
 import re
 
 PLATFORM_VERSION = "2.2.0"
-AGENT_VERSION = "2.2.0"
-COLLECTOR_VERSION = "2.2.0"
+AGENT_VERSION = "2.2.1"
+COLLECTOR_VERSION = "2.2.1"
 MIN_SUPPORTED_AGENT_VERSION = "1.6.0"
 
 # Ed25519 Public Key embedded in all agents to verify update manifests

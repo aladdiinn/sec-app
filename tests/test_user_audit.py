@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode
@@ -794,6 +795,110 @@ class TestUserAuditFeature(unittest.TestCase):
         fresh = next(u for u in res_fresh if u["username"] == "freshuser")
         self.assertEqual(fresh["status"], "online")
         self.assertIsNone(fresh["sessions"][0]["logout_time"])
+
+    def test_t13_sssd_domain_uids_raw_path_and_non_destructive_backfill(self):
+        """Accept AD/SSSD human UIDs (>= 65534), reject nobody(65534), capture raw_audit path, and isolate reconcile errors."""
+        now = datetime.now(timezone.utc)
+        t_open = now - timedelta(minutes=20)
+        t_close = now - timedelta(minutes=5)
+
+        # 1. Exact production format from server 58 (`sangamanath.b`, uid=1742601114) must open & close cleanly
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                {"line": f"{t_open.strftime('%Y-%m-%dT%H:%M:%SZ')} jaidcplapisrv01 sshd[3939173]: Accepted password for sangamanath.b from 10.10.10.30 port 50528 ssh2"},
+                {"line": f"{t_open.strftime('%Y-%m-%dT%H:%M:%SZ')} jaidcplapisrv01 sshd[3939173]: pam_unix(sshd:session): session opened for user sangamanath.b(uid=1742601114) by (uid=0)"},
+            ],
+        )
+        res1 = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        sang = next((u for u in res1["users"] if u["username"] == "sangamanath.b"), None)
+        self.assertIsNotNone(sang)
+        self.assertEqual(sang["status"], "online")
+        self.assertEqual(sang["auid"], "1742601114")
+        self.assertEqual(sang["sessions"][0]["source_ip"], "10.10.10.30")
+
+        # Close via auditd USER_END with acct="(unknown)" fallback to username + SSSD auid=1742601114
+        db.record_user_audit_sessions(
+            10,
+            audit_events=[
+                {
+                    "serial": "9101",
+                    "epoch": f"{t_close.timestamp():.3f}",
+                    "record_type": "USER_END",
+                    "auid": "1742601114",
+                    "acct": "(unknown)",
+                    "username": "sangamanath.b",
+                    "exe": "/usr/sbin/sshd",
+                    "terminal": "sshd",
+                    "pid": "3939173",
+                    "line": f'type=USER_END msg=audit({t_close.timestamp():.3f}:9101): pid=3939173 auid=1742601114 msg=\'op=PAM:session_close acct="(unknown)" exe="/usr/sbin/sshd" terminal=sshd res=success\'',
+                }
+            ],
+        )
+        res2 = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        sang2 = next(u for u in res2["users"] if u["username"] == "sangamanath.b")
+        self.assertEqual(sang2["status"], "offline")
+        self.assertIsNotNone(sang2["summary_logout_time"])
+
+        # 2. nobody (65534) & unset (4294967295) must STILL remain rejected
+        self.assertFalse(db._is_human_login_identity("nobody", "65534"))
+        self.assertFalse(db._is_human_login_identity("someuser", "65534"))
+        self.assertFalse(db._is_human_login_identity("someuser", "4294967295"))
+        self.assertTrue(db._is_human_login_identity("vinay.s", "1742601324"))
+
+        # 3. record_raw_audit_events must persist agent's "path" field into target_path
+        db.record_raw_audit_events(
+            10,
+            [
+                {
+                    "serial": "9102",
+                    "epoch": f"{now.timestamp():.3f}",
+                    "key": "session",
+                    "auid": "1742601114",
+                    "username": "sangamanath.b",
+                    "exe": "/usr/sbin/sshd",
+                    "path": "/var/log/wtmp",
+                    "line": f'type=SYSCALL msg=audit({now.timestamp():.3f}:9102): auid=1742601114 exe="/usr/sbin/sshd" key="session"',
+                }
+            ],
+        )
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT target_path FROM raw_audit_events WHERE server_id = 10 AND audit_serial = '9102';")
+                tp = cur.fetchone()
+                self.assertEqual(tp["target_path"] if isinstance(tp, dict) else tp[0], "/var/log/wtmp")
+
+        # 4. Non-destructive v5 migration must preserve existing rows and backfill SSSD logs from pushed_logs
+        t_push = now - timedelta(minutes=12)
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO pushed_logs (server_id, source, log_type, message, created_at) VALUES (10, 'systemd/journal', 'os', %s, %s);",
+                    (
+                        f"{t_push.strftime('%Y-%m-%dT%H:%M:%SZ')} jaidcplapisrv01 sshd[881122]: pam_unix(sshd:session): session opened for user sujit.p(uid=1742601257) by (uid=0)",
+                        t_push.strftime("%Y-%m-%d %H:%M:%S"),
+                    ),
+                )
+                cur.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('20261208_user_audit_sessions_human_clean_v4');")
+                cur.execute("DELETE FROM schema_migrations WHERE version = '20261209_user_audit_sessions_sssd_uid_backfill_v5';")
+            conn.commit()
+        db.init_db(run_heavy_migrations=True)
+        res3 = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        unames = {u["username"] for u in res3["users"]}
+        self.assertIn("sangamanath.b", unames)
+        self.assertIn("sujit.p", unames)
+
+        # 5. Failure in _reconcile_utmp_closes_with_who must NOT lose an open session INSERT
+        with patch.object(db, "_reconcile_utmp_closes_with_who", side_effect=RuntimeError("reconcile transient error")):
+            db.record_user_audit_sessions(
+                10,
+                log_lines=[
+                    {"line": f"{(now - timedelta(minutes=1)).strftime('%Y-%m-%dT%H:%M:%SZ')} host sshd[776655]: pam_unix(sshd:session): session opened for user vinay.s(uid=1742601324) by (uid=0)"}
+                ],
+                active_sessions=[],
+            )
+        res4 = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        self.assertIn("vinay.s", {u["username"] for u in res4["users"]})
 
 
 if __name__ == "__main__":
