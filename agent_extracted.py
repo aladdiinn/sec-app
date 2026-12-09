@@ -950,9 +950,10 @@ def get_active_sessions():
         out = subprocess.check_output(["who", "-u"], stderr=subprocess.DEVNULL, timeout=2).decode("utf-8", errors="ignore")
         for line in out.splitlines():
             parts = line.split()
-            if len(parts) >= 5 and "(" in parts[-1]:
-                sip = parts[-1].strip("()")
-                if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", sip):
+            if len(parts) >= 4 and parts[0] not in ("LOGIN",):
+                tail = parts[-1]
+                sip = tail.strip("()") if (tail.startswith("(") and tail.endswith(")")) else ""
+                if sip or parts[1].startswith(("pts/", "tty")):
                     sessions.append({"user": parts[0], "tty": parts[1], "ip": sip})
     except Exception:
         pass
@@ -2952,7 +2953,11 @@ def get_new_log_lines(max_lines_per_file=100):
             for line in out.strip().split("\n"):
                 line = line.strip()
                 if line:
-                    cat_lines["os"].append({"line": line, "source": "systemd/journal", "log_type": "os"})
+                    j_item = {"line": line, "source": "systemd/journal", "log_type": "os"}
+                    if any(tok in line for tok in ("session opened", "session closed", "Accepted ", "Disconnected from user", "Connection closed by user", "Connection reset by user", "Removed session ", "USER_START", "USER_END")):
+                        cat_lines["auth"].append(j_item)
+                    else:
+                        cat_lines["os"].append(j_item)
         except: pass
 
     # If systemd/tomcat registered, read from journalctl

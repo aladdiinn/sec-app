@@ -24,6 +24,7 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-32-chars-long-abc")
 os.environ.setdefault("DB_PASSWORD", "testpassword")
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+import version
 
 try:
     from playwright.sync_api import sync_playwright
@@ -423,7 +424,7 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         )
 
         badge_text = page.inner_text("#autoupdate-target-badge")
-        self.assertIn("2.2.0", badge_text)
+        self.assertIn(version.AGENT_VERSION, badge_text)
         self.assertEqual(page.inner_text("#fleet-stat-total").strip(), "1")
         self.assertEqual(page.inner_text("#fleet-stat-pending").strip(), "1")
         self.assertEqual(page.locator("#autoupdate_stage").count(), 0)

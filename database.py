@@ -2436,6 +2436,14 @@ def _run_heavy_data_migrations(conn, cur, is_sqlite: bool = False):
         except Exception as _ex_uas_bf:
             logger.debug(f"User audit sessions backfill notice: {_ex_uas_bf}")
 
+    # 2b-bis. Non-destructively backfill SSSD/AD domain UIDs (>= 65534) without deleting existing sessions (v5)
+    if not _has_migration_applied(cur, "20261209_user_audit_sessions_sssd_uid_backfill_v5"):
+        try:
+            backfill_user_audit_sessions_from_existing(limit_rows=50000, conn=conn, cur=cur)
+            _mark_migration_applied(conn, cur, "20261209_user_audit_sessions_sssd_uid_backfill_v5")
+        except Exception as _ex_uas_bf5:
+            logger.warning(f"User audit SSSD backfill notice: {_ex_uas_bf5}", exc_info=True)
+
     # 3. Clean up rogue servers & historical false-positive alert/incident records
     if is_sqlite or not _has_migration_applied(cur, "20261204_hist_rule_cleanup_v1"):
         try:
@@ -13215,7 +13223,7 @@ def record_raw_audit_events(server_id_or_events, events: list = None) -> int:
             ev.get("effective_user") or ev.get("euid"),
             ev.get("process") or ev.get("comm"),
             ev.get("exe"),
-            ev.get("target_path") or ev.get("name"),
+            ev.get("target_path") or ev.get("path") or ev.get("name"),
             raw_p,
         ))
     try:
@@ -13258,7 +13266,7 @@ def record_raw_audit_events(server_id_or_events, events: list = None) -> int:
             conn.commit()
             return inserted
     except Exception as e:
-        logger.debug(f"record_raw_audit_events error: {e}")
+        logger.warning(f"record_raw_audit_events error: {e}")
         return inserted
     finally:
         conn.close()
@@ -14256,6 +14264,17 @@ _UTMP_EXCLUDED_BIN_NAMES = frozenset({
 })
 
 
+def _is_valid_human_uid(uid_str: Optional[str]) -> bool:
+    """Return True if uid_str is a non-system human UID (1000..4294967293 excl. nobody 65534/65535; allows SSSD/AD UIDs)."""
+    u_num = str(uid_str or "").strip().strip('"').strip("'")
+    if not u_num.isdigit():
+        return False
+    n = int(u_num)
+    if n < 1000 or n in (65534, 65535) or n >= 4294967294:
+        return False
+    return True
+
+
 def _is_human_login_identity(username: Optional[str], uid_str: Optional[str] = None) -> bool:
     """Return True only for human accounts (excludes root, Linux service accounts, and UID < 1000)."""
     uname = str(username or "").strip().strip('"').strip("'").lower()
@@ -14264,13 +14283,11 @@ def _is_human_login_identity(username: Optional[str], uid_str: Optional[str] = N
     if uname.startswith("attribution unknown"):
         m_auid = re.search(r'auid\s+(\d+)', uname)
         if m_auid:
-            n_auid = int(m_auid.group(1))
-            if n_auid < 1000 or n_auid >= 65534:
+            if not _is_valid_human_uid(m_auid.group(1)):
                 return False
     u_num = str(uid_str or "").strip().strip('"').strip("'")
     if u_num.isdigit():
-        n = int(u_num)
-        if n < 1000 or n >= 65534:
+        if not _is_valid_human_uid(u_num):
             return False
     return True
 
@@ -14342,7 +14359,7 @@ def _resolve_audit_username(cur, server_id: int, raw_user: Optional[str] = None,
     target_auid = auid_clean or (u_clean if u_clean.isdigit() else "")
     if u_clean.lower() in _SYSTEM_SERVICE_USERS:
         return None
-    if target_auid and target_auid.isdigit() and (int(target_auid) < 1000 or int(target_auid) >= 65534):
+    if target_auid and target_auid.isdigit() and not _is_valid_human_uid(target_auid):
         return None
 
     if u_clean and u_clean.lower() not in _INVALID_USERNAMES and not u_clean.isdigit():
@@ -14456,7 +14473,13 @@ def _extract_session_signal_from_audit_event(ev: dict, fallback_dt: Optional[dat
     auid_m = re.search(r'\bauid=(\S+)', raw_line)
     auid_val = str(ev.get("auid") or (auid_m.group(1) if auid_m else "")).strip()
     acct_m = re.search(r'\bacct="?([^"\s]+)"?', raw_line)
-    acct_val = str(ev.get("acct") or ev.get("username") or ev.get("login_user") or (acct_m.group(1) if acct_m else "")).strip()
+    raw_acct = str(ev.get("acct") or (acct_m.group(1) if acct_m else "")).strip().strip('"').strip("'")
+    if raw_acct.lower() in _INVALID_USERNAMES:
+        raw_acct = ""
+    acct_val = (
+        raw_acct
+        or str(ev.get("username") or ev.get("login_user") or "").strip().strip('"').strip("'")
+    )
     eff_val = str(ev.get("effective_user") or "").strip()
 
     if acct_val and acct_val.lower() in _SYSTEM_SERVICE_USERS:
@@ -14465,7 +14488,7 @@ def _extract_session_signal_from_audit_event(ev: dict, fallback_dt: Optional[dat
         return None
     if auid_val.lower() in _DAEMON_AUID_VALUES and (not acct_val or not _is_human_login_identity(acct_val)):
         return None
-    if auid_val.isdigit() and (int(auid_val) < 1000 or int(auid_val) >= 65534):
+    if auid_val.isdigit() and not _is_valid_human_uid(auid_val):
         return None
     if acct_val and not _is_human_login_identity(acct_val, auid_val if auid_val.isdigit() else None):
         return None
@@ -14580,8 +14603,8 @@ def _extract_session_signal_from_log_line(
             return None
         if not _is_human_login_identity(target_user, target_uid):
             return None
-        auid_val = target_uid if (target_uid and target_uid.isdigit() and 1000 <= int(target_uid) < 65534) else ""
-        if not auid_val and by_uid and by_uid.isdigit() and 1000 <= int(by_uid) < 65534:
+        auid_val = target_uid if _is_valid_human_uid(target_uid) else ""
+        if not auid_val and _is_valid_human_uid(by_uid):
             auid_val = by_uid
         source_ip, auth_method = None, svc
         if pid:
@@ -14780,12 +14803,12 @@ def _apply_session_signal(cur, is_sqlite: bool, server_id: int, sig: dict, linke
         return 0
 
     def _enrich_row(row_id: int, cur_row: dict):
-        new_ip = sig.get("source_ip")
-        new_auth = sig.get("auth_method")
-        new_auid = sig.get("auid")
+        new_ip = str(sig.get("source_ip"))[:64] if sig.get("source_ip") else None
+        new_auth = str(sig.get("auth_method"))[:64] if sig.get("auth_method") else None
+        new_auid = str(sig.get("auid"))[:64] if sig.get("auid") else None
         cur_uname = str(cur_row.get("username") or "").lower()
         new_uname = username[:128] if (cur_uname.startswith("attribution unknown") and not username.lower().startswith("attribution unknown")) else None
-        new_ses = ses_id if (ses_id and str(ses_id).isdigit() and not str(cur_row.get("audit_session_id") or "").isdigit()) else None
+        new_ses = str(ses_id)[:64] if (ses_id and str(ses_id).isdigit() and not str(cur_row.get("audit_session_id") or "").isdigit()) else None
         cur.execute(
             """
             UPDATE user_audit_sessions
@@ -14874,16 +14897,16 @@ def _apply_session_signal(cur, is_sqlite: bool, server_id: int, sig: dict, linke
             (
                 int(server_id),
                 username[:128],
-                (sig.get("auid") or None),
-                (sig.get("effective_user") or None),
-                ses_id,
-                sig.get("source_ip"),
-                sig.get("auth_method"),
-                sig.get("terminal"),
-                sig.get("event_source") or "auditd",
+                (str(sig.get("auid"))[:64] if sig.get("auid") else None),
+                (str(sig.get("effective_user"))[:128] if sig.get("effective_user") else None),
+                (str(ses_id)[:64] if ses_id else None),
+                (str(sig.get("source_ip"))[:64] if sig.get("source_ip") else None),
+                (str(sig.get("auth_method"))[:64] if sig.get("auth_method") else None),
+                (str(sig.get("terminal"))[:64] if sig.get("terminal") else None),
+                str(sig.get("event_source") or "auditd")[:32],
                 _db_ts_param(ev_ts, is_sqlite),
-                serial,
-                epoch,
+                (str(serial)[:64] if serial else None),
+                (str(epoch)[:64] if epoch else None),
                 sig.get("raw_line"),
             ),
         )
@@ -15516,20 +15539,35 @@ def record_user_audit_sessions(
             is_sqlite = _is_sqlite_cursor(cur)
             for sig in signals:
                 changed += _apply_session_signal(cur, is_sqlite, int(server_id), sig, linked_ids=linked_ids)
-            if active_sessions is not None:
-                changed += _reconcile_utmp_closes_with_who(
-                    cur,
-                    is_sqlite,
-                    int(server_id),
-                    linked_ids,
-                    active_sessions,
-                    current_audit_events=audit_events,
-                )
             if hasattr(conn, "commit"):
                 conn.commit()
+            if active_sessions is not None:
+                try:
+                    changed += _reconcile_utmp_closes_with_who(
+                        cur,
+                        is_sqlite,
+                        int(server_id),
+                        linked_ids,
+                        active_sessions,
+                        current_audit_events=audit_events,
+                    )
+                    if hasattr(conn, "commit"):
+                        conn.commit()
+                except Exception as e_rec:
+                    if hasattr(conn, "rollback"):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    logger.warning(f"record_user_audit_sessions reconcile error: {e_rec}", exc_info=True)
         return changed
     except Exception as e:
-        logger.debug(f"record_user_audit_sessions error: {e}")
+        if hasattr(conn, "rollback"):
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        logger.warning(f"record_user_audit_sessions error: {e}", exc_info=True)
         return changed
     finally:
         conn.close()
@@ -15645,14 +15683,17 @@ def backfill_user_audit_sessions_from_existing(limit_rows: int = 50000, conn=Non
 
         timeline.sort(key=lambda item: (item[0], item[1], item[2]))
         for ts, _, _, kind, r in timeline:
-            sid = int(r["server_id"])
-            lids = linked_map.get(sid) or [sid]
-            if kind == "audit":
-                sig = _extract_session_signal_from_audit_event(r, fallback_dt=ts)
-            else:
-                sig = _extract_session_signal_from_log_line(sid, r.get("message", ""), fallback_dt=ts, linked_ids=lids)
-            if sig:
-                changed += _apply_session_signal(active_cur, is_sqlite, sid, sig, linked_ids=lids)
+            try:
+                sid = int(r["server_id"])
+                lids = linked_map.get(sid) or [sid]
+                if kind == "audit":
+                    sig = _extract_session_signal_from_audit_event(r, fallback_dt=ts)
+                else:
+                    sig = _extract_session_signal_from_log_line(sid, r.get("message", ""), fallback_dt=ts, linked_ids=lids)
+                if sig:
+                    changed += _apply_session_signal(active_cur, is_sqlite, sid, sig, linked_ids=lids)
+            except Exception as ex_row_bf:
+                logger.warning(f"Backfill session replay row error: {ex_row_bf}")
 
         if cur is None and hasattr(active_cur, "close"):
             try:
