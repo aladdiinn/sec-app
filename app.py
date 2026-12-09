@@ -366,7 +366,7 @@ def run_background_host_watcher():
                 try:
                     fsize = os.path.getsize(auth_path)
                     if _watcher_auth_pos == 0:
-                        _watcher_auth_pos = max(0, fsize - 5000)
+                        _watcher_auth_pos = fsize
                     if fsize < _watcher_auth_pos:
                         _watcher_auth_pos = 0
                     if fsize > _watcher_auth_pos:
@@ -415,9 +415,9 @@ def run_background_host_watcher():
                 if not os.path.exists(hpath): continue
                 try:
                     hsize = os.path.getsize(hpath)
-                    lpos = _watcher_hist_positions.get(hpath, 0)
-                    if lpos == 0:
-                        lpos = max(0, hsize - 2000)
+                    lpos = _watcher_hist_positions.get(hpath)
+                    if lpos is None:
+                        lpos = hsize
                         _watcher_hist_positions[hpath] = lpos
                     if hsize < lpos: lpos = 0
                     if hsize > lpos:
@@ -3082,93 +3082,273 @@ _rule_cache_ts = 0.0         # last load timestamp
 _last_known_server_user = {}  # {server_id: username} tracks the human user on each server
 _recent_admin_actions = {}  # {server_id: {"ts": float, "rule_name": str, "text": str, "actor": str}}
 
-def _resolve_server_human_actor(server_id, data, text="", rule_name="", explicit_auid=None):
+_ACTOR_TOOL_HINTS = (
+    "useradd", "adduser", "userdel", "deluser", "usermod", "groupadd",
+    "passwd", "chpasswd", "chown", "chmod", "visudo", "sudoedit",
+    "crontab", "dropdb", "dropuser", "createuser", "psql",
+    "pkill", "killall", "iptables", "ufw",
+)
+
+
+def _extract_cmd_pid_and_tools(text_str: str) -> tuple:
+    if not text_str:
+        return None, []
+    pid_m = re.search(r'(?:\bpid=|\b[A-Za-z0-9_\-\.]+\[)(\d+)(?:\]:|\b)', text_str)
+    pid_val = pid_m.group(1) if pid_m else None
+    low = text_str.lower()
+    tools = [t for t in _ACTOR_TOOL_HINTS if re.search(rf'\b{t}\b', low)]
+    return pid_val, tools
+
+
+def _active_non_root_users(data: dict) -> set:
+    users = set()
+    for sess in ((data or {}).get("active_sessions") or []):
+        if isinstance(sess, dict):
+            u = str(sess.get("user") or "").strip()
+            if u and u.lower() not in ("root", "unknown", "attribution unverified"):
+                users.add(u)
+    return users
+
+
+def _resolve_server_human_actor(server_id, data, text="", rule_name="", explicit_auid=None, explicit_actor=None):
     """
     Universally extracts the human operator (e.g. 'manoj.kn', 'mannan.shariff', 'ubuntu') who executed commands,
-    even when running inside a root shell (su root, sudo su). Correlates across:
-    1. Linux kernel auditd loginuid (AUID != 4294967295) with NSS domain resolution
-    2. Sudo caller history
-    3. Interactive SSH/su sessions in log_lines
-    4. Per-server human user cache
-    NEVER hardcodes fallbacks to any specific user.
+    even when running inside a root shell (su root, sudo su). Correlates strictly across:
+    1. Explicit candidate actor / Linux kernel auditd loginuid (AUID != 4294967295) matching PID/tool
+    2. Matching sudo caller history
+    3. Correlated shell command history (never unrelated .bash_history users)
+    4. Closest preceding su/sudo-to-root escalation (never stale/unrelated SSH Accepted lines)
+    5. Short-TTL per-server human user cache (single-user hosts only)
     If actor is unresolved, returns 'attribution unverified' (with AUID if available).
     """
     human = None
+    primary_evidence = False
     fallback_auid = str(explicit_auid) if explicit_auid else None
+    text_str = str(text or "")
+    text_pid, text_tools = _extract_cmd_pid_and_tools(text_str)
+    active_humans = _active_non_root_users(data)
+
+    # Check direct actor on the event text itself before looking at unrelated records
+    exp_clean = str(explicit_actor or "").strip()
+    if exp_clean and exp_clean.lower() not in ("root", "unknown", "attribution unverified", "system daemon"):
+        human = exp_clean
+        primary_evidence = True
+
+    if not human and text_str:
+        direct_m = (
+            re.search(r'\bsudo:\s+([a-zA-Z0-9_\-\.]+)\s*:', text_str)
+            or re.search(r'\bsu:\s+\(to root\)\s+([a-zA-Z0-9_\-\.]+)', text_str)
+            or re.search(r'session opened for user root(?:\(uid=0\))? by ([a-zA-Z0-9_\-\.]+)', text_str)
+        )
+        if direct_m and direct_m.group(1).lower() not in ("root", "unknown"):
+            human = direct_m.group(1).strip()
+            primary_evidence = True
 
     # Check text for explicit AUID
-    if text and not fallback_auid:
-        m_auid = re.search(r'(?:auid[=:\s"]+|AUID:\s*)(\d+)', str(text))
+    if text_str and not fallback_auid:
+        m_auid = re.search(r'(?:auid[=:\s"]+|AUID:\s*)(\d+)', text_str)
         if m_auid:
             fallback_auid = m_auid.group(1)
 
-    # 0. Check if the specific event line matches a specific audit event
-    if text:
-        for ae in data.get("audit_events", []):
-            ae_line = ae.get("line", "")
-            if text in ae_line or (ae_line and ae_line in text):
-                ae_u = ae.get("username", "")
-                auid = str(ae.get("auid", ""))
-                if auid and auid not in ("0", "4294967295", "-1", "unset", ""):
-                    fallback_auid = auid
-                    if ae_u and ae_u not in ("unknown", "root", "", "attribution unverified"):
-                        return ae_u
-                elif ae_u and ae_u not in ("root", "unknown", "", "attribution unverified"):
-                    return ae_u
-
-    # If the kernel explicitly tagged this syscall as daemon/background (AUID 4294967295 / -1 / unset),
-    # do NOT misattribute it to another human user from an unrelated event in the same 15s push batch.
     if str(fallback_auid or "").strip().lower() in ("4294967295", "-1", "unset"):
         return "system daemon"
 
-    # 1. Check kernel audit events in payload
-    for ae in data.get("audit_events", []):
-        ae_u = ae.get("username", "")
-        auid = str(ae.get("auid", ""))
-        if auid and auid not in ("0", "4294967295", "-1", "unset", ""):
-            if not fallback_auid:
-                fallback_auid = auid
-            if ae_u and ae_u not in ("unknown", "root", "", "attribution unverified"):
-                human = ae_u
-                break
-        elif ae_u and ae_u not in ("root", "unknown", "", "attribution unverified"):
-            human = ae_u
-            break
+    # 0. Check if the specific event line correlates directly to an audit event (exact text, PID, or command tool)
+    if not human and text_str:
+        audit_list = (data or {}).get("audit_events", [])
+        # 0a: Exact line substring match
+        for ae in audit_list:
+            ae_line = ae.get("line", "")
+            if text_str in ae_line or (ae_line and ae_line in text_str):
+                ae_u = ae.get("username", "")
+                auid = str(ae.get("auid", ""))
+                if auid.strip().lower() in ("4294967295", "-1", "unset"):
+                    return "system daemon"
+                if auid and auid not in ("0", ""):
+                    fallback_auid = auid
+                    if ae_u and ae_u not in ("unknown", "root", "", "attribution unverified"):
+                        _last_known_server_user[server_id] = {"user": ae_u, "ts": time.time()}
+                        return ae_u
+                elif ae_u and ae_u not in ("root", "unknown", "", "attribution unverified"):
+                    _last_known_server_user[server_id] = {"user": ae_u, "ts": time.time()}
+                    return ae_u
+        # 0b: PID match (e.g. useradd[4014150] <-> audit pid=4014150)
+        if text_pid:
+            for ae in audit_list:
+                ae_line = ae.get("line", "")
+                ae_pid = str(ae.get("pid") or "").strip()
+                if ae_pid == text_pid or re.search(rf'\bpid={re.escape(text_pid)}\b', ae_line):
+                    auid = str(ae.get("auid", ""))
+                    if auid.strip().lower() in ("4294967295", "-1", "unset"):
+                        return "system daemon"
+                    ae_u = ae.get("username", "")
+                    if auid and auid not in ("0", ""):
+                        fallback_auid = auid
+                    if ae_u and ae_u not in ("unknown", "root", "", "attribution unverified"):
+                        human = ae_u
+                        primary_evidence = True
+                        break
+        # 0c: Command tool match (e.g. useradd / passwd <-> audit comm="useradd" / identity key)
+        if not human and text_tools:
+            id_tools = {"useradd", "adduser", "userdel", "deluser", "usermod", "groupadd", "passwd", "chpasswd"}
+            for ae in audit_list:
+                ae_line = ae.get("line", "")
+                ae_cmd = f"{ae.get('comm', '')} {ae.get('exe', '')} {_extract_audit_cmdline(ae_line)}".lower()
+                ae_key = str(ae.get("key") or "").lower()
+                if any(t in ae_cmd for t in text_tools) or (ae_key == "identity" and any(t in id_tools for t in text_tools)):
+                    auid = str(ae.get("auid", ""))
+                    if auid.strip().lower() in ("4294967295", "-1", "unset"):
+                        return "system daemon"
+                    ae_u = ae.get("username", "")
+                    if auid and auid not in ("0", ""):
+                        fallback_auid = auid
+                    if ae_u and ae_u not in ("unknown", "root", "", "attribution unverified"):
+                        human = ae_u
+                        primary_evidence = True
+                        break
 
-    # 2. Check sudo events
+    # 1. Batch-level audit_events fallback ONLY when no specific command tool narrows attribution
+    if not human and not text_tools:
+        cand_ae_users = []
+        cand_ae_auids = []
+        for ae in (data or {}).get("audit_events", []):
+            ae_u = ae.get("username", "")
+            auid = str(ae.get("auid", ""))
+            if auid and auid not in ("0", "4294967295", "-1", "unset", ""):
+                cand_ae_auids.append(auid)
+                if ae_u and ae_u not in ("unknown", "root", "", "attribution unverified"):
+                    cand_ae_users.append(ae_u)
+            elif ae_u and ae_u not in ("root", "unknown", "", "attribution unverified"):
+                cand_ae_users.append(ae_u)
+        distinct_u = list(dict.fromkeys(cand_ae_users))
+        if distinct_u and (len(distinct_u) == 1 or not text_str):
+            human = distinct_u[0]
+            primary_evidence = True
+        if not fallback_auid and cand_ae_auids and (len(set(cand_ae_auids)) == 1 or not text_str):
+            fallback_auid = cand_ae_auids[0]
+
+    # 2. Check sudo events (preferring sudo lines matching the command tool or root shell escalation)
     if not human:
-        for se in data.get("sudo_events", []):
+        matched_sudo = None
+        fallback_sudo = None
+        for se in (data or {}).get("sudo_events", []):
             raw = se.get("line", "") if isinstance(se, dict) else str(se)
             sm = re.search(r'sudo:\s+([a-zA-Z0-9_\-\.]+)\s*:', raw)
             if sm and sm.group(1) not in ("root", "unknown"):
-                human = sm.group(1).strip()
-                break
+                su_name = sm.group(1).strip()
+                raw_low = raw.lower()
+                if text_tools and (any(t in raw_low for t in text_tools) or any(sh in raw_low for sh in ("/su", "/bash", "/sh", "command=su", " -i", " -s"))):
+                    matched_sudo = su_name
+                    break
+                if fallback_sudo is None:
+                    fallback_sudo = su_name
+        if matched_sudo or (fallback_sudo and not text_tools):
+            human = matched_sudo or fallback_sudo
+            primary_evidence = True
 
-    # 3. Check shell commands
+    # 3. Check shell commands ONLY when command correlates with text (never hijack from unrelated .bash_history)
     if not human:
-        for c in data.get("commands", []):
+        cmd_users = []
+        for c in (data or {}).get("commands", []):
             cu = c.get("user", "") if isinstance(c, dict) else ""
+            cmd_txt = (c.get("command", "") if isinstance(c, dict) else str(c)).lower()
             if cu and cu not in ("root", "unknown"):
-                human = cu
-                break
+                if text_tools:
+                    if any(t in cmd_txt for t in text_tools):
+                        human = cu
+                        primary_evidence = True
+                        break
+                elif not text_str:
+                    cmd_users.append(cu)
+                elif cmd_txt and cmd_txt in text_str.lower():
+                    human = cu
+                    primary_evidence = True
+                    break
+        if not human and not text_str and len(set(cmd_users)) == 1:
+            human = cmd_users[0]
 
-    # 4. Check auth/syslog lines for su or ssh session
+    # 4. Check closest preceding root escalation (su / sudo-to-root) in log_lines; NEVER hijack from unrelated SSH Accepted
     if not human:
-        log_lines = data.get("log_lines", []) or data.get("logs", [])
-        for item in log_lines:
-            line_str = item.get("line", "") if isinstance(item, dict) else str(item)
-            su_m = re.search(r'su:\s+\(to root\)\s+([a-zA-Z0-9_\-\.]+)', line_str) or \
-                   re.search(r'session opened for user root(?:\(uid=0\))? by ([a-zA-Z0-9_\-\.]+)', line_str) or \
-                   re.search(r'Accepted\s+(?:publickey|password)\s+for\s+([a-zA-Z0-9_\-\.]+)', line_str)
-            if su_m and su_m.group(1) not in ("root", "unknown"):
-                human = su_m.group(1)
-                break
+        log_lines = (data or {}).get("log_lines", []) or (data or {}).get("logs", [])
+        str_lines = [item.get("line", "") if isinstance(item, dict) else str(item) for item in log_lines]
+        if text_str:
+            target_idx = len(str_lines) - 1
+            for idx, lval in enumerate(str_lines):
+                if text_str in lval or lval in text_str:
+                    target_idx = idx
+                    break
+            lo_idx = max(0, target_idx - 40)
+            for lval in reversed(str_lines[lo_idx:target_idx + 1]):
+                su_m = (
+                    re.search(r'su:\s+\(to root\)\s+([a-zA-Z0-9_\-\.]+)', lval)
+                    or re.search(r'session opened for user root(?:\(uid=0\))? by ([a-zA-Z0-9_\-\.]+)', lval)
+                )
+                if su_m and su_m.group(1) not in ("root", "unknown"):
+                    human = su_m.group(1)
+                    primary_evidence = True
+                    break
+        else:
+            acc_users = set()
+            for lval in reversed(str_lines):
+                su_m = (
+                    re.search(r'su:\s+\(to root\)\s+([a-zA-Z0-9_\-\.]+)', lval)
+                    or re.search(r'session opened for user root(?:\(uid=0\))? by ([a-zA-Z0-9_\-\.]+)', lval)
+                )
+                if su_m and su_m.group(1) not in ("root", "unknown"):
+                    human = su_m.group(1)
+                    primary_evidence = True
+                    break
+                ac_m = re.search(r'Accepted\s+(?:publickey|password)\s+for\s+([a-zA-Z0-9_\-\.]+)', lval)
+                if ac_m and ac_m.group(1) not in ("root", "unknown"):
+                    acc_users.add(ac_m.group(1))
+            if not human and len(acc_users) == 1:
+                human = next(iter(acc_users))
 
-    # 5. Check per-server cached user
-    if not human:
-        cached = _last_known_server_user.get(server_id)
-        if cached and cached not in ("root", "unknown", "attribution unverified"):
-            human = cached
+    # 4b. Database raw_audit_events correlation for syslog tool/PID lines whose audit event arrived in another push
+    if not human and not fallback_auid and server_id and (text_pid or text_tools):
+        try:
+            c_ra = db.get_db_connection()
+            if c_ra:
+                try:
+                    with c_ra.cursor() as cur_ra:
+                        cur_ra.execute(
+                            """
+                            SELECT auid, login_user, exe, process, raw_payload
+                            FROM raw_audit_events
+                            WHERE server_id = %s
+                            ORDER BY id DESC LIMIT 40;
+                            """,
+                            (int(server_id),),
+                        )
+                        for r_ra in (cur_ra.fetchall() or []):
+                            rd = dict(r_ra)
+                            r_auid = str(rd.get("auid") or "").strip()
+                            r_user = str(rd.get("login_user") or "").strip()
+                            if r_auid.lower() in ("", "0", "4294967295", "-1", "unset"):
+                                continue
+                            r_blob = f"{rd.get('exe', '')} {rd.get('process', '')} {rd.get('raw_payload', '')}".lower()
+                            if (text_pid and re.search(rf'\bpid={re.escape(text_pid)}\b', r_blob)) or (text_tools and any(t in r_blob for t in text_tools)):
+                                fallback_auid = r_auid
+                                if r_user and r_user.lower() not in ("root", "unknown", "attribution unverified", "system daemon"):
+                                    human = r_user
+                                    primary_evidence = True
+                                break
+                finally:
+                    c_ra.close()
+        except Exception:
+            pass
+
+    # 5. Check short-TTL per-server cached user ONLY when not a multi-user host
+    if not human and len(active_humans) <= 1:
+        cached_val = _last_known_server_user.get(server_id)
+        cached_u = None
+        if isinstance(cached_val, dict):
+            if (time.time() - float(cached_val.get("ts") or 0)) <= 300.0:
+                cached_u = cached_val.get("user")
+        elif isinstance(cached_val, str):
+            cached_u = cached_val
+        if cached_u and cached_u not in ("root", "unknown", "attribution unverified"):
+            human = cached_u
 
     # 6. Resolve AUID via NSS or known server user mapping
     if (not human or human in ("unknown", "")) and fallback_auid:
@@ -3204,8 +3384,8 @@ def _resolve_server_human_actor(server_id, data, text="", rule_name="", explicit
             if str(fallback_auid) in KNOWN_OPERATORS:
                 human = KNOWN_OPERATORS[str(fallback_auid)]
 
-    # 6b. Check server profile / primary operator fallback
-    if (not human or human in ("unknown", "") or str(human).startswith("attribution unverified")) and server_id:
+    # 6b. Check server profile fallback only when no conflicting multiple active users are logged in
+    if (not human or human in ("unknown", "") or str(human).startswith("attribution unverified")) and server_id and len(active_humans) <= 1:
         srv = None
         try:
             srv = db.get_server_by_id(server_id)
@@ -3228,8 +3408,8 @@ def _resolve_server_human_actor(server_id, data, text="", rule_name="", explicit
         else:
             human = "attribution unverified"
 
-    if human and not human.startswith("attribution unverified"):
-        _last_known_server_user[server_id] = human
+    if primary_evidence and human and not human.startswith("attribution unverified") and human != "system daemon":
+        _last_known_server_user[server_id] = {"user": human, "ts": time.time()}
     return human
 
 def _extract_audit_actor(log_lines, filepath, bash_cmds=None):
@@ -4435,6 +4615,13 @@ def _check_sudo_misuse(server_id, data):
         if ae_cmd and any(cmd in ae_cmd.lower() for cmd in ["userdel", "passwd", "usermod", "useradd", "chmod", "chown", "dropdb", "pkill", "killall"]):
             candidates.append((ae_cmd, ae.get("username", ""), raw_line))
 
+    batch_tz_offset = db._extract_batch_tz_offset_seconds(
+        log_lines,
+        explicit_tz_offset=data.get("tz_offset_seconds"),
+    ) if hasattr(db, "_extract_batch_tz_offset_seconds") else None
+    is_live_http_push = bool(data.get("_live_http_push"))
+    active_humans_sudo = _active_non_root_users(data)
+
     matched_rules = set()
     for text, actor, raw_ctx in candidates:
         ctx_for_meta = raw_ctx or text
@@ -4442,7 +4629,34 @@ def _check_sudo_misuse(server_id, data):
             continue
         if "type=PATH" in text:
             continue
-            
+
+        # Parse real event timestamp (audit epoch or syslog/ISO timestamp) BEFORE rule matching so stale replays drop cleanly
+        ev_ts_val = None
+        _au_epoch_m = re.search(r'msg=audit\(([\d\.]+):', ctx_for_meta)
+        if _au_epoch_m:
+            try:
+                ev_ts_val = float(_au_epoch_m.group(1))
+            except Exception:
+                pass
+        elif hasattr(db, "_parse_log_line_timestamp") and re.match(
+            r'^(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\b',
+            ctx_for_meta.strip(),
+        ):
+            try:
+                parsed_line_dt, _ = db._parse_log_line_timestamp(
+                    ctx_for_meta.strip(),
+                    ref_now=datetime.now(timezone.utc),
+                    tz_offset_seconds=batch_tz_offset,
+                )
+                if parsed_line_dt:
+                    ev_ts_val = parsed_line_dt.timestamp()
+            except Exception:
+                pass
+        # On live HTTP agent/log pushes, ignore historical auth/syslog command lines replayed >15m late (e.g. startup tail)
+        if is_live_http_push and not _au_epoch_m and ev_ts_val is not None:
+            if (time.time() - ev_ts_val) > 900.0:
+                continue
+
         for pat, rule_name, sev, title, atype in suspicious_patterns:
             if rule_name in matched_rules:
                 continue
@@ -4459,9 +4673,15 @@ def _check_sudo_misuse(server_id, data):
                 ]):
                     continue
                 matched_rules.add(rule_name)
-                # Universally resolve human user (never root/unknown)
-                display_actor = _resolve_server_human_actor(server_id, data, ctx_for_meta, rule_name)
-                if not display_actor or "attribution unverified" in display_actor or display_actor in ("unknown", "root", ""):
+                # Universally resolve human user (never root/unknown or unrelated user)
+                display_actor = _resolve_server_human_actor(
+                    server_id,
+                    data,
+                    ctx_for_meta,
+                    rule_name,
+                    explicit_actor=actor,
+                )
+                if (not display_actor or "attribution unverified" in display_actor or display_actor in ("unknown", "root", "")) and len(active_humans_sudo) <= 1:
                     srv = None
                     try:
                         srv = db.get_server_by_id(server_id)
@@ -4502,14 +4722,7 @@ def _check_sudo_misuse(server_id, data):
                     "atype": atype
                 }
 
-                # Attach structured context + event timestamp (epoch from payload or audit line if present)
-                ev_ts_val = None
-                _au_epoch_m = re.search(r'msg=audit\(([\d\.]+):', ctx_for_meta)
-                if _au_epoch_m:
-                    try:
-                        ev_ts_val = float(_au_epoch_m.group(1))
-                    except Exception:
-                        pass
+                # Attach structured event timestamp if not already resolved
                 if ev_ts_val is None and data.get("event_ts"):
                     try:
                         ev_ts_val = float(data.get("event_ts"))
@@ -5840,12 +6053,14 @@ def _handle_agent_push_sync(request: Request, data: dict):
             except Exception as e_raw:
                 logger.debug(f"Error recording raw audit events: {e_raw}")
 
+    data["_live_http_push"] = True
     try:
         db.record_user_audit_sessions(
             server_id,
             audit_events=data.get("audit_events", []),
             log_lines=logs,
             active_sessions=data.get("active_sessions"),
+            tz_offset_seconds=data.get("tz_offset_seconds"),
         )
     except Exception as e_uas:
         logger.warning(f"Error recording user audit sessions: {e_uas}")
@@ -10444,8 +10659,12 @@ def get_bash_commands():
         if not os.path.exists(hp): continue
         try:
             size = os.path.getsize(hp)
-            pos = bash_positions.get(hp, max(0, size - 3000))
+            pos = bash_positions.get(hp)
+            if pos is None:
+                bash_positions[hp] = size
+                continue
             if size < pos: pos = 0
+            if size == pos: continue
             with open(hp, "r", errors="ignore") as f:
                 f.seek(pos)
                 for line in f:
@@ -10459,6 +10678,39 @@ def get_bash_commands():
 
 # Log tail positions per file
 log_positions = {{}}
+_journal_primed = set()
+_journal_seen = {{}}
+
+def _get_tz_offset_seconds():
+    try:
+        off = datetime.now().astimezone().utcoffset()
+        return int(off.total_seconds()) if off is not None else 0
+    except Exception:
+        return 0
+
+def _filter_unseen_journal_lines(src_key, lines):
+    seen_list = _journal_seen.setdefault(src_key, [])
+    seen_set = set(seen_list)
+    if src_key not in _journal_primed:
+        _journal_primed.add(src_key)
+        for ln in lines:
+            ln_s = ln.strip()
+            if ln_s and ln_s not in seen_set:
+                seen_list.append(ln_s)
+                seen_set.add(ln_s)
+        if len(seen_list) > 400:
+            del seen_list[:-400]
+        return []
+    fresh = []
+    for ln in lines:
+        ln_s = ln.strip()
+        if ln_s and ln_s not in seen_set:
+            seen_list.append(ln_s)
+            seen_set.add(ln_s)
+            fresh.append(ln_s)
+    if len(seen_list) > 400:
+        del seen_list[:-400]
+    return fresh
 
 def get_new_log_lines(max_lines_per_file=100):
     cat_lines = {{"auth": [], "os": [], "tomcat": [], "postgres": [], "other": []}}
@@ -10474,8 +10726,8 @@ def get_new_log_lines(max_lines_per_file=100):
             pos = log_positions.get(path)
             if pos is None:
                 # First start: seek to END of file — only push new real-time lines, not old history
-                # For small new files (< 10 KB) read last 50 lines as initial context
-                pos = max(0, size - 15000)
+                log_positions[path] = size
+                continue
             elif pos > size:
                 # File was rotated / truncated — restart from end of new file
                 pos = size
@@ -10523,34 +10775,28 @@ def get_new_log_lines(max_lines_per_file=100):
     if "systemd/journal" in discovered_paths or not cat_lines["os"]:
         try:
             out = subprocess.check_output(["journalctl", "-n", "35", "--no-pager", "-o", "short-iso"], stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
-            for line in out.strip().split("\\n"):
-                line = line.strip()
-                if line:
-                    j_item = {{"line": line, "source": "systemd/journal", "log_type": "os"}}
-                    if any(tok in line for tok in ("session opened", "session closed", "Accepted ", "Disconnected from user", "Connection closed by user", "Connection reset by user", "Removed session ", "USER_START", "USER_END")):
-                        cat_lines["auth"].append(j_item)
-                    else:
-                        cat_lines["os"].append(j_item)
+            for line in _filter_unseen_journal_lines("systemd/journal", out.strip().split("\\n")):
+                j_item = {{"line": line, "source": "systemd/journal", "log_type": "os"}}
+                if any(tok in line for tok in ("session opened", "session closed", "Accepted ", "Disconnected from user", "Connection closed by user", "Connection reset by user", "Removed session ", "USER_START", "USER_END")):
+                    cat_lines["auth"].append(j_item)
+                else:
+                    cat_lines["os"].append(j_item)
         except: pass
 
     # If systemd/tomcat registered, read from journalctl
     if "systemd/tomcat" in discovered_paths:
         try:
             out = subprocess.check_output(["journalctl", "-u", "tomcat", "-u", "tomcat9", "-u", "tomcat10", "-n", "35", "--no-pager", "-o", "short-iso"], stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
-            for line in out.strip().split("\\n"):
-                line = line.strip()
-                if line:
-                    cat_lines["tomcat"].append({{"line": line, "source": "systemd/tomcat", "log_type": "tomcat"}})
+            for line in _filter_unseen_journal_lines("systemd/tomcat", out.strip().split("\\n")):
+                cat_lines["tomcat"].append({{"line": line, "source": "systemd/tomcat", "log_type": "tomcat"}})
         except: pass
 
     # If systemd/postgresql registered, read from journalctl
     if "systemd/postgresql" in discovered_paths:
         try:
             out = subprocess.check_output(["journalctl", "-u", "postgresql", "-n", "35", "--no-pager", "-o", "short-iso"], stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
-            for line in out.strip().split("\\n"):
-                line = line.strip()
-                if line:
-                    cat_lines["postgres"].append({{"line": line, "source": "systemd/postgresql", "log_type": "postgres"}})
+            for line in _filter_unseen_journal_lines("systemd/postgresql", out.strip().split("\\n")):
+                cat_lines["postgres"].append({{"line": line, "source": "systemd/postgresql", "log_type": "postgres"}})
         except: pass
 
     # Balance lines across categories: preserve auth/session audit lines with priority
@@ -10605,6 +10851,7 @@ def main():
             payload = {{
                 "server_id": sid,
                 "agent_version": AGENT_VERSION,
+                "tz_offset_seconds": _get_tz_offset_seconds(),
                 "server_ip": TARGET_IP,
                 "public_ip": get_public_ip(),
                 "active_sessions": get_active_sessions(),
@@ -10690,6 +10937,7 @@ def main():
                     "server_id": sid,
                     "server_ip": TARGET_IP,
                     "hostname": get_hostname(),
+                    "tz_offset_seconds": _get_tz_offset_seconds(),
                     "lines": log_lines[:200]
                 }}
                 ldata = json.dumps(log_payload).encode("utf-8")
@@ -13155,11 +13403,20 @@ async def api_push_agent_logs(request: Request):
                 "server_id": server_id,
                 "server_ip": server_ip,
                 "hostname": hostname,
+                "tz_offset_seconds": body.get("tz_offset_seconds"),
+                "_live_http_push": True,
                 "logs": det_logs,
                 "log_lines": det_lines
             }
             try:
-                await run_in_threadpool(db.record_user_audit_sessions, server_id, None, det_logs)
+                await run_in_threadpool(
+                    db.record_user_audit_sessions,
+                    server_id,
+                    None,
+                    det_logs,
+                    None,
+                    body.get("tz_offset_seconds"),
+                )
             except Exception as ex_uas_log:
                 logger.warning(f"Pushed logs user audit session error: {ex_uas_log}")
             run_detection_engine(server_id, det_payload)

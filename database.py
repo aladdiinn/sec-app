@@ -2444,6 +2444,14 @@ def _run_heavy_data_migrations(conn, cur, is_sqlite: bool = False):
         except Exception as _ex_uas_bf5:
             logger.warning(f"User audit SSSD backfill notice: {_ex_uas_bf5}", exc_info=True)
 
+    # 2b-ter. Non-destructively repair/dedup wrong-day syslog replays (e.g. historical Dec 3 auth.log stamped as today) (v6)
+    if not _has_migration_applied(cur, "20261209_user_audit_sessions_syslog_ts_fix_v6"):
+        try:
+            _repair_mismatched_syslog_user_audit_sessions(conn=conn, cur=cur)
+            _mark_migration_applied(conn, cur, "20261209_user_audit_sessions_syslog_ts_fix_v6")
+        except Exception as _ex_uas_bf6:
+            logger.warning(f"User audit syslog timestamp repair notice: {_ex_uas_bf6}", exc_info=True)
+
     # 3. Clean up rogue servers & historical false-positive alert/incident records
     if is_sqlite or not _has_migration_applied(cur, "20261204_hist_rule_cleanup_v1"):
         try:
@@ -14524,11 +14532,94 @@ def _extract_session_signal_from_audit_event(ev: dict, fallback_dt: Optional[dat
     }
 
 
+def _extract_batch_tz_offset_seconds(items, explicit_tz_offset=None) -> Optional[int]:
+    """Resolve host timezone offset in seconds from explicit agent field or ISO offset sibling lines."""
+    if explicit_tz_offset is not None and str(explicit_tz_offset).strip() != "":
+        try:
+            off_val = int(float(explicit_tz_offset))
+            if -43200 <= off_val <= 50400:
+                return off_val
+        except (TypeError, ValueError):
+            pass
+    for item in (items or []):
+        line_s = (item.get("line") or item.get("message") or "") if isinstance(item, dict) else str(item or "")
+        m_off = re.search(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?([+-])(\d{2}):?(\d{2})\b', line_s)
+        if m_off:
+            sign = 1 if m_off.group(1) == "+" else -1
+            hh, mm = int(m_off.group(2)), int(m_off.group(3))
+            if hh <= 14 and mm < 60:
+                return sign * (hh * 3600 + mm * 60)
+    return None
+
+
+def _parse_log_line_timestamp(txt: str, ref_now: Optional[datetime] = None, tz_offset_seconds: Optional[int] = None) -> tuple:
+    """Parse ISO or syslog line timestamp into (utc_datetime, syslog_hint) without turning old syslog dates into now."""
+    ref_utc = ref_now or datetime.now(timezone.utc)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+    ts = ref_utc
+    syslog_hint = None
+
+    m_iso = re.match(r'^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?', txt)
+    if m_iso:
+        has_tz = bool(m_iso.group(2))
+        if has_tz:
+            parsed_iso = _parse_db_dt(m_iso.group(0))
+            if parsed_iso:
+                ts = parsed_iso
+        else:
+            try:
+                raw_naive = datetime.fromisoformat(m_iso.group(1).strip())
+                if tz_offset_seconds is not None:
+                    ts = raw_naive.replace(tzinfo=timezone(timedelta(seconds=int(tz_offset_seconds)))).astimezone(timezone.utc)
+                else:
+                    ts = raw_naive.replace(tzinfo=timezone.utc)
+            except Exception:
+                ts = _parse_db_dt(m_iso.group(0)) or ref_utc
+            # Never allow naive local timestamps (e.g. IST written without offset) to shift hours into the future
+            if ts > (ref_utc + timedelta(minutes=2)):
+                ts = ref_utc
+        return ts, syslog_hint
+
+    m_sys = re.match(r'^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\b', txt)
+    if m_sys:
+        syslog_hint = " ".join(m_sys.group(1).split())
+        off_sec = int(tz_offset_seconds) if tz_offset_seconds is not None else 0
+        local_ref = ref_utc + timedelta(seconds=off_sec)
+        parsed_local = None
+        for yr in (local_ref.year, local_ref.year - 1):
+            try:
+                parsed_local = datetime.strptime(f"{yr} {syslog_hint}", "%Y %b %d %H:%M:%S")
+                break
+            except ValueError:
+                continue
+        if parsed_local is not None:
+            local_naive_ref = local_ref.replace(tzinfo=None)
+            # Handle Dec -> Jan rollover when parsing Dec logs in early January
+            if (parsed_local - local_naive_ref) > timedelta(days=7):
+                try:
+                    parsed_local = parsed_local.replace(year=parsed_local.year - 1)
+                except ValueError:
+                    pass
+            if tz_offset_seconds is not None:
+                parsed_utc = parsed_local.replace(tzinfo=timezone(timedelta(seconds=off_sec))).astimezone(timezone.utc)
+                ts = ref_utc if parsed_utc > (ref_utc + timedelta(minutes=2)) else parsed_utc
+            else:
+                parsed_utc = parsed_local.replace(tzinfo=timezone.utc)
+                # Keep historical past dates (e.g. Dec 3) accurate; clamp only local-TZ same-day clock skew ahead of UTC
+                if parsed_utc > (ref_utc + timedelta(minutes=2)):
+                    ts = ref_utc
+                else:
+                    ts = parsed_utc
+    return ts, syslog_hint
+
+
 def _extract_session_signal_from_log_line(
     server_id: int,
     line_str: str,
     fallback_dt: Optional[datetime] = None,
     linked_ids: Optional[list] = None,
+    tz_offset_seconds: Optional[int] = None,
 ) -> Optional[dict]:
     """Parse real human interactive PAM/SSH login and logout lines (excludes sudo, su, systemd-user, cron, root)."""
     if not line_str:
@@ -14538,23 +14629,8 @@ def _extract_session_signal_from_log_line(
     if any(tok in low for tok in ("cron:session", "cron[", "sudo:", "systemd-user", "pam_unix(su:", "pam_unix(su-l:", "runuser:")):
         return None
 
-    ts = fallback_dt or datetime.now(timezone.utc)
     ref_now = fallback_dt or datetime.now(timezone.utc)
-    syslog_hint = None
-    m_iso = re.match(r'^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?', txt)
-    if m_iso:
-        has_tz = bool(m_iso.group(2))
-        parsed_iso = _parse_db_dt(m_iso.group(0))
-        if parsed_iso:
-            # Never allow naive local timestamps (e.g. IST written without offset) to shift hours into the future
-            if not has_tz and parsed_iso > (ref_now + timedelta(minutes=2)):
-                ts = ref_now
-            else:
-                ts = parsed_iso
-    else:
-        m_sys = re.match(r'^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\b', txt)
-        if m_sys:
-            syslog_hint = " ".join(m_sys.group(1).split())
+    ts, syslog_hint = _parse_log_line_timestamp(txt, ref_now=ref_now, tz_offset_seconds=tz_offset_seconds)
 
     # Catch raw /var/log/audit/audit.log session events sent inside OS log stream (cat_lines['os'])
     if any(tok in txt for tok in ("type=USER_LOGIN", "type=USER_START", "type=USER_END", "type=USER_LOGOUT", "op=PAM:session_open", "op=PAM:session_close")):
@@ -15511,11 +15587,13 @@ def record_user_audit_sessions(
     audit_events: list = None,
     log_lines: list = None,
     active_sessions: list = None,
+    tz_offset_seconds: Optional[int] = None,
 ) -> int:
     """Record real OS human session open/close events from auditd and PAM auth logs for a server."""
     if not server_id or (not audit_events and not log_lines and active_sessions is None):
         return 0
     linked_ids = get_linked_server_ids(server_id) or [int(server_id)]
+    batch_tz = _extract_batch_tz_offset_seconds(log_lines, tz_offset_seconds)
     signals = []
     for ev in (audit_events or []):
         sig = _extract_session_signal_from_audit_event(ev)
@@ -15523,7 +15601,7 @@ def record_user_audit_sessions(
             signals.append(sig)
     for item in (log_lines or []):
         line_txt = item.get("line", "") if isinstance(item, dict) else str(item or "")
-        sig = _extract_session_signal_from_log_line(server_id, line_txt, linked_ids=linked_ids)
+        sig = _extract_session_signal_from_log_line(server_id, line_txt, linked_ids=linked_ids, tz_offset_seconds=batch_tz)
         if sig:
             signals.append(sig)
     if not signals and active_sessions is None:
@@ -15651,8 +15729,15 @@ def backfill_user_audit_sessions_from_existing(limit_rows: int = 50000, conn=Non
         # Resolve linked server ID clusters before replaying writes
         sid_set = {int(r["server_id"]) for r in (audit_rows + log_rows) if r.get("server_id")}
         linked_map = {}
+        srv_tz_map = {}
         for sid in sid_set:
             linked_map[sid] = get_linked_server_ids(sid) or [sid]
+        for r in log_rows:
+            sid_r = r.get("server_id")
+            if sid_r and int(sid_r) not in srv_tz_map:
+                tz_r = _extract_batch_tz_offset_seconds([r])
+                if tz_r is not None:
+                    srv_tz_map[int(sid_r)] = tz_r
 
         # Build unified chronologically sorted stream (epoch/timestamp ascending, then id ascending)
         timeline = []
@@ -15665,19 +15750,21 @@ def backfill_user_audit_sessions_from_existing(limit_rows: int = 50000, conn=Non
         for r in log_rows:
             if not r.get("server_id"):
                 continue
+            sid_r = int(r["server_id"])
             msg = str(r.get("message", "")).strip()
             ref_created = _parse_db_dt(r.get("created_at")) or datetime.now(timezone.utc)
+            tz_r = srv_tz_map.get(sid_r)
+            if tz_r is None:
+                for lid in (linked_map.get(sid_r) or []):
+                    if lid in srv_tz_map:
+                        tz_r = srv_tz_map[lid]
+                        break
             ts = ref_created
             msg_m = re.search(r'msg=audit\(([\d\.]+):(\d+)\)', msg)
             if msg_m:
                 ts = _parse_audit_event_ts(msg_m.group(1), fallback_dt=ref_created)
             else:
-                m_iso = re.match(r'^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?', msg)
-                if m_iso:
-                    has_tz = bool(m_iso.group(2))
-                    parsed_iso = _parse_db_dt(m_iso.group(0))
-                    if parsed_iso and (has_tz or parsed_iso <= (ref_created + timedelta(minutes=2))):
-                        ts = parsed_iso
+                ts, _ = _parse_log_line_timestamp(msg, ref_now=ref_created, tz_offset_seconds=tz_r)
             tbl_ord = 0 if r.get("_src_tbl") == "logs_eviction_queue" else 1
             timeline.append((ts, tbl_ord, int(r.get("id") or 0), "log", r))
 
@@ -15689,7 +15776,8 @@ def backfill_user_audit_sessions_from_existing(limit_rows: int = 50000, conn=Non
                 if kind == "audit":
                     sig = _extract_session_signal_from_audit_event(r, fallback_dt=ts)
                 else:
-                    sig = _extract_session_signal_from_log_line(sid, r.get("message", ""), fallback_dt=ts, linked_ids=lids)
+                    tz_r = srv_tz_map.get(sid)
+                    sig = _extract_session_signal_from_log_line(sid, r.get("message", ""), fallback_dt=ts, linked_ids=lids, tz_offset_seconds=tz_r)
                 if sig:
                     changed += _apply_session_signal(active_cur, is_sqlite, sid, sig, linked_ids=lids)
             except Exception as ex_row_bf:
@@ -15703,6 +15791,121 @@ def backfill_user_audit_sessions_from_existing(limit_rows: int = 50000, conn=Non
         if hasattr(conn, "commit"):
             conn.commit()
         return changed
+    finally:
+        if owns_conn:
+            conn.close()
+
+
+def _repair_mismatched_syslog_user_audit_sessions(conn=None, cur=None) -> int:
+    """Repair or deduplicate user_audit_sessions whose syslog line date disagrees by >= 16h from recorded login_time."""
+    owns_conn = conn is None
+    if owns_conn:
+        conn = get_db_connection()
+    if not conn:
+        return 0
+    repaired = 0
+    try:
+        active_cur = cur if cur is not None else conn.cursor()
+        is_sqlite = _is_sqlite_cursor(active_cur)
+        active_cur.execute(
+            """
+            SELECT id, server_id, username, audit_session_id, login_time, logout_time, raw_open_event, raw_close_event, created_at
+            FROM user_audit_sessions
+            WHERE raw_open_event IS NOT NULL
+            ORDER BY id ASC;
+            """
+        )
+        rows = [dict(r) for r in (active_cur.fetchall() or [])]
+        tz_cache = {}
+        linked_cache = {}
+        for row in rows:
+            raw_open = str(row.get("raw_open_event") or "").strip()
+            m_sys = re.match(r'^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\b', raw_open)
+            if not m_sys:
+                continue
+            login_dt = _parse_db_dt(row.get("login_time"))
+            if not login_dt:
+                continue
+            sid = int(row["server_id"])
+            ref_dt = _parse_db_dt(row.get("created_at")) or login_dt
+            if sid not in tz_cache:
+                tz_found = None
+                try:
+                    active_cur.execute(
+                        "SELECT message FROM pushed_logs WHERE server_id = %s AND (message LIKE %s OR message LIKE %s) ORDER BY id DESC LIMIT 20;",
+                        (sid, "%+%", "%-0%"),
+                    )
+                    tz_found = _extract_batch_tz_offset_seconds(active_cur.fetchall() or [])
+                except Exception:
+                    tz_found = None
+                tz_cache[sid] = tz_found
+            tz_off = tz_cache[sid]
+            true_open_dt, _ = _parse_log_line_timestamp(raw_open, ref_now=ref_dt, tz_offset_seconds=tz_off)
+            if abs((true_open_dt - login_dt).total_seconds()) <= (16 * 3600):
+                continue
+
+            if sid not in linked_cache:
+                linked_cache[sid] = get_linked_server_ids(sid) or [sid]
+            lids = linked_cache[sid]
+            ph = ",".join(["%s"] * len(lids))
+            win_lo = _db_ts_param(true_open_dt - timedelta(hours=18), is_sqlite)
+            win_hi = _db_ts_param(true_open_dt + timedelta(hours=18), is_sqlite)
+            active_cur.execute(
+                f"""
+                SELECT id, audit_session_id, login_time
+                FROM user_audit_sessions
+                WHERE server_id IN ({ph})
+                  AND id <> %s
+                  AND LOWER(username) = LOWER(%s)
+                  AND login_time >= %s
+                  AND login_time <= %s;
+                """,
+                tuple(lids + [int(row["id"]), row["username"], win_lo, win_hi]),
+            )
+            dups = [dict(d) for d in (active_cur.fetchall() or [])]
+            has_same_dup = any(
+                (row.get("audit_session_id") and str(d.get("audit_session_id") or "") == str(row.get("audit_session_id")))
+                or (
+                    _parse_db_dt(d.get("login_time")) is not None
+                    and abs((_parse_db_dt(d.get("login_time")) - true_open_dt).total_seconds()) <= 120.0
+                )
+                for d in dups
+            )
+            if has_same_dup:
+                active_cur.execute("DELETE FROM user_audit_sessions WHERE id = %s;", (int(row["id"]),))
+                repaired += 1
+            else:
+                logout_dt = _parse_db_dt(row.get("logout_time"))
+                raw_close = str(row.get("raw_close_event") or "").strip()
+                if logout_dt and raw_close and re.match(r'^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\b', raw_close):
+                    true_close_dt, _ = _parse_log_line_timestamp(raw_close, ref_now=ref_dt, tz_offset_seconds=tz_off)
+                    if abs((true_close_dt - logout_dt).total_seconds()) > (16 * 3600):
+                        logout_dt = true_close_dt
+                new_dur = max(0, int((logout_dt - true_open_dt).total_seconds())) if logout_dt else None
+                active_cur.execute(
+                    """
+                    UPDATE user_audit_sessions
+                    SET login_time = %s,
+                        logout_time = %s,
+                        duration_seconds = %s
+                    WHERE id = %s;
+                    """,
+                    (
+                        _db_ts_param(true_open_dt, is_sqlite),
+                        _db_ts_param(logout_dt, is_sqlite) if logout_dt else None,
+                        new_dur,
+                        int(row["id"]),
+                    ),
+                )
+                repaired += 1
+        if cur is None and hasattr(active_cur, "close"):
+            try:
+                active_cur.close()
+            except Exception:
+                pass
+        if hasattr(conn, "commit"):
+            conn.commit()
+        return repaired
     finally:
         if owns_conn:
             conn.close()

@@ -900,6 +900,135 @@ class TestUserAuditFeature(unittest.TestCase):
         res4 = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
         self.assertIn("vinay.s", {u["username"] for u in res4["users"]})
 
+    def test_t14_syslog_replay_prevention_v6_repair_and_actor_correlation(self):
+        """Old syslog auth lines keep real dates, v6 cleans duplicate replays, unrelated bash/Accepted never blame vinay, and agent seeks to EOF."""
+        import importlib.util
+
+        now = datetime.now(timezone.utc)
+        t_old = now - timedelta(days=6)
+        sys_old = f"{t_old:%b} {t_old.day:2d} {t_old:%H:%M:%S}"
+
+        # 1. Old syslog line replayed today with sibling +0530 offset must retain its historical calendar day (not appear in 3d view)
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                {"line": f"{sys_old} ubuntu-DEV sshd[2921294]: pam_unix(sshd:session): session opened for user vinay(uid=1004) by (uid=0)"},
+                {"line": f"{now.strftime('%Y-%m-%dT%H:%M:%S')}+0530 ubuntu-DEV cron[111]: pam_unix(cron:session): session closed for user root"},
+            ],
+        )
+        res_3d = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        self.assertNotIn("vinay", {u["username"] for u in res_3d["users"]})
+        res_30d = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=30d").json()
+        self.assertIn("vinay", {u["username"] for u in res_30d["users"]})
+
+        # 2. v6 repair migration removes bogus today-stamped duplicate syslog replay while preserving valid sessions
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO user_audit_sessions (server_id, username, audit_session_id, event_source, login_time, status, raw_open_event) "
+                    "VALUES (10, 'vinay', 'pid:2921294', 'pam_auth_log', %s, 'online', %s);",
+                    (
+                        now.strftime("%Y-%m-%d %H:%M:%S"),
+                        f"{sys_old} ubuntu-DEV sshd[2921294]: pam_unix(sshd:session): session opened for user vinay(uid=1004) by (uid=0)",
+                    ),
+                )
+                cur.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('20261208_user_audit_sessions_human_clean_v4');")
+                cur.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('20261209_user_audit_sessions_sssd_uid_backfill_v5');")
+                cur.execute("DELETE FROM schema_migrations WHERE version = '20261209_user_audit_sessions_syslog_ts_fix_v6';")
+            conn.commit()
+        db.init_db(run_heavy_migrations=True)
+        res_3d_after = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()
+        self.assertNotIn("vinay", {u["username"] for u in res_3d_after["users"]})
+        res_30d_after = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=30d").json()
+        self.assertEqual(len([u for u in res_30d_after["users"] if u["username"] == "vinay"][0]["sessions"]), 1)
+
+        # 3. Unrelated /home/vinay/.bash_history and historical Accepted line must NEVER misattribute useradd/passwd to vinay
+        app_mod._last_known_server_user.clear()
+        alerts_caught = []
+        t_cur = f"{now:%b} {now.day:2d} {now:%H:%M:%S}"
+        with patch.object(app_mod, "_create_alert_dedup", side_effect=lambda s, at, sev, ti, msg: alerts_caught.append((at, ti, msg))), \
+             patch.object(app_mod, "_is_rule_enabled", return_value=True):
+            app_mod._check_sudo_misuse(10, {
+                "log_lines": [
+                    f"{sys_old} ubuntu-DEV sshd[2921294]: Accepted password for vinay from 192.168.10.179 port 50001 ssh2",
+                    f"{t_cur} ubuntu-DEV useradd[4014150]: new group: name=sarvesh, GID=1008",
+                    f"{t_cur} ubuntu-DEV passwd[4014294]: pam_unix(passwd:chauthtok): password changed for sarvesh",
+                ],
+                "commands": [{"user": "vinay", "command": "ls -la /tmp"}],
+                "sudo_events": [],
+                "audit_events": [
+                    {"serial": 5001, "epoch": now.timestamp(), "key": "identity", "auid": "1005", "username": "mannan", "pid": "4014150", "comm": "useradd", "exe": "/usr/sbin/useradd", "line": f'type=SYSCALL msg=audit({now.timestamp():.3f}:5001): pid=4014150 auid=1005 comm="useradd" exe="/usr/sbin/useradd" key="identity"'},
+                ],
+                "active_sessions": [
+                    {"user": "mannan", "tty": "pts/0", "ip": "192.168.10.179"},
+                    {"user": "sarvesh", "tty": "pts/2", "ip": "192.168.10.179"},
+                ],
+            })
+        self.assertTrue(len(alerts_caught) >= 1)
+        for _, ti, msg in alerts_caught:
+            self.assertNotIn("vinay", f"{ti} {msg}".lower())
+            self.assertIn("mannan", f"{ti} {msg}".lower())
+
+        # 4. Stale (>15m old) syslog command lines on live HTTP push must be ignored cleanly
+        app_mod._last_known_server_user.clear()
+        alerts_stale = []
+        t_stale_dt = now - timedelta(hours=2)
+        t_stale_str = f"{t_stale_dt:%b} {t_stale_dt.day:2d} {t_stale_dt:%H:%M:%S}"
+        with patch.object(app_mod, "_create_alert_dedup", side_effect=lambda s, at, sev, ti, msg: alerts_stale.append((at, ti, msg))), \
+             patch.object(app_mod, "_is_rule_enabled", return_value=True):
+            app_mod._check_sudo_misuse(10, {
+                "_live_http_push": True,
+                "tz_offset_seconds": 0,
+                "log_lines": [
+                    f"{t_stale_str} ubuntu-DEV useradd[4014150]: new group: name=sarvesh, GID=1008",
+                    f"{t_stale_str} ubuntu-DEV passwd[4014294]: pam_unix(passwd:chauthtok): password changed for sarvesh",
+                ],
+                "commands": [],
+                "sudo_events": [],
+                "audit_events": [],
+            })
+        self.assertEqual(alerts_stale, [])
+
+        # 5. Built agent-2.2.2 seeks to EOF on first run for bash_history & auth.log and deduplicates journalctl -n 35
+        agent_path = Path("static/agents/agent-2.2.2.py")
+        spec = importlib.util.spec_from_file_location("agent_222_mod", str(agent_path))
+        ag_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ag_mod)
+
+        hist_dir = self.tmpdir / "home" / "vinay"
+        hist_dir.mkdir(parents=True)
+        hist_file = hist_dir / ".bash_history"
+        hist_file.write_text("old_cmd_1\nold_cmd_2\n", encoding="utf-8")
+        auth_file = self.tmpdir / "auth.log"
+        auth_file.write_text(f"{sys_old} host sshd[1]: session opened for user vinay(uid=1004)\n", encoding="utf-8")
+
+        ag_mod.bash_positions.clear()
+        ag_mod.log_positions.clear()
+        ag_mod._journal_primed.clear()
+        ag_mod._journal_seen.clear()
+        ag_mod.discovered_paths = {str(auth_file): "os", "systemd/journal": "os"}
+
+        _orig_exists = os.path.exists
+        j_out_1 = "2026-12-09T11:00:00+0530 host sshd[10]: Accepted password for mannan from 10.0.0.1 port 1 ssh2\n"
+        j_out_2 = j_out_1 + "2026-12-09T11:01:00+0530 host sshd[11]: session opened for user mannan(uid=1005) by (uid=0)\n"
+        with patch.object(ag_mod.glob, "glob", return_value=[str(hist_file)]), \
+             patch.object(ag_mod.os.path, "exists", side_effect=lambda p: (False if str(p) == "/root/.bash_history" else _orig_exists(p))), \
+             patch.object(ag_mod.subprocess, "check_output", return_value=j_out_1.encode("utf-8")):
+            self.assertEqual(ag_mod.get_bash_commands(), [])
+            self.assertEqual(ag_mod.get_new_log_lines(), [])
+
+            # Append real new lines; only new lines must be collected
+            with open(auth_file, "a", encoding="utf-8") as af:
+                af.write(f"{t_cur} host sshd[22]: session opened for user mannan(uid=1005) by (uid=0)\n")
+            new_logs = ag_mod.get_new_log_lines()
+            self.assertEqual(len(new_logs), 1)
+            self.assertIn("mannan", new_logs[0]["line"])
+
+        with patch.object(ag_mod.subprocess, "check_output", return_value=j_out_2.encode("utf-8")):
+            new_j = ag_mod.get_new_log_lines()
+            self.assertEqual(len(new_j), 1)
+            self.assertIn("uid=1005", new_j[0]["line"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
