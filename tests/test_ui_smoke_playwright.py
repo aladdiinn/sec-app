@@ -180,7 +180,7 @@ def _serve_test_app():
     finally:
         conn.close()
 
-    uvicorn.run(app_module.app, host="127.0.0.1", port=port, log_level="warning")
+    uvicorn.run(app_module.app, host="127.0.0.1", port=port, log_level="warning", server_header=False)
 
 
 @unittest.skipUnless(
@@ -651,6 +651,43 @@ class TestPlaywrightUISmoke(unittest.TestCase):
             conn.close()
 
         self._assert_clean_page(ctx, page, errs, s500, "/maintenance and maint filter")
+
+    def test_10_security_headers_and_zero_csp_violations(self):
+        # 1. Verify HTTP and proxied-HTTPS security headers directly on live FastAPI server
+        with urllib.request.urlopen(f"{self.base_url}/login", timeout=5) as r_http:
+            hdrs_http = {k.lower(): v for k, v in r_http.headers.items()}
+        self.assertNotIn("server", hdrs_http)
+        self.assertEqual(hdrs_http.get("x-content-type-options"), "nosniff")
+        self.assertEqual(hdrs_http.get("x-frame-options"), "SAMEORIGIN")
+        self.assertEqual(hdrs_http.get("referrer-policy"), "strict-origin-when-cross-origin")
+        self.assertIn("content-security-policy", hdrs_http)
+        self.assertNotIn("strict-transport-security", hdrs_http)
+
+        req_https = urllib.request.Request(f"{self.base_url}/login", headers={"X-Forwarded-Proto": "https"})
+        with urllib.request.urlopen(req_https, timeout=5) as r_https:
+            hdrs_https = {k.lower(): v for k, v in r_https.headers.items()}
+        self.assertEqual(hdrs_https.get("strict-transport-security"), "max-age=31536000; includeSubDomains")
+
+        # 2. Verify all major interactive pages + charts + maps + scanner render with 0 CSP violations
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        page.add_init_script(
+            """
+            window.__cspViolations = [];
+            document.addEventListener('securitypolicyviolation', (e) => {
+                window.__cspViolations.push({
+                    directive: e.violatedDirective || e.effectiveDirective || '',
+                    blockedURI: e.blockedURI || ''
+                });
+            });
+            """
+        )
+        for route in ("/dashboard", "/assets", "/apps", "/incidents", "/reports", "/threat-map", "/scanner", "/vulnerabilities"):
+            resp = page.goto(f"{self.base_url}{route}", wait_until="domcontentloaded", timeout=10000)
+            self.assertEqual(resp.status, 200, f"Unexpected status {resp.status} on {route}")
+            page.wait_for_function("() => document.body && document.body.innerText.trim().length > 20", timeout=8000)
+            violations = page.evaluate("() => window.__cspViolations || []")
+            self.assertEqual(violations, [], f"CSP violations detected on {route}: {violations}")
+        self._assert_clean_page(ctx, page, errs, s500, "Phase-1 CSP header enforcement across pages")
 
 
 if __name__ == "__main__":

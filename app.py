@@ -1319,6 +1319,77 @@ async def performance_timing_middleware(request: Request, call_next):
 
     return response
 
+
+_PHASE1_CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://d3js.org https://unpkg.com; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com; "
+    "font-src 'self' data: https://fonts.gstatic.com; "
+    "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://unpkg.com; "
+    "connect-src 'self' blob: data: ws: wss:; "
+    "frame-ancestors 'self'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "object-src 'none'"
+).encode("latin-1")
+
+_STATIC_SECURITY_HEADERS = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"SAMEORIGIN"),
+    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
+    (b"cross-origin-opener-policy", b"same-origin-allow-popups"),
+    (b"cross-origin-resource-policy", b"same-origin"),
+)
+
+
+def _is_https_scope(scope) -> bool:
+    if (scope.get("scheme") or "").lower() == "https":
+        return True
+    for hk, hv in scope.get("headers") or ():
+        kl = hk.lower()
+        if kl == b"x-forwarded-proto" and b"https" in hv.lower():
+            return True
+        if kl == b"x-forwarded-ssl" and hv.strip().lower() == b"on":
+            return True
+        if kl == b"forwarded" and b"proto=https" in hv.lower():
+            return True
+    return False
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware injecting Phase-1 HTTP security headers without buffering streaming/static responses."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        is_https = _is_https_scope(scope)
+        report_only = os.getenv("CSP_REPORT_ONLY", "false").lower() == "true"
+        csp_name = b"content-security-policy-report-only" if report_only else b"content-security-policy"
+
+        async def send_with_security_headers(message):
+            if message.get("type") == "http.response.start":
+                headers = [(k, v) for (k, v) in (message.get("headers") or []) if k.lower() != b"server"]
+                existing = {k.lower() for k, _ in headers}
+                if csp_name not in existing and b"content-security-policy" not in existing:
+                    headers.append((csp_name, _PHASE1_CSP_HEADER))
+                for hk, hv in _STATIC_SECURITY_HEADERS:
+                    if hk not in existing:
+                        headers.append((hk, hv))
+                if is_https and b"strict-transport-security" not in existing:
+                    headers.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
+app.add_middleware(SecurityHeadersMiddleware)
+
 @app.get("/api/admin/perf-stats")
 def api_admin_perf_stats(request: Request):
     user = get_session_user(request)
@@ -13198,7 +13269,7 @@ if __name__ == "__main__":
     import uvicorn
     import os
     port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("app:app", host="0.0.0.0", port=port, reload=True)
+    uvicorn.run("app:app", host="0.0.0.0", port=port, reload=True, server_header=False)
 
 
 # ── LOG MONITOR / LOG ANALYZER ENDPOINTS ──────────────────────────────────────
