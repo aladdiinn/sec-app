@@ -223,5 +223,59 @@ class TestRBACStrictSecurity(unittest.TestCase):
             sanitized = app_module.sanitize_csv_cell(safe)
             self.assertEqual(sanitized, safe)
 
+    def test_security_headers_middleware_and_dockerfile(self):
+        """7. Phase-1 SecurityHeadersMiddleware injects CSP/XFO/nosniff/RP/PP/COOP/CORP, conditional HSTS, and Dockerfile suppresses Server banner."""
+        from pathlib import Path
+
+        async def _invoke(scheme="http", extra_headers=()):
+            captured = []
+
+            async def dummy_app(scope, receive, send):
+                await send({
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"text/html"), (b"server", b"uvicorn")],
+                })
+                await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+            mw = app_module.SecurityHeadersMiddleware(dummy_app)
+            scope = {"type": "http", "scheme": scheme, "path": "/login", "headers": list(extra_headers)}
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(msg):
+                captured.append(msg)
+
+            await mw(scope, receive, send)
+            start = captured[0]
+            return {k.decode().lower(): v.decode() for k, v in start["headers"]}
+
+        plain_hdrs = _run_coroutine_sync(_invoke(scheme="http"))
+        self.assertNotIn("server", plain_hdrs)
+        self.assertNotIn("strict-transport-security", plain_hdrs)
+        self.assertEqual(plain_hdrs.get("x-frame-options"), "SAMEORIGIN")
+        self.assertEqual(plain_hdrs.get("x-content-type-options"), "nosniff")
+        self.assertEqual(plain_hdrs.get("referrer-policy"), "strict-origin-when-cross-origin")
+        self.assertIn("camera=()", plain_hdrs.get("permissions-policy", ""))
+        self.assertEqual(plain_hdrs.get("cross-origin-opener-policy"), "same-origin-allow-popups")
+        self.assertEqual(plain_hdrs.get("cross-origin-resource-policy"), "same-origin")
+        csp = plain_hdrs.get("content-security-policy", "")
+        self.assertIn("frame-ancestors 'self'", csp)
+        self.assertIn("https://*.tile.openstreetmap.org", csp)
+        self.assertIn("https://cdnjs.cloudflare.com", csp)
+
+        https_hdrs = _run_coroutine_sync(_invoke(scheme="http", extra_headers=[(b"x-forwarded-proto", b"https")]))
+        self.assertEqual(https_hdrs.get("strict-transport-security"), "max-age=31536000; includeSubDomains")
+
+        with patch.dict(os.environ, {"CSP_REPORT_ONLY": "true"}):
+            ro_hdrs = _run_coroutine_sync(_invoke(scheme="https"))
+            self.assertIn("content-security-policy-report-only", ro_hdrs)
+            self.assertNotIn("content-security-policy", ro_hdrs)
+
+        dockerfile_txt = Path("Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("--no-server-header", dockerfile_txt)
+
+
 if __name__ == "__main__":
     unittest.main()
