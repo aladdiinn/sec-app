@@ -143,6 +143,7 @@ class TestUserAuditFeature(unittest.TestCase):
         self._get_conn = _get_conn
         db.get_db_connection = _get_conn
         app_mod.db.get_db_connection = _get_conn
+        db._WHO_OFFLINE_STATE.clear()
         db.init_db(run_heavy_migrations=False)
 
         with _get_conn() as conn:
@@ -1028,6 +1029,126 @@ class TestUserAuditFeature(unittest.TestCase):
             new_j = ag_mod.get_new_log_lines()
             self.assertEqual(len(new_j), 1)
             self.assertIn("uid=1005", new_j[0]["line"])
+
+    def test_t15_timeout_disconnect_logind_and_who_absent_fallback(self):
+        """Close timed-out/PID-only SSH drops, enrich systemd-logind IDs, and fall back to who -u absence after >=90s."""
+        now = datetime.now(timezone.utc)
+        t_in1 = (now - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_in2 = (now - timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_in3 = (now - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_out1 = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_out2 = (now - timedelta(minutes=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_out3 = (now - timedelta(minutes=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 1. Three SSH sessions:
+        # - pid 5001 closed via Timeout, client not responding from user
+        # - pid 5002 closed via PID-only Connection reset (preauth must be ignored!)
+        # - pid 5003 enriched via systemd-logind New session 37181 and closed via Session 37181 logged out
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                {"line": f"{t_in1} jaidcplapisrv01 sshd[5001]: Accepted password for mannan.shariff from 10.10.10.29 port 51001 ssh2"},
+                {"line": f"{t_in1} jaidcplapisrv01 sshd[5001]: pam_unix(sshd:session): session opened for user mannan.shariff(uid=1742601308) by (uid=0)"},
+                {"line": f"{t_in2} jaidcplapisrv01 sshd[5002]: Accepted password for mannan.shariff from 10.10.10.30 port 51002 ssh2"},
+                {"line": f"{t_in2} jaidcplapisrv01 sshd[5002]: pam_unix(sshd:session): session opened for user mannan.shariff(uid=1742601308) by (uid=0)"},
+                {"line": f"{t_in3} jaidcplapisrv01 sshd[5003]: Accepted password for mannan.shariff from 10.10.10.24 port 51003 ssh2"},
+                {"line": f"{t_in3} jaidcplapisrv01 sshd[5003]: pam_unix(sshd:session): session opened for user mannan.shariff(uid=1742601308) by (uid=0)"},
+                {"line": f"{t_in3} jaidcplapisrv01 systemd-logind[1220]: New session 37181 of user mannan.shariff."},
+            ],
+        )
+
+        # Pre-auth drop with unrelated PID must NOT close anything
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                {"line": f"{t_out1} jaidcplapisrv01 sshd[5002]: Connection closed by authenticating user admin 203.0.113.5 port 9999 [preauth]"},
+                {"line": f"{t_out1} jaidcplapisrv01 sshd[5999]: Connection reset by 203.0.113.9 port 2222 [preauth]"},
+            ],
+        )
+        mid = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()["users"][0]
+        self.assertEqual(sum(1 for s in mid["sessions"] if s["is_active"]), 3)
+
+        # Apply Timeout + PID-only reset + logind logged out
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                {"line": f"{t_out1} jaidcplapisrv01 sshd[5001]: Timeout, client not responding from user mannan.shariff 10.10.10.29 port 51001"},
+                {"line": f"{t_out2} jaidcplapisrv01 sshd[5002]: Connection reset by 10.10.10.30 port 51002"},
+                {"line": f"{t_out3} jaidcplapisrv01 systemd-logind[1220]: Session 37181 logged out. Waiting for processes to exit."},
+            ],
+        )
+        after_logs = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()["users"][0]
+        self.assertEqual(after_logs["status"], "offline")
+        self.assertEqual(sum(1 for s in after_logs["sessions"] if s["is_active"]), 0)
+
+        # 2. Per-IP and whole-user `who -u` absent fallback after >=3 pushes across >=90s when close event was missed
+        db._WHO_OFFLINE_STATE.clear()
+        t_ip1 = (now - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_ip2 = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[
+                {"line": f"{t_ip1} host sshd[6101]: Accepted password for prajwal from 10.10.10.29 port 4001 ssh2"},
+                {"line": f"{t_ip1} host sshd[6101]: pam_unix(sshd:session): session opened for user prajwal(uid=1010) by (uid=0)"},
+                {"line": f"{t_ip2} host sshd[6102]: Accepted password for prajwal from 10.10.10.24 port 4002 ssh2"},
+                {"line": f"{t_ip2} host sshd[6102]: pam_unix(sshd:session): session opened for user prajwal(uid=1010) by (uid=0)"},
+            ],
+            active_sessions=[
+                {"user": "prajwal", "tty": "pts/0", "ip": "10.10.10.29"},
+                {"user": "prajwal", "tty": "pts/1", "ip": "10.10.10.24"},
+            ],
+        )
+
+        # 10.10.10.29 vanishes from who -u while 10.10.10.24 stays online across t=0s, +40s, +95s
+        t0 = time.time()
+        with patch.object(db.time, "time", side_effect=[t0, t0 + 40.0, t0 + 95.0]):
+            for _ in range(3):
+                db.record_user_audit_sessions(
+                    10, audit_events=[], log_lines=[],
+                    active_sessions=[{"user": "prajwal", "tty": "pts/1", "ip": "10.10.10.24"}],
+                )
+        res_ip = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()["users"]
+        prajwal = next(u for u in res_ip if u["username"] == "prajwal")
+        self.assertEqual(prajwal["status"], "online")
+        by_ip = {s["source_ip"]: s for s in prajwal["sessions"]}
+        self.assertFalse(by_ip["10.10.10.29"]["is_active"])
+        self.assertTrue(by_ip["10.10.10.24"]["is_active"])
+
+        # Now 10.10.10.24 also vanishes from who -u across >=90s -> prajwal flips completely OFFLINE
+        t1 = t0 + 200.0
+        with patch.object(db.time, "time", side_effect=[t1, t1 + 45.0, t1 + 95.0]):
+            for _ in range(3):
+                db.record_user_audit_sessions(10, audit_events=[], log_lines=[], active_sessions=[])
+        res_off = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()["users"]
+        prajwal_off = next(u for u in res_off if u["username"] == "prajwal")
+        self.assertEqual(prajwal_off["status"], "offline")
+        self.assertEqual(sum(1 for s in prajwal_off["sessions"] if s["is_active"]), 0)
+
+        # 3. Missed pushed_logs close recovery closes with real syslog time instead of who_absent time
+        db._WHO_OFFLINE_STATE.clear()
+        t_rec_in = (now - timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_rec_out = now - timedelta(minutes=12)
+        db.record_user_audit_sessions(
+            10,
+            log_lines=[{"line": f"{t_rec_in} host sshd[7788]: pam_unix(sshd:session): session opened for user recoveruser(uid=1011) by (uid=0)"}],
+        )
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO pushed_logs (server_id, source, log_type, message, created_at) VALUES (10, '/var/log/auth.log', 'os', %s, %s);",
+                    (
+                        f"{t_rec_out.strftime('%Y-%m-%dT%H:%M:%SZ')} host sshd[7788]: Timeout, client not responding from user recoveruser 10.10.10.50 port 51234",
+                        t_rec_out.strftime("%Y-%m-%d %H:%M:%S"),
+                    ),
+                )
+                conn.commit()
+        for _ in range(2):
+            db.record_user_audit_sessions(10, audit_events=[], log_lines=[], active_sessions=[])
+        res_rec = _call_asgi(app_mod.app, "GET", "/api/servers/10/user-audit?range=3d").json()["users"]
+        rec_u = next(u for u in res_rec if u["username"] == "recoveruser")
+        self.assertEqual(rec_u["status"], "offline")
+        rec_out_dt = db._parse_db_dt(rec_u["sessions"][0]["logout_time"])
+        self.assertLess(abs((rec_out_dt - t_rec_out).total_seconds()), 2.0)
 
 
 if __name__ == "__main__":
