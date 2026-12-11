@@ -16855,6 +16855,28 @@ def explainItem(item_type: str, item: dict) -> dict:
             why = "Flagged due to fatal application runtime error (MemoryError/RecursionError) detected in service logs (T1499)."
             impact = "Critical: Application worker availability risk or service crash."
             recommendation = "Inspect application memory/stack trace logs and restart or scale the affected service worker cleanly."
+        elif ev_type == "DB_PRIVILEGE_ESCALATION":
+            raw_excerpt = redact_sensitive_params(item.get("statement_excerpt") or raw_path or "")[:180]
+            log_src = item.get("log_file") or item.get("source_type") or "postgresql.log"
+            plain = f"PostgreSQL node '{node}' logged a role/privilege grant change in {log_src}: {raw_excerpt or 'see database log'}."
+            why = "Flagged because a PostgreSQL GRANT / ALTER ROLE / SUPERUSER privilege modification statement was executed on the database (MITRE ATT&CK T1098)."
+            impact = "High: Broad or administrative database permissions granted; verify authorization and least privilege."
+            recommendation = "Confirm this GRANT/role change matches an approved deployment or DBA change ticket, and revoke unintended privileges if unauthorized."
+        elif ev_type == "DB_DROP_OBJECT":
+            raw_excerpt = redact_sensitive_params(item.get("statement_excerpt") or raw_path or "")[:180]
+            log_src = item.get("log_file") or item.get("source_type") or "postgresql.log"
+            plain = f"PostgreSQL node '{node}' logged a destructive DDL operation (DROP/TRUNCATE) in {log_src}: {raw_excerpt or 'see database log'}."
+            why = "Flagged because a destructive DROP TABLE/DATABASE or TRUNCATE statement was logged in PostgreSQL (MITRE ATT&CK T1485)."
+            impact = "Critical: Permanent schema or table data removal risk."
+            recommendation = "Verify with DBA/change owner immediately and confirm backup availability if unauthorized."
+        elif ev_type == "DB_AUTH_FAILURE":
+            why = "Flagged because PostgreSQL logged a failed database authentication attempt (MITRE ATT&CK T1110)."
+            impact = "Medium/High: Invalid credential attempt or misconfigured application pool retrying failed logins."
+            recommendation = "Verify the source host/application service credentials and review pg_hba.conf access rules."
+        elif ev_type == "DB_CONNECTION_EXHAUSTION":
+            why = "Flagged because PostgreSQL reported connection slot exhaustion ('too many connections' / reserved for SUPERUSER) (MITRE ATT&CK T1499)."
+            impact = "High: Application queries may fail due to connection pool exhaustion."
+            recommendation = "Inspect active pg_stat_activity connections, pool sizing, and idle-in-transaction sessions."
         else:
             why = f"Monitored application telemetry event ({ev_type})."
             impact = f"{severity.capitalize()}: Standard operational request tracking."

@@ -538,6 +538,7 @@ let activeModalAppId = null;
 let currentAppDetails = null;
 let cachedEvents = [];
 let eventRefreshTimer = null;
+window.expandedEventDetailRows = window.expandedEventDetailRows || new Set();
 
 function formatAppDateTime(val) {
     if (!val) return '';
@@ -548,6 +549,7 @@ function formatAppDateTime(val) {
 // Modal Open & Close
 async function openAppDetailsModal(id) {
     activeModalAppId = id;
+    if (window.expandedEventDetailRows) window.expandedEventDetailRows.clear();
     if (typeof selectedTabRows !== 'undefined') {
         ['events', 'incidents', 'users'].forEach(t => {
             if (selectedTabRows[t]) selectedTabRows[t].clear();
@@ -633,7 +635,8 @@ async function openAppDetailsModal(id) {
                                 } else if (st.includes('WAITING') || st.includes('AWAITING')) {
                                     bg = 'rgba(148,163,184,0.15)'; fg = 'var(--text3)'; bd = 'var(--border)';
                                 }
-                                return `
+                                const isExpanded = Boolean(window.expandedEventDetailRows && window.expandedEventDetailRows.has(String(ev.id)));
+                        return `
                                 <tr style="border-bottom:1px solid var(--border)">
                                     <td style="padding:6px; font-weight:700">${(c.role || 'web').toUpperCase()}</td>
                                     <td style="padding:6px">${escapeHtml(c.node_name || '')}</td>
@@ -657,20 +660,22 @@ async function openAppDetailsModal(id) {
         console.error("Error fetching app details", e);
     }
 
-    // Auto-refresh events timer
+    // Auto-refresh events timer (pause while an analyst has an open WHY inspection drawer)
     if (eventRefreshTimer) clearInterval(eventRefreshTimer);
     eventRefreshTimer = setInterval(() => {
         const autoRef = document.getElementById('events-auto-refresh');
         const evPane = document.getElementById('pop-tab-events');
-        if (autoRef && autoRef.checked && evPane && evPane.style.display !== 'none' && activeModalAppId) {
+        const hasOpenWhy = window.expandedEventDetailRows && window.expandedEventDetailRows.size > 0;
+        if (autoRef && autoRef.checked && evPane && evPane.style.display !== 'none' && activeModalAppId && !hasOpenWhy) {
             loadAppEvents(activeModalAppId, true);
         }
-    }, 3000);
+    }, 10000);
 }
 
 function closeAppDetailsModal(updateHistory = true) {
     activeModalAppId = null;
     currentAppDetails = null;
+    if (window.expandedEventDetailRows) window.expandedEventDetailRows.clear();
     if (eventRefreshTimer) clearInterval(eventRefreshTimer);
     const overlay = document.getElementById('app-details-overlay');
     const modal = document.getElementById('app-details-modal');
@@ -1039,6 +1044,7 @@ async function loadAppEvents(appId, silent = false) {
                 return;
             }
 
+            const prevScrollTop = container.scrollTop;
             container.innerHTML = `
             <table style="width:100%; border-collapse:collapse; text-align:left; font-size:11.5px">
                 <thead>
@@ -1089,6 +1095,7 @@ async function loadAppEvents(appId, silent = false) {
                             `;
                         }
 
+                        const isExpanded = Boolean(window.expandedEventDetailRows && window.expandedEventDetailRows.has(String(ev.id)));
                         return `
                         <tr style="border-bottom:1px solid var(--border); transition:background 0.15s; ${isSelected ? 'background:rgba(2,132,199,0.1);' : ''}" class="table-row-hover">
                             <td style="padding:8px 10px; text-align:center">
@@ -1131,7 +1138,7 @@ async function loadAppEvents(appId, silent = false) {
                             </td>
                         </tr>
                         ${hasInspectInfo ? `
-                        <tr id="ev-detail-row-${ev.id}" style="display:none; border-bottom:1px solid var(--border); background:rgba(15,23,42,0.55)">
+                        <tr id="ev-detail-row-${ev.id}" style="display:${isExpanded ? 'table-row' : 'none'}; border-bottom:1px solid var(--border); background:rgba(15,23,42,0.55)">
                             <td colspan="9" style="padding:10px 18px 12px 46px; font-size:11px; line-height:1.5">
                                 ${safeWhy ? `<div style="color:var(--text); margin-bottom:4px"><b style="color:var(--cyan)">Why it alerted:</b> ${escapeHtml(safeWhy)}</div>` : ''}
                                 ${safeLogFile ? `<div style="color:var(--text3); margin-bottom:4px"><b>Log Source:</b> <code style="color:var(--amber)">${escapeHtml(safeLogFile)}</code></div>` : ''}
@@ -1145,13 +1152,21 @@ async function loadAppEvents(appId, silent = false) {
             </table>
             `;
 
-            if (!window.toggleEventDetailRow) {
-                window.toggleEventDetailRow = function(evId) {
-                    const row = document.getElementById(`ev-detail-row-${evId}`);
-                    if (!row) return;
-                    row.style.display = (row.style.display === 'none' || !row.style.display) ? 'table-row' : 'none';
-                };
+            if (silent && prevScrollTop > 0) {
+                container.scrollTop = prevScrollTop;
             }
+
+            window.toggleEventDetailRow = function(evId) {
+                const row = document.getElementById(`ev-detail-row-${evId}`);
+                if (!row) return;
+                const key = String(evId);
+                const shouldOpen = (row.style.display === 'none' || !row.style.display);
+                row.style.display = shouldOpen ? 'table-row' : 'none';
+                if (window.expandedEventDetailRows) {
+                    if (shouldOpen) window.expandedEventDetailRows.add(key);
+                    else window.expandedEventDetailRows.delete(key);
+                }
+            };
 
             if (footer) {
                 footer.innerHTML = `
@@ -1353,12 +1368,14 @@ async function loadAppUsers(appId) {
                 const emptyMsg = isThreatsOnly 
                     ? '✅ <b>Zero User Threat Anomalies</b>: No users have performed security attacks in this timeframe. (Routine normal staff entries with 0 attacks are muted). Switch filter to "All Users" to view staff directory.'
                     : 'No user activity matches the active timeframe and filters.';
-                container.innerHTML = `<div style="padding:40px; text-align:center; color:var(--text3); font-size:12px">${emptyMsg}</div>`;
+                const prevScrollTop = container.scrollTop;
+            container.innerHTML = `<div style="padding:40px; text-align:center; color:var(--text3); font-size:12px">${emptyMsg}</div>`;
                 if (footer) footer.innerHTML = `<span>Showing 0 of 0 identities</span><span>(Database query for ${data.timeframe_label || tf})</span>`;
                 updateSelectAllCheckbox('users');
                 return;
             }
 
+            const prevScrollTop = container.scrollTop;
             container.innerHTML = `
             <div style="font-size:11.5px; color:var(--text3); padding:10px 14px; background:rgba(56,189,248,0.06); border-bottom:1px solid var(--border)">
                 ℹ️ <b>Identity Attribution</b>: Client IPs are automatically classified as <b>Internal Node Daemons</b>, <b>Automated API Clients (DCU/IoT)</b>, or <b>Web Visitors</b>. Authenticated sessions track the specific <b>User Account</b>.
@@ -1408,6 +1425,7 @@ async function loadAppUsers(appId) {
                         else if (u.peak_severity === 'high') { sevBg = 'rgba(245,158,11,0.2)'; sevFg = 'var(--amber)'; }
                         else if (u.peak_severity === 'medium') { sevBg = 'rgba(56,189,248,0.2)'; sevFg = 'var(--cyan)'; }
 
+                        const isExpanded = Boolean(window.expandedEventDetailRows && window.expandedEventDetailRows.has(String(ev.id)));
                         return `
                         <tr style="border-bottom:1px solid var(--border); ${isSelected ? 'background:rgba(2,132,199,0.1);' : ''}">
                             <td style="padding:8px 10px; text-align:center">
@@ -1600,7 +1618,8 @@ async function generateTabReport(tab, isPreview=false) {
                                 const sevLow = (ev.severity || 'info').toLowerCase();
                                 const sevBg = sevLow === 'critical' ? '#fee2e2' : (sevLow === 'high' ? '#fef3c7' : (sevLow === 'medium' ? '#e0f2fe' : '#f1f5f9'));
                                 const sevFg = sevLow === 'critical' ? '#dc2626' : (sevLow === 'high' ? '#d97706' : (sevLow === 'medium' ? '#0284c7' : '#475569'));
-                                return `
+                                const isExpanded = Boolean(window.expandedEventDetailRows && window.expandedEventDetailRows.has(String(ev.id)));
+                        return `
                                 <tr style="border-bottom:1px solid #f1f5f9">
                                     <td style="padding:6px 8px; color:#64748b; white-space:nowrap; vertical-align:top">${ev.event_time ? formatAppDateTime(ev.event_time) : '-'}</td>
                                     <td style="padding:6px 8px; font-weight:bold; white-space:nowrap; vertical-align:top">${escapeHtml(ev.event_type || 'HTTP')}</td>
@@ -1818,6 +1837,7 @@ async function loadAppRules(appId) {
         const res = await fetch(`/api/apps/${appId}/rules`);
         if (res.ok) {
             const rules = await res.json();
+            const prevScrollTop = container.scrollTop;
             container.innerHTML = `
             <table style="width:100%; border-collapse:collapse; text-align:left; font-size:11.5px">
                 <thead>
@@ -1901,7 +1921,8 @@ async function loadAppComponentsTab(appId) {
             }
 
             if (!comps || comps.length === 0) {
-                container.innerHTML = `
+                const prevScrollTop = container.scrollTop;
+            container.innerHTML = `
                 <div style="padding:36px 20px; text-align:center; color:var(--text3); background:var(--bg2); border:1px dashed var(--border); border-radius:10px">
                     <div style="font-size:26px; margin-bottom:8px">🧩</div>
                     <div style="font-size:13px; font-weight:700; color:var(--text); margin-bottom:4px">No Telemetry Components Attached</div>
@@ -2342,6 +2363,7 @@ async function loadAppSuppressions(appId) {
                 container.innerHTML = '<div style="padding:24px; text-align:center; color:var(--text3); font-size:12px">No custom exclusions active. All traffic is evaluated against active detection rules.</div>';
                 return;
             }
+            const prevScrollTop = container.scrollTop;
             container.innerHTML = `
             <table style="width:100%; border-collapse:collapse; text-align:left; font-size:11.5px">
                 <thead>

@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -214,6 +215,44 @@ class TestDbExceptionVisibilityAndDashboardStatus(unittest.TestCase):
         sql_executed = cur.executed[0][0]
         self.assertIn("a.open_security_events_cnt", sql_executed)
         self.assertNotIn("30 days", sql_executed)
+
+    def test_explain_item_covers_db_privilege_escalation_and_db_events(self):
+        exp = app_module.explainItem("event", {
+            "id": 202,
+            "event_type": "DB_PRIVILEGE_ESCALATION",
+            "severity": "high",
+            "node": "postgres",
+            "log_file": "/data/pgsql/14/bescom_live_data/log/postgresql-Fri.log",
+            "statement_excerpt": "GRANT ALL ON ALL SEQUENCES IN SCHEMA ami_master TO mdm_deployment;",
+        })
+        self.assertIn("GRANT", exp["why_flagged"])
+        self.assertNotIn("Monitored application telemetry event", exp["why_flagged"])
+        self.assertIn("T1098", exp["why_flagged"])
+
+        exp_drop = app_module.explainItem("event", {
+            "id": 203,
+            "event_type": "DB_DROP_OBJECT",
+            "severity": "critical",
+            "node": "postgres",
+            "statement_excerpt": "DROP TABLE audit_archive;",
+        })
+        self.assertIn("DROP", exp_drop["why_flagged"])
+
+    def test_app_detail_modal_preserves_open_why_drawers_during_refresh(self):
+        modal_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "templates",
+            "app_detail_modal.html",
+        )
+        with open(modal_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("window.expandedEventDetailRows = window.expandedEventDetailRows || new Set();", src)
+        self.assertIn("const hasOpenWhy = window.expandedEventDetailRows && window.expandedEventDetailRows.size > 0;", src)
+        self.assertIn("&& !hasOpenWhy)", src)
+        self.assertIn("style=\"display:${isExpanded ? 'table-row' : 'none'};", src)
+        self.assertIn("if (silent && prevScrollTop > 0)", src)
+        self.assertIn("if (shouldOpen) window.expandedEventDetailRows.add(key);", src)
+        self.assertIn("else window.expandedEventDetailRows.delete(key);", src)
 
 
 if __name__ == "__main__":
