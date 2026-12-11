@@ -5584,17 +5584,25 @@ def bulk_incident_action(ids: list, action: str, username: str = "admin", note: 
                 
                 if act == "mark_read":
                     cur.execute("UPDATE incidents SET is_read = TRUE, updated_at = NOW() WHERE id = ANY(%s);", (ids,))
-                    processed = cur.rowcount
-                    try: cur.execute("UPDATE alerts SET is_read = TRUE WHERE id = ANY(%s);", (ids,))
+                    processed = cur.rowcount or 0
+                    alerts_rc = 0
+                    try:
+                        cur.execute("UPDATE alerts SET is_read = TRUE WHERE id = ANY(%s);", (ids,))
+                        alerts_rc = cur.rowcount or 0
                     except Exception: pass
+                    processed = max(processed, alerts_rc)
                     msg = f"Marked {processed} incident(s) as read."
                     audit_action = "BULK_INCIDENTS_MARK_READ"
 
                 elif act == "mark_unread":
                     cur.execute("UPDATE incidents SET is_read = FALSE, updated_at = NOW() WHERE id = ANY(%s);", (ids,))
-                    processed = cur.rowcount
-                    try: cur.execute("UPDATE alerts SET is_read = FALSE WHERE id = ANY(%s);", (ids,))
+                    processed = cur.rowcount or 0
+                    alerts_rc = 0
+                    try:
+                        cur.execute("UPDATE alerts SET is_read = FALSE WHERE id = ANY(%s);", (ids,))
+                        alerts_rc = cur.rowcount or 0
                     except Exception: pass
+                    processed = max(processed, alerts_rc)
                     msg = f"Marked {processed} incident(s) as unread."
                     audit_action = "BULK_INCIDENTS_MARK_UNREAD"
 
@@ -5607,18 +5615,22 @@ def bulk_incident_action(ids: list, action: str, username: str = "admin", note: 
                     cur.execute("""
                         UPDATE incidents 
                         SET status = 'closed', closed_by = %s, closed_at = NOW(), closed_note = %s, is_read = TRUE, updated_at = NOW()
-                        WHERE id = ANY(%s) AND status NOT IN ('closed', 'resolved');
+                        WHERE id = ANY(%s) AND COALESCE(status, 'open') NOT IN ('closed', 'resolved');
                     """, (username, close_note, ids))
-                    processed = cur.rowcount
+                    processed = cur.rowcount or 0
+                    alerts_rc = 0
                     try:
                         cur.execute("""
                             UPDATE alerts 
                             SET is_resolved = TRUE, status = 'closed', closed_by = %s, closed_at = NOW(), closed_note = %s, is_read = TRUE
-                            WHERE id = ANY(%s)
+                            WHERE (id = ANY(%s)
                                OR (server_id IN (SELECT server_id FROM incidents WHERE id = ANY(%s))
-                                   AND title IN (SELECT title FROM incidents WHERE id = ANY(%s)));
+                                   AND title IN (SELECT title FROM incidents WHERE id = ANY(%s))))
+                              AND (is_resolved IS NULL OR is_resolved = FALSE OR COALESCE(status, 'open') NOT IN ('closed', 'resolved'));
                         """, (username, close_note, ids, ids, ids))
+                        alerts_rc = cur.rowcount or 0
                     except Exception: pass
+                    processed = max(processed, alerts_rc)
                     msg = f"Closed {processed} incident(s)" + (f", skipped {skipped} already closed." if skipped else ".")
                     audit_action = "BULK_INCIDENTS_CLOSE"
 
@@ -5628,7 +5640,8 @@ def bulk_incident_action(ids: list, action: str, username: str = "admin", note: 
                         SET status = 'open', closed_by = NULL, closed_at = NULL, closed_note = NULL, is_read = FALSE, updated_at = NOW()
                         WHERE id = ANY(%s);
                     """, (ids,))
-                    processed = cur.rowcount
+                    processed = cur.rowcount or 0
+                    alerts_rc = 0
                     try:
                         cur.execute("""
                             UPDATE alerts 
@@ -5637,7 +5650,9 @@ def bulk_incident_action(ids: list, action: str, username: str = "admin", note: 
                                OR (server_id IN (SELECT server_id FROM incidents WHERE id = ANY(%s))
                                    AND title IN (SELECT title FROM incidents WHERE id = ANY(%s)));
                         """, (ids, ids, ids))
+                        alerts_rc = cur.rowcount or 0
                     except Exception: pass
+                    processed = max(processed, alerts_rc)
                     msg = f"Reopened {processed} incident(s)."
                     audit_action = "BULK_INCIDENTS_REOPEN"
 
@@ -5654,10 +5669,34 @@ def bulk_incident_action(ids: list, action: str, username: str = "admin", note: 
                             closed_by = CASE WHEN %s = 'closed' THEN %s ELSE closed_by END,
                             closed_at = CASE WHEN %s = 'closed' THEN NOW() ELSE closed_at END,
                             closed_note = CASE WHEN %s = 'closed' THEN %s ELSE closed_note END,
+                            is_read = CASE WHEN %s = 'closed' THEN TRUE ELSE is_read END,
                             updated_at = NOW()
                         WHERE id = ANY(%s);
-                    """, (v_val, username, v_reason, new_status, new_status, username, new_status, new_status, v_reason, ids))
-                    processed = cur.rowcount
+                    """, (v_val, username, v_reason, new_status, new_status, username, new_status, new_status, v_reason, new_status, ids))
+                    processed = cur.rowcount or 0
+                    alerts_rc = 0
+                    try:
+                        if new_status == "closed":
+                            cur.execute("""
+                                UPDATE alerts
+                                SET verdict = %s, verdict_by = %s, verdict_at = NOW(), verdict_reason = %s,
+                                    is_resolved = TRUE, resolved_at = NOW(), status = 'closed',
+                                    closed_by = %s, closed_at = NOW(), closed_note = %s, is_read = TRUE
+                                WHERE id = ANY(%s)
+                                   OR (server_id IN (SELECT server_id FROM incidents WHERE id = ANY(%s))
+                                       AND title IN (SELECT title FROM incidents WHERE id = ANY(%s)));
+                            """, (v_val, username, v_reason, username, v_reason, ids, ids, ids))
+                        else:
+                            cur.execute("""
+                                UPDATE alerts
+                                SET verdict = %s, verdict_by = %s, verdict_at = NOW(), verdict_reason = %s
+                                WHERE id = ANY(%s)
+                                   OR (server_id IN (SELECT server_id FROM incidents WHERE id = ANY(%s))
+                                       AND title IN (SELECT title FROM incidents WHERE id = ANY(%s)));
+                            """, (v_val, username, v_reason, ids, ids, ids))
+                        alerts_rc = cur.rowcount or 0
+                    except Exception: pass
+                    processed = max(processed, alerts_rc)
                     label = "True Positive" if v_val == "true_positive" else "False Positive"
                     msg = f"Marked {processed} incident(s) as {label}."
                     audit_action = f"BULK_INCIDENTS_VERDICT_{v_val.upper()}"

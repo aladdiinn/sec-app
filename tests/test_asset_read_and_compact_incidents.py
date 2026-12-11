@@ -764,6 +764,151 @@ class TestAssetAlertsFilterAndCardUI(unittest.TestCase):
             self.assertEqual(len(created_alerts), 1)
             self.assertEqual(created_alerts[0]["alert_type"], "AUDIT_ARCHIVE_STAGING")
 
+    def test_modal_multiselect_resolve_all_and_15s_polling(self):
+        import asyncio
+        import shutil
+        import sqlite3
+        import tempfile
+        from types import SimpleNamespace
+        import database as db
+        import app as app_module
+
+        # 1. Verify UI templates, JS helpers, CSS, and 15s polling (zero 5s spinner flash)
+        with open(os.path.join(self.base_dir, "static", "js", "asset_status.js"), "r", encoding="utf-8") as f:
+            js_src = f.read()
+        for fn_name in (
+            "function spSetModalVisibleIncidentIds",
+            "function spToggleModalIncidentSelect",
+            "function spToggleModalSelectAllIncidents",
+            "function spClearModalIncidentSelection",
+            "async function spBulkModalIncidentAction",
+            "async function resolveAllServerAlerts",
+        ):
+            self.assertIn(fn_name, js_src)
+
+        with open(os.path.join(self.base_dir, "static", "css", "theme.css"), "r", encoding="utf-8") as f:
+            css_src = f.read()
+        self.assertIn(".sp-modal-bulk-bar", css_src)
+        self.assertIn(".sp-bulk-btn-close", css_src)
+
+        for tpl in ("servers.html", "dashboard.html"):
+            with open(os.path.join(self.base_dir, "templates", tpl), "r", encoding="utf-8") as f:
+                html = f.read()
+            self.assertIn('id="i3-mark-all-closed-btn"', html)
+            self.assertIn('id="i3-modal-bulk-bar"', html)
+            self.assertIn('id="i3-modal-select-all"', html)
+            self.assertIn('id="i3-modal-sel-count"', html)
+            self.assertIn("spBulkModalIncidentAction('close')", html)
+            self.assertIn("spToggleModalIncidentSelect(", html)
+            self.assertIn("spSetModalVisibleIncidentIds(", html)
+            self.assertNotIn("resolveModalSingleAlert(${inc.id}, this)", html)
+
+        with open(os.path.join(self.base_dir, "templates", "servers.html"), "r", encoding="utf-8") as f:
+            srv_html = f.read()
+        self.assertIn("setInterval(() => loadServers({ silent: true }), 15000)", srv_html)
+        self.assertNotIn("setInterval(loadServers, 5000)", srv_html)
+        self.assertIn("!silent && !_serversInitialLoaded", srv_html)
+        self.assertNotIn("async function resolveAllServerAlerts", srv_html)
+
+        with open(os.path.join(self.base_dir, "templates", "dashboard.html"), "r", encoding="utf-8") as f:
+            dash_html = f.read()
+        self.assertIn("setInterval(loadDashboardData, 15000)", dash_html)
+        self.assertNotIn("setInterval(loadDashboardData, 10000)", dash_html)
+
+        with open(os.path.join(self.base_dir, "templates", "apps.html"), "r", encoding="utf-8") as f:
+            apps_html = f.read()
+        self.assertIn("setInterval(loadApplications, 15000)", apps_html)
+        self.assertNotIn("setInterval(loadApplications, 5000)", apps_html)
+
+        # 2. Verify backend /alerts/resolve-all and /alerts/bulk-action clear caches & close alerts+incidents
+        tmp_dir = tempfile.mkdtemp(prefix="sp_bulk_resolve_")
+        try:
+            db_path = os.path.join(tmp_dir, "test_soc.db")
+            conn = sqlite3.connect(db_path)
+            conn.executescript("""
+                CREATE TABLE servers (
+                    id INTEGER PRIMARY KEY, hostname TEXT, name TEXT, ip TEXT, ip_address TEXT,
+                    machine_id TEXT, status TEXT, cpu_percent REAL, memory_percent REAL,
+                    disk_percent REAL, is_maintenance BOOLEAN DEFAULT 0, is_read BOOLEAN DEFAULT 0,
+                    os_info TEXT, project_id INTEGER
+                );
+                CREATE TABLE alerts (
+                    id INTEGER PRIMARY KEY, server_id INTEGER, alert_type TEXT, severity TEXT,
+                    title TEXT, message TEXT, is_resolved INTEGER DEFAULT 0, resolved_at TEXT,
+                    status TEXT DEFAULT 'open', closed_by TEXT, closed_at TEXT, closed_note TEXT,
+                    is_read INTEGER DEFAULT 0, verdict TEXT, verdict_by TEXT, verdict_at TEXT,
+                    verdict_reason TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE incidents (
+                    id INTEGER PRIMARY KEY, server_id INTEGER, alert_type TEXT, severity TEXT,
+                    title TEXT, description TEXT, status TEXT DEFAULT 'open',
+                    closed_by TEXT, closed_at TEXT, closed_note TEXT, is_read INTEGER DEFAULT 0,
+                    verdict TEXT, verdict_by TEXT, verdict_at TEXT, verdict_reason TEXT,
+                    assigned_to TEXT, updated_at TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT, action TEXT,
+                    target_type TEXT, target_id INTEGER, detail TEXT, ip_address TEXT,
+                    timestamp TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT INTO servers (id, hostname, name, ip, ip_address, machine_id, status)
+                VALUES (7, 'BESCOM-HES App2', 'BESCOM-HES App2', '10.0.15.134', '10.0.15.134', 'm-7', 'online');
+                INSERT INTO incidents (id, server_id, alert_type, severity, title, status)
+                VALUES (6381, 7, 'DELETE_ALERT', 'warning', 'Delete Alert by mannan', 'open'),
+                       (6380, 7, 'PERM_MOD', 'warning', 'Perm Mod Alert by mannan', 'open');
+                INSERT INTO alerts (id, server_id, alert_type, severity, title, message, is_resolved, status)
+                VALUES (9001, 7, 'NEW_PORT', 'info', 'New Port Opened Alert', 'Port 5702', 0, 'open');
+            """)
+            conn.commit()
+            conn.close()
+
+            def _open_conn():
+                sc = sqlite3.connect(db_path)
+                sc.row_factory = sqlite3.Row
+                return db.SQLiteConnectionWrapper(sc)
+
+            app_module._servers_cache["k"] = "stale"
+            app_module._server_details_cache[7] = (9999999999.0, {"stale": True})
+
+            class _FakeReq:
+                def __init__(self, body=None):
+                    self.session = {"username": "mannan"}
+                    self._body = body or {}
+                    self.client = SimpleNamespace(host="127.0.0.1")
+                async def json(self):
+                    return self._body
+
+            with patch.object(db, "get_db_connection", side_effect=_open_conn), \
+                 patch.object(app_module.db, "get_linked_server_ids", return_value=[7]), \
+                 patch.object(app_module, "get_session_user", return_value={"username": "mannan", "role": "superuser"}), \
+                 patch.object(db, "get_unread_alerts_count", return_value=0), \
+                 patch.object(db, "log_audit", return_value=None):
+                # Multi-select close 1 incident + 1 fallback-only alert
+                b_data = asyncio.run(app_module.api_bulk_incident_action(_FakeReq({"ids": [6381, 9001], "action": "close", "note": "Bulk check"})))
+                self.assertTrue(b_data["ok"])
+                self.assertGreaterEqual(b_data["processed"], 1)
+                self.assertNotIn(7, app_module._server_details_cache)
+                self.assertEqual(app_module._servers_cache, {})
+
+                # Re-seed detail cache, then click Mark All Closed -> resolves remaining open incident 6380
+                app_module._server_details_cache[7] = (9999999999.0, {"stale": True})
+                app_module._servers_cache["k"] = "stale"
+                a_data = asyncio.run(app_module.api_resolve_all_server_alerts(7, _FakeReq()))
+                self.assertTrue(a_data["ok"])
+                self.assertEqual(a_data["incidents_closed"], 1)
+                self.assertEqual(a_data["resolved_count"], 1)
+                self.assertNotIn(7, app_module._server_details_cache)
+                self.assertEqual(app_module._servers_cache, {})
+
+                chk = sqlite3.connect(db_path)
+                open_inc = chk.execute("SELECT COUNT(*) FROM incidents WHERE server_id = 7 AND status != 'closed'").fetchone()[0]
+                open_al = chk.execute("SELECT COUNT(*) FROM alerts WHERE server_id = 7 AND COALESCE(is_resolved, 0) = 0").fetchone()[0]
+                chk.close()
+                self.assertEqual(open_inc, 0)
+                self.assertEqual(open_al, 0)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 if __name__ == '__main__':
     unittest.main()

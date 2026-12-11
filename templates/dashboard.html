@@ -782,10 +782,26 @@
                             Apply
                         </button>
                         <button id="i3-reset-btn" type="button" class="sp-filter-reset" onclick="spResetModalIncidentFilters()">↺ Reset</button>
-                        <button onclick="resolveAllServerAlerts()" style="background:var(--bg2); border:1px solid var(--bg3); color:var(--text2); padding:5px 10px; border-radius:6px; font-size:11.5px; cursor:pointer; height:28px;">Mark All Closed</button>
+                        <button id="i3-mark-all-closed-btn" onclick="resolveAllServerAlerts()" style="background:var(--bg2); border:1px solid var(--bg3); color:var(--text2); padding:5px 10px; border-radius:6px; font-size:11.5px; cursor:pointer; height:28px;">Mark All Closed</button>
                     </div>
                 </div>
                 <div id="i3-filter-summary" class="sp-inc-filter-summary">All Types · Last 30 Days</div>
+                <div id="i3-modal-bulk-bar" class="sp-modal-bulk-bar" style="display:none;">
+                    <div class="sp-modal-bulk-left">
+                        <label class="sp-select-all-label">
+                            <input type="checkbox" id="i3-modal-select-all" class="inc-checkbox" onchange="spToggleModalSelectAllIncidents(this)">
+                            <span>Select All</span>
+                        </label>
+                        <span id="i3-modal-sel-count" class="sp-sel-count-pill">0 selected</span>
+                    </div>
+                    <div class="sp-modal-bulk-actions">
+                        <button type="button" class="sp-bulk-btn sp-bulk-btn-close" onclick="spBulkModalIncidentAction('close')" disabled>✓ Close Selected</button>
+                        <button type="button" class="sp-bulk-btn sp-bulk-btn-fp" onclick="spBulkModalIncidentAction('false_positive')" disabled>False Positive</button>
+                        <button type="button" class="sp-bulk-btn sp-bulk-btn-tp" onclick="spBulkModalIncidentAction('true_positive')" disabled>True Positive</button>
+                        <button type="button" class="sp-bulk-btn" onclick="spBulkModalIncidentAction('reopen')" disabled>Reopen</button>
+                        <button type="button" class="sp-bulk-btn" onclick="spClearModalIncidentSelection()" disabled>Clear</button>
+                    </div>
+                </div>
                 <div id="i3-incidents-list" class="density-compact" style="display:flex; flex-direction:column; gap:4px; margin-top:10px;">
                     <div style="text-align:center; padding:20px; color:var(--text2)">Loading incidents...</div>
                 </div>
@@ -1288,7 +1304,7 @@ async function loadDashboardData() {
                 <div style="grid-column:1/-1; padding:60px 20px; text-align:center; background:rgba(239,68,68,0.05); border:1px solid rgba(239,68,68,0.25); border-radius:12px; margin:20px 0;">
                     <div style="font-size:32px; margin-bottom:12px;">⚠️</div>
                     <div style="font-size:16px; font-weight:700; color:var(--red); margin-bottom:6px;">CONNECTION TIMEOUT / HIGH LOAD</div>
-                    <div style="font-size:13px; color:var(--text3); max-width:520px; margin:0 auto 16px;">Dashboard request timed out. Retrying automatically in 10s.</div>
+                    <div style="font-size:13px; color:var(--text3); max-width:520px; margin:0 auto 16px;">Dashboard request timed out. Retrying automatically in 15s.</div>
                     <button class="btn btn-sm btn-outline-cyan" onclick="loadDashboardData()" style="padding:6px 18px; font-size:12px; cursor:pointer;">🔄 Retry Now</button>
                 </div>`;
         }
@@ -1650,6 +1666,7 @@ async function openImage3Modal(serverId) {
 
     // Reset tabs
     if (typeof resetModalUserAuditState === 'function') resetModalUserAuditState();
+    if (typeof spClearModalIncidentSelection === 'function') spClearModalIncidentSelection();
     switchI3Tab('overview', document.querySelector('.i3-tab'));
 
     try {
@@ -2371,20 +2388,6 @@ async function resolveSingleAlert(alertId, checkbox) {
     } catch(e) {
         showToast('Failed to close alert', 'error');
         checkbox.checked = false;
-    }
-}
-
-async function resolveAllServerAlerts() {
-    if (!activeModalServerId) return;
-    try {
-        await apiFetch(`/api/servers/${activeModalServerId}/alerts/resolve-all`, {
-            method: 'POST'
-        });
-        showToast('All alerts for this server marked as closed', 'success');
-        openImage3Modal(activeModalServerId); // refresh modal UI
-        loadDashboardData(); // refresh dashboard
-    } catch(e) {
-        showToast('Failed to close alerts', 'error');
     }
 }
 
@@ -3254,7 +3257,7 @@ async function saveServerNetwork(e) {
 window.addEventListener('DOMContentLoaded', () => {
     setDashboardView(currentDashboardView);
     loadDashboardData();
-    setInterval(loadDashboardData, 10000);
+    setInterval(loadDashboardData, 15000);
 });
 
 // =====================================================================
@@ -3478,7 +3481,7 @@ function renderModalIncidentsList(rawAlerts, srv, filterSev) {
         return `
         <div class="inc-row-container" id="modal-inc-card-${inc.id}">
             <div class="inc-compact-row" style="border-left-color:${sevColor}" onclick="toggleModalIncidentExpand(${inc.id}, event)">
-                <input type="checkbox" class="inc-checkbox" title="Mark Closed" ${isClosed ? 'checked disabled' : ''} onclick="event.stopPropagation(); resolveModalSingleAlert(${inc.id}, this)">
+                <input type="checkbox" class="inc-checkbox" data-inc-id="${inc.id}" title="Select alert for bulk action" ${window._spModalSelectedIds && window._spModalSelectedIds.has(Number(inc.id)) ? 'checked' : ''} onclick="event.stopPropagation(); spToggleModalIncidentSelect(${inc.id}, this, event)">
                 
                 <span class="unread-dot ${isRead ? 'read-placeholder' : ''}" title="${isRead ? 'Read' : 'Unread alert'}"></span>
                 
@@ -3516,6 +3519,9 @@ function renderModalIncidentsList(rawAlerts, srv, filterSev) {
             </div>
         </div>`;
     }).join('');
+    if (typeof spSetModalVisibleIncidentIds === 'function') {
+        spSetModalVisibleIncidentIds(alerts.map(a => a.id));
+    }
     return alerts.length;
 }
 
@@ -3583,7 +3589,7 @@ async function resolveModalSingleAlert(alertId) {
             body: JSON.stringify({ ids: [alertId], action: 'close', note: 'Closed from asset modal triage' })
         });
         showToast('Incident marked as closed', 'success');
-        if (activeModalServerId) openImage3Modal(activeModalServerId);
+        if (typeof spApplyModalIncidentFilters === 'function') await spApplyModalIncidentFilters({ silent: true });
         if (typeof loadDashboardData === 'function') loadDashboardData();
     } catch(e) {
         showToast('Failed to close incident', 'error');
@@ -3599,7 +3605,7 @@ async function triageModalSingleAlert(alertId, verdict) {
             body: JSON.stringify({ ids: [alertId], action: verdict, reason: reason, note: reason })
         });
         showToast(`Incident marked as ${verdict.replace('_', ' ')}`, 'success');
-        if (activeModalServerId) openImage3Modal(activeModalServerId);
+        if (typeof spApplyModalIncidentFilters === 'function') await spApplyModalIncidentFilters({ silent: true });
         if (typeof loadDashboardData === 'function') loadDashboardData();
     } catch(e) {
         showToast('Failed to update incident triage', 'error');
@@ -3613,7 +3619,7 @@ async function reopenModalAlert(alertId) {
             body: JSON.stringify({ ids: [alertId], action: 'reopen', note: 'Reopened from asset modal' })
         });
         showToast('Incident reopened', 'info');
-        if (activeModalServerId) openImage3Modal(activeModalServerId);
+        if (typeof spApplyModalIncidentFilters === 'function') await spApplyModalIncidentFilters({ silent: true });
         if (typeof loadDashboardData === 'function') loadDashboardData();
     } catch(e) {
         showToast('Failed to reopen incident', 'error');

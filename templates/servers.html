@@ -298,10 +298,26 @@
                             Apply
                         </button>
                         <button id="i3-reset-btn" type="button" class="sp-filter-reset" onclick="spResetModalIncidentFilters()">↺ Reset</button>
-                        <button onclick="resolveAllServerAlerts()" style="background:var(--bg2); border:1px solid var(--border); color:var(--text2); padding:5px 10px; border-radius:6px; font-size:11.5px; cursor:pointer; height:28px;">Mark All Closed</button>
+                        <button id="i3-mark-all-closed-btn" onclick="resolveAllServerAlerts()" style="background:var(--bg2); border:1px solid var(--border); color:var(--text2); padding:5px 10px; border-radius:6px; font-size:11.5px; cursor:pointer; height:28px;">Mark All Closed</button>
                     </div>
                 </div>
                 <div id="i3-filter-summary" class="sp-inc-filter-summary">All Types · Last 30 Days</div>
+                <div id="i3-modal-bulk-bar" class="sp-modal-bulk-bar" style="display:none;">
+                    <div class="sp-modal-bulk-left">
+                        <label class="sp-select-all-label">
+                            <input type="checkbox" id="i3-modal-select-all" class="inc-checkbox" onchange="spToggleModalSelectAllIncidents(this)">
+                            <span>Select All</span>
+                        </label>
+                        <span id="i3-modal-sel-count" class="sp-sel-count-pill">0 selected</span>
+                    </div>
+                    <div class="sp-modal-bulk-actions">
+                        <button type="button" class="sp-bulk-btn sp-bulk-btn-close" onclick="spBulkModalIncidentAction('close')" disabled>✓ Close Selected</button>
+                        <button type="button" class="sp-bulk-btn sp-bulk-btn-fp" onclick="spBulkModalIncidentAction('false_positive')" disabled>False Positive</button>
+                        <button type="button" class="sp-bulk-btn sp-bulk-btn-tp" onclick="spBulkModalIncidentAction('true_positive')" disabled>True Positive</button>
+                        <button type="button" class="sp-bulk-btn" onclick="spBulkModalIncidentAction('reopen')" disabled>Reopen</button>
+                        <button type="button" class="sp-bulk-btn" onclick="spClearModalIncidentSelection()" disabled>Clear</button>
+                    </div>
+                </div>
                 <div id="i3-incidents-list" class="density-compact" style="display:flex; flex-direction:column; gap:4px;"><div style="text-align:center; padding:20px; color:var(--text2)">Loading incidents...</div></div>
             </div>
         </div>
@@ -719,9 +735,18 @@ function formatLocal(dateStr) {
         </svg>`;
     }
 
-    async function loadServers() {
+    let _isServersLoading = false;
+    let _serversInitialLoaded = false;
+
+    async function loadServers(opts = {}) {
+        if (_isServersLoading) return;
         const grid = document.getElementById('servers-grid');
-        grid.innerHTML = '<div style="grid-column:1/-1; display:flex; flex-direction:column; align-items:center; padding:100px; color:var(--cyan); font-family:var(--mono); letter-spacing:1px;" class="fade-in"><div class="loader-spinner" style="margin-bottom:20px;"></div><div>ESTABLISHING SECURE CONNECTION...</div></div>';
+        if (!grid) return;
+        const silent = !!(opts && opts.silent);
+        if (!silent && !_serversInitialLoaded && !grid.querySelector('.sp-card')) {
+            grid.innerHTML = '<div style="grid-column:1/-1; display:flex; flex-direction:column; align-items:center; padding:100px; color:var(--cyan); font-family:var(--mono); letter-spacing:1px;" class="fade-in"><div class="loader-spinner" style="margin-bottom:20px;"></div><div>ESTABLISHING SECURE CONNECTION...</div></div>';
+        }
+        _isServersLoading = true;
         const status = document.getElementById('filter-status').value;
         let url = `/api/servers`;
         if (status) url += `?status=${status}`;
@@ -730,6 +755,7 @@ function formatLocal(dateStr) {
             let data = await apiFetch(url);
             if (!Array.isArray(data)) data = data.servers || [];
             window.allServersList = data;
+            _serversInitialLoaded = true;
 
             if (!data.length) {
                 grid.innerHTML = '<div class="card glass" style="grid-column: 1/-1; text-align:center; padding:60px">No assets found.</div>';
@@ -752,7 +778,9 @@ function formatLocal(dateStr) {
                 });
             }).join('');
         } catch (e) {
-            showToast('Asset load error', 'error');
+            if (!silent) showToast('Asset load error', 'error');
+        } finally {
+            _isServersLoading = false;
         }
     }
 
@@ -1051,6 +1079,7 @@ function formatLocal(dateStr) {
         }
 
         if (typeof resetModalUserAuditState === 'function') resetModalUserAuditState();
+        if (typeof spClearModalIncidentSelection === 'function') spClearModalIncidentSelection();
         switchI3Tab('overview', document.querySelector('.i3-tab'));
 
         try {
@@ -2816,11 +2845,12 @@ function renderModalIncidentsList(rawAlerts, srv, filterSev) {
         }
 
         const incTarget = escapeHtml(inc.hostname || inc.server_name || srv.hostname || srv.ip || 'This Asset');
+        const isSelected = window._spModalSelectedIds ? window._spModalSelectedIds.has(Number(inc.id)) : false;
 
         return `
         <div class="inc-row-container" id="modal-inc-card-${inc.id}">
             <div class="inc-compact-row" style="border-left-color:${sevColor}" onclick="toggleModalIncidentExpand(${inc.id}, event)">
-                <input type="checkbox" class="inc-checkbox" title="Mark Closed" ${isClosed ? 'checked disabled' : ''} onclick="event.stopPropagation(); resolveModalSingleAlert(${inc.id}, this)">
+                <input type="checkbox" class="inc-checkbox" data-inc-id="${inc.id}" title="Select alert for bulk action" ${isSelected ? 'checked' : ''} onclick="event.stopPropagation(); spToggleModalIncidentSelect(${inc.id}, this, event)">
                 
                 <span class="unread-dot ${isRead ? 'read-placeholder' : ''}" title="${isRead ? 'Read' : 'Unread alert'}"></span>
                 
@@ -2858,6 +2888,9 @@ function renderModalIncidentsList(rawAlerts, srv, filterSev) {
             </div>
         </div>`;
     }).join('');
+    if (typeof spSetModalVisibleIncidentIds === 'function') {
+        spSetModalVisibleIncidentIds(alerts.map(a => a.id));
+    }
     return alerts.length;
 }
 
@@ -2925,7 +2958,8 @@ async function resolveModalSingleAlert(alertId) {
             body: JSON.stringify({ ids: [alertId], action: 'close', note: 'Closed from asset modal triage' })
         });
         showToast('Incident marked as closed', 'success');
-        if (activeModalServerId) openImage3Modal(activeModalServerId);
+        if (typeof spApplyModalIncidentFilters === 'function') await spApplyModalIncidentFilters({ silent: true });
+        loadServers({ silent: true });
     } catch(e) {
         showToast('Failed to close incident', 'error');
     }
@@ -2940,7 +2974,8 @@ async function triageModalSingleAlert(alertId, verdict) {
             body: JSON.stringify({ ids: [alertId], action: verdict, reason: reason, note: reason })
         });
         showToast(`Incident marked as ${verdict.replace('_', ' ')}`, 'success');
-        if (activeModalServerId) openImage3Modal(activeModalServerId);
+        if (typeof spApplyModalIncidentFilters === 'function') await spApplyModalIncidentFilters({ silent: true });
+        loadServers({ silent: true });
     } catch(e) {
         showToast('Failed to update incident triage', 'error');
     }
@@ -2953,7 +2988,8 @@ async function reopenModalAlert(alertId) {
             body: JSON.stringify({ ids: [alertId], action: 'reopen', note: 'Reopened from asset modal' })
         });
         showToast('Incident reopened', 'info');
-        if (activeModalServerId) openImage3Modal(activeModalServerId);
+        if (typeof spApplyModalIncidentFilters === 'function') await spApplyModalIncidentFilters({ silent: true });
+        loadServers({ silent: true });
     } catch(e) {
         showToast('Failed to reopen incident', 'error');
     }
@@ -3013,7 +3049,7 @@ function updateServerReadUI(isRead) {
         const savedView = typeof spGetSavedView === 'function' ? spGetSavedView('sp_view_servers', 'grid') : 'grid';
         setServersView(savedView);
         loadServers();
-        setInterval(loadServers, 5000);
+        setInterval(() => loadServers({ silent: true }), 15000);
     });
 </script>
 <script src="/static/js/user_audit_modal.js?v=1.0"></script>

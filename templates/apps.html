@@ -74,11 +74,13 @@ async function loadApplications() {
             const data = await res.json();
             currentApplications = Array.isArray(data) ? data : (data.applications || []);
             renderApplicationsGrid();
-        } else {
+        } else if (!currentApplications.length) {
             grid.innerHTML = '<div class="card glass" style="grid-column:1/-1; text-align:center; padding:50px; color:var(--red)">Failed to load applications.</div>';
         }
     } catch (e) {
-        grid.innerHTML = '<div class="card glass" style="grid-column:1/-1; text-align:center; padding:50px; color:var(--red)">Network error loading applications.</div>';
+        if (!currentApplications.length) {
+            grid.innerHTML = '<div class="card glass" style="grid-column:1/-1; text-align:center; padding:50px; color:var(--red)">Network error loading applications.</div>';
+        }
     }
 }
 
@@ -138,7 +140,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const savedView = typeof spGetSavedView === 'function' ? spGetSavedView('sp_view_apps', 'grid') : 'grid';
     setAppsView(savedView);
     await loadApplications();
-    setInterval(loadApplications, 5000);
+    setInterval(loadApplications, 15000);
     const urlParams = new URLSearchParams(window.location.search);
     const openAppId = urlParams.get('app_id') || urlParams.get('open');
     if (openAppId) {

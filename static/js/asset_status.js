@@ -659,3 +659,165 @@ function spApplyContainerView(containerId, view, btnGridId, btnListId, storageKe
     }
     return mode;
 }
+
+// =====================================================================
+// ASSET MODAL INCIDENT MULTI-SELECT & MARK ALL CLOSED HELPERS
+// =====================================================================
+window._spModalSelectedIds = window._spModalSelectedIds || new Set();
+window._spModalVisibleIncIds = window._spModalVisibleIncIds || [];
+
+function spSyncModalSelectionBar() {
+    const selSet = window._spModalSelectedIds;
+    const visIds = window._spModalVisibleIncIds || [];
+    const selCount = selSet.size;
+
+    const bar = document.getElementById('i3-modal-bulk-bar');
+    if (bar) {
+        bar.style.display = visIds.length > 0 ? 'flex' : 'none';
+    }
+    const countEl = document.getElementById('i3-modal-sel-count');
+    if (countEl) {
+        countEl.textContent = `${selCount} selected`;
+    }
+    const masterCb = document.getElementById('i3-modal-select-all');
+    if (masterCb) {
+        const selectedVisible = visIds.filter(id => selSet.has(id)).length;
+        masterCb.checked = visIds.length > 0 && selectedVisible === visIds.length;
+        masterCb.indeterminate = selectedVisible > 0 && selectedVisible < visIds.length;
+    }
+    document.querySelectorAll('#i3-modal-bulk-bar .sp-bulk-btn').forEach(btn => {
+        btn.disabled = selCount === 0;
+    });
+}
+
+function spSetModalVisibleIncidentIds(ids) {
+    const validIds = (ids || []).map(x => Number(x)).filter(x => !Number.isNaN(x) && x > 0);
+    window._spModalVisibleIncIds = validIds;
+    const visibleSet = new Set(validIds);
+    for (const existingId of Array.from(window._spModalSelectedIds)) {
+        if (!visibleSet.has(existingId)) {
+            window._spModalSelectedIds.delete(existingId);
+        }
+    }
+    document.querySelectorAll('#i3-incidents-list .inc-checkbox[data-inc-id]').forEach(cb => {
+        const idNum = Number(cb.getAttribute('data-inc-id'));
+        cb.checked = window._spModalSelectedIds.has(idNum);
+    });
+    spSyncModalSelectionBar();
+}
+
+function spToggleModalIncidentSelect(incId, checkbox, ev) {
+    if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+    const idNum = Number(incId);
+    if (Number.isNaN(idNum) || idNum <= 0) return;
+    if (checkbox && checkbox.checked) {
+        window._spModalSelectedIds.add(idNum);
+    } else {
+        window._spModalSelectedIds.delete(idNum);
+    }
+    spSyncModalSelectionBar();
+}
+
+function spToggleModalSelectAllIncidents(masterCheckbox) {
+    const checkAll = !!(masterCheckbox && masterCheckbox.checked);
+    const visIds = window._spModalVisibleIncIds || [];
+    if (checkAll) {
+        visIds.forEach(id => window._spModalSelectedIds.add(id));
+    } else {
+        window._spModalSelectedIds.clear();
+    }
+    document.querySelectorAll('#i3-incidents-list .inc-checkbox[data-inc-id]').forEach(cb => {
+        cb.checked = checkAll;
+    });
+    spSyncModalSelectionBar();
+}
+
+function spClearModalIncidentSelection() {
+    window._spModalSelectedIds.clear();
+    document.querySelectorAll('#i3-incidents-list .inc-checkbox[data-inc-id]').forEach(cb => {
+        cb.checked = false;
+    });
+    spSyncModalSelectionBar();
+}
+
+async function spBulkModalIncidentAction(action) {
+    const ids = Array.from(window._spModalSelectedIds || []);
+    if (!ids.length) {
+        if (typeof showToast === 'function') showToast('Select at least one alert first', 'warning');
+        return;
+    }
+    const payload = { ids: ids, action: action };
+    if (action === 'false_positive' || action === 'true_positive') {
+        const msg = action === 'false_positive' ? 'Enter reason for False Positive:' : 'Enter notes for True Positive investigation:';
+        const reason = prompt(msg);
+        if (reason === null) return;
+        payload.reason = reason;
+        payload.note = reason;
+    } else if (action === 'close') {
+        payload.note = 'Bulk closed from asset modal triage';
+    }
+
+    const actionBtns = document.querySelectorAll('#i3-modal-bulk-bar .sp-bulk-btn');
+    actionBtns.forEach(b => { b.disabled = true; });
+    try {
+        const res = await apiFetch('/api/alerts/bulk-action', {
+            method: 'POST',
+            body: JSON.stringify(payload)
+        });
+        if (res && res.ok === false) {
+            if (typeof showToast === 'function') showToast(res.message || 'Bulk action failed', 'error');
+            return;
+        }
+        spClearModalIncidentSelection();
+        if (typeof showToast === 'function') {
+            showToast((res && res.message) || `Updated ${ids.length} alert(s)`, 'success');
+        }
+        await spApplyModalIncidentFilters({ silent: true });
+        if (typeof loadDashboardData === 'function') loadDashboardData();
+        if (typeof loadServers === 'function') loadServers({ silent: true });
+    } catch (e) {
+        if (typeof showToast === 'function') showToast('Failed to execute bulk action', 'error');
+    } finally {
+        spSyncModalSelectionBar();
+    }
+}
+
+async function resolveAllServerAlerts() {
+    const sid = window._spActiveModalServerId || (typeof activeModalServerId !== 'undefined' ? activeModalServerId : null);
+    if (!sid) return;
+    const btn = document.getElementById('i3-mark-all-closed-btn');
+    const prevTxt = btn ? btn.innerText : '';
+    if (btn) {
+        btn.disabled = true;
+        btn.innerText = 'Closing...';
+    }
+    try {
+        const res = await apiFetch(`/api/servers/${sid}/alerts/resolve-all`, {
+            method: 'POST'
+        });
+        if (res && res.ok === false) {
+            if (typeof showToast === 'function') showToast(res.message || 'Failed to close alerts', 'error');
+            return;
+        }
+        spClearModalIncidentSelection();
+        const closedCnt = (res && typeof res.resolved_count === 'number') ? res.resolved_count : null;
+        if (typeof showToast === 'function') {
+            showToast(
+                closedCnt !== null
+                    ? `All active alerts closed (${closedCnt} updated)`
+                    : 'All alerts for this server marked as closed',
+                'success'
+            );
+        }
+        await spApplyModalIncidentFilters({ silent: true });
+        if (typeof loadDashboardData === 'function') loadDashboardData();
+        if (typeof loadServers === 'function') loadServers({ silent: true });
+    } catch (e) {
+        if (typeof showToast === 'function') showToast('Failed to close alerts', 'error');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerText = prevTxt || 'Mark All Closed';
+        }
+    }
+}

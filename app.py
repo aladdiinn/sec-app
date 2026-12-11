@@ -8176,18 +8176,21 @@ async def api_resolve_all_server_alerts(server_id: int, request: Request):
                 SET is_resolved = TRUE, resolved_at = NOW(), status = 'closed', closed_by = %s, closed_at = NOW(), is_read = TRUE 
                 WHERE server_id = ANY(%s) AND (is_resolved IS NULL OR is_resolved = FALSE);
             """, (uname, linked_ids))
-            rc = cur.rowcount
+            rc = cur.rowcount or 0
 
             cur.execute("""
                 UPDATE incidents 
                 SET status = 'closed', closed_by = %s, closed_at = NOW(), closed_note = 'Resolved via asset modal Mark All Closed', is_read = TRUE, updated_at = NOW() 
-                WHERE server_id = ANY(%s) AND status NOT IN ('closed', 'resolved');
+                WHERE server_id = ANY(%s) AND COALESCE(status, 'open') NOT IN ('closed', 'resolved');
             """, (uname, linked_ids))
+            inc_rc = cur.rowcount or 0
+            total_closed = rc + inc_rc
 
             conn.commit()
             _servers_cache.clear()
-            db.log_audit(uname, 'RESOLVE_ALL_ALERTS', 'server', server_id, f"Resolved {rc} active alerts and closed incidents for server {server_id}")
-            return {"ok": True, "resolved_count": rc}
+            _server_details_cache.clear()
+            db.log_audit(uname, 'RESOLVE_ALL_ALERTS', 'server', server_id, f"Resolved {rc} active alerts and closed {inc_rc} incidents for server {server_id}")
+            return {"ok": True, "resolved_count": total_closed, "alerts_closed": rc, "incidents_closed": inc_rc}
     finally:
         conn.close()
 
@@ -12468,10 +12471,14 @@ async def api_bulk_incident_action(request: Request):
     assignee = body.get("assignee", "")
     reason = body.get("reason", "")
     verdict = body.get("verdict", "")
-    return db.bulk_incident_action(
+    res = db.bulk_incident_action(
         ids=ids, action=action, username=username, note=note,
         assignee=assignee, reason=reason, verdict=verdict
     )
+    if isinstance(res, dict) and res.get("ok"):
+        _servers_cache.clear()
+        _server_details_cache.clear()
+    return res
 
 # ── AI Analysis Guards & Endpoint ─────────────────────────────────────────────
 _AI_IN_FLIGHT_CALLS = set()
