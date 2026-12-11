@@ -3384,6 +3384,121 @@ def _active_non_root_users(data: dict) -> set:
     return users
 
 
+def _resolve_server_uid_username(server_id, uid_val, data=None) -> Optional[str]:
+    """
+    Resolve a Linux UID/AUID to the real account name on `server_id`, checking:
+    1) Current push audit_events (USER_START/USER_END `acct` or matching host-resolved username),
+    2) Current push auth.log/syslog (`pam_unix(...): session opened for user NAME(uid=UID)`),
+    3) Persisted per-server `user_audit_sessions` (populated by auth.log + USER_START),
+    before any global static fallback. Prevents UID 1001 collisions (`mdm_deployment` vs `ubuntu`).
+    """
+    uid_s = str(uid_val or "").strip()
+    if not uid_s or not uid_s.isdigit():
+        return None
+    if uid_s == "0":
+        return "root"
+    if uid_s in ("4294967295", "-1"):
+        return None
+
+    # 1. Check current push batch (USER_START/USER_END acct or non-colliding host-resolved username)
+    for ae in ((data or {}).get("audit_events") or []):
+        if not isinstance(ae, dict):
+            continue
+        if str(ae.get("auid") or "").strip() != uid_s:
+            continue
+        acct = str(ae.get("acct") or "").strip()
+        if acct and acct.lower() not in ("root", "unknown", "attribution unverified", "system daemon") and not acct.isdigit():
+            return acct
+        u = str(ae.get("username") or "").strip()
+        if u and u.lower() not in ("root", "unknown", "attribution unverified", "system daemon") and not u.isdigit():
+            if not (u.lower() == "ubuntu" and uid_s != "1000"):
+                return u
+
+    # 2. Check current push syslog/auth.log (`session opened for user NAME(uid=UID)`)
+    uid_pat = re.compile(rf'(?:session opened for user|new user:?\s*name=)\s*([a-zA-Z0-9_\-\.]+)\s*(?:\(\s*uid={re.escape(uid_s)}\b|,\s*uid={re.escape(uid_s)}\b)', re.I)
+    for raw in (((data or {}).get("log_lines") or []) + ((data or {}).get("logs") or [])):
+        lval = raw.get("line", "") if isinstance(raw, dict) else str(raw)
+        if uid_s not in lval:
+            continue
+        m = uid_pat.search(lval)
+        if m:
+            found = m.group(1).strip()
+            if found and found.lower() not in ("root", "unknown"):
+                return found
+
+    # 3. Check persisted per-server session history in user_audit_sessions
+    if server_id:
+        conn = None
+        try:
+            conn = db.get_db_connection()
+            if conn:
+                with conn.cursor() as cur:
+                    linked_ids = [int(server_id)]
+                    try:
+                        if hasattr(db, "_get_linked_server_ids"):
+                            linked_ids = db._get_linked_server_ids(cur, int(server_id)) or [int(server_id)]
+                    except Exception:
+                        pass
+                    ph = ",".join(["%s"] * len(linked_ids))
+                    cur.execute(
+                        f"""
+                        SELECT username FROM user_audit_sessions
+                        WHERE server_id IN ({ph}) AND auid = %s
+                          AND username IS NOT NULL AND username <> ''
+                          AND LOWER(username) NOT IN ('root', 'unknown', 'attribution unverified', 'system daemon')
+                          AND LOWER(username) NOT LIKE %s
+                        ORDER BY (CASE WHEN LOWER(username) = 'ubuntu' AND %s <> '1000' THEN 1 ELSE 0 END), id DESC
+                        LIMIT 1;
+                        """,
+                        tuple(linked_ids + [uid_s, "attribution unknown%", uid_s]),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        uname = row.get("username") if isinstance(row, dict) else row[0]
+                        if uname and not str(uname).isdigit():
+                            if not (str(uname).lower() == "ubuntu" and uid_s != "1000"):
+                                return str(uname)
+                    # Fallback when UID != 1000 (e.g. 1001 collision on un-updated v2.2.2 agent) and auid wasn't stored on session row:
+                    if uid_s != "1000":
+                        cur.execute(
+                            f"""
+                            SELECT DISTINCT username FROM user_audit_sessions
+                            WHERE server_id IN ({ph}) AND status = 'online'
+                              AND username IS NOT NULL AND username <> ''
+                              AND LOWER(username) NOT IN ('root', 'unknown', 'ubuntu', 'attribution unverified', 'system daemon')
+                            LIMIT 2;
+                            """,
+                            tuple(linked_ids),
+                        )
+                        online_rows = cur.fetchall() or []
+                        if len(online_rows) == 1:
+                            only_u = online_rows[0].get("username") if isinstance(online_rows[0], dict) else online_rows[0][0]
+                            if only_u and not str(only_u).isdigit():
+                                return str(only_u)
+        except Exception:
+            pass
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    if uid_s != "1000":
+        non_ubuntu_active = [u for u in _active_non_root_users(data) if u.lower() != "ubuntu"]
+        if len(non_ubuntu_active) == 1:
+            return non_ubuntu_active[0]
+    return None
+
+def _is_suspect_legacy_uid_name(name: Optional[str], uid_val: Optional[str]) -> bool:
+    """Detect stale hardcoded v2.2.2 agent collisions (e.g. reporting UID 1001 as 'ubuntu')."""
+    n_low = str(name or "").strip().lower()
+    u_str = str(uid_val or "").strip()
+    if not n_low or n_low in ("root", "unknown", "attribution unverified", "system daemon"):
+        return True
+    if n_low == "ubuntu" and u_str and u_str not in ("1000", ""):
+        return True
+    return False
+
 def _resolve_server_human_actor(server_id, data, text="", rule_name="", explicit_auid=None, explicit_actor=None):
     """
     Universally extracts the human operator (e.g. 'manoj.kn', 'mannan.shariff', 'ubuntu') who executed commands,
@@ -3438,6 +3553,8 @@ def _resolve_server_human_actor(server_id, data, text="", rule_name="", explicit
                 auid = str(ae.get("auid", ""))
                 if auid.strip().lower() in ("4294967295", "-1", "unset"):
                     return "system daemon"
+                if _is_suspect_legacy_uid_name(ae_u, auid):
+                    ae_u = _resolve_server_uid_username(server_id, auid, data) or (ae_u if ae_u and ae_u.lower() not in ("root", "unknown", "attribution unverified") and not (ae_u.lower() == "ubuntu" and auid not in ("1000", "")) else "")
                 if auid and auid not in ("0", ""):
                     fallback_auid = auid
                     if ae_u and ae_u not in ("unknown", "root", "", "attribution unverified"):
@@ -3456,6 +3573,8 @@ def _resolve_server_human_actor(server_id, data, text="", rule_name="", explicit
                     if auid.strip().lower() in ("4294967295", "-1", "unset"):
                         return "system daemon"
                     ae_u = ae.get("username", "")
+                    if _is_suspect_legacy_uid_name(ae_u, auid):
+                        ae_u = _resolve_server_uid_username(server_id, auid, data) or (ae_u if ae_u and ae_u.lower() not in ("root", "unknown", "attribution unverified") and not (ae_u.lower() == "ubuntu" and auid not in ("1000", "")) else "")
                     if auid and auid not in ("0", ""):
                         fallback_auid = auid
                     if ae_u and ae_u not in ("unknown", "root", "", "attribution unverified"):
@@ -3474,6 +3593,8 @@ def _resolve_server_human_actor(server_id, data, text="", rule_name="", explicit
                     if auid.strip().lower() in ("4294967295", "-1", "unset"):
                         return "system daemon"
                     ae_u = ae.get("username", "")
+                    if _is_suspect_legacy_uid_name(ae_u, auid):
+                        ae_u = _resolve_server_uid_username(server_id, auid, data) or (ae_u if ae_u and ae_u.lower() not in ("root", "unknown", "attribution unverified") and not (ae_u.lower() == "ubuntu" and auid not in ("1000", "")) else "")
                     if auid and auid not in ("0", ""):
                         fallback_auid = auid
                     if ae_u and ae_u not in ("unknown", "root", "", "attribution unverified"):
@@ -3488,6 +3609,8 @@ def _resolve_server_human_actor(server_id, data, text="", rule_name="", explicit
         for ae in (data or {}).get("audit_events", []):
             ae_u = ae.get("username", "")
             auid = str(ae.get("auid", ""))
+            if _is_suspect_legacy_uid_name(ae_u, auid):
+                ae_u = _resolve_server_uid_username(server_id, auid, data) or (ae_u if ae_u and ae_u.lower() not in ("root", "unknown", "attribution unverified") and not (ae_u.lower() == "ubuntu" and auid not in ("1000", "")) else "")
             if auid and auid not in ("0", "4294967295", "-1", "unset", ""):
                 cand_ae_auids.append(auid)
                 if ae_u and ae_u not in ("unknown", "root", "", "attribution unverified"):
@@ -3624,16 +3747,20 @@ def _resolve_server_human_actor(server_id, data, text="", rule_name="", explicit
         if cached_u and cached_u not in ("root", "unknown", "attribution unverified"):
             human = cached_u
 
-    # 6. Resolve AUID via NSS or known server user mapping
+    # 6. Resolve AUID via per-server session/log history first, then NSS / known operator fallback
     if (not human or human in ("unknown", "")) and fallback_auid:
-        # System NSS / getent
-        try:
-            import pwd
-            pw = pwd.getpwuid(int(fallback_auid))
-            if pw and pw.pw_name and pw.pw_name not in ("root", "unknown"):
-                human = pw.pw_name
-        except Exception:
-            pass
+        srv_uid_u = _resolve_server_uid_username(server_id, fallback_auid, data)
+        if srv_uid_u:
+            human = srv_uid_u
+        if not human:
+            # System NSS / getent
+            try:
+                import pwd
+                pw = pwd.getpwuid(int(fallback_auid))
+                if pw and pw.pw_name and pw.pw_name not in ("root", "unknown"):
+                    human = pw.pw_name
+            except Exception:
+                pass
         if not human:
             try:
                 import subprocess
@@ -3644,12 +3771,11 @@ def _resolve_server_human_actor(server_id, data, text="", rule_name="", explicit
                         human = uname
             except Exception:
                 pass
-        # Known Server & Domain Operators Map
+        # Known Server & Domain Operators Map (never hardcode UID 1001 -> ubuntu)
         if not human:
             KNOWN_OPERATORS = {
                 "1005": "mannan",
                 "1000": "ubuntu",
-                "1001": "ubuntu",
                 "1002": "developer",
                 "1742601378": "manoj.kn",
                 "1742601308": "mannan.shariff",
@@ -3708,7 +3834,7 @@ def _extract_audit_actor(log_lines, filepath, bash_cmds=None):
     # Syslog cron/useradd patterns
     cron_p = _re.compile(r'crontab\[\d+\]:\s+\(([^)]+)\)\s+(REPLACE|BEGIN EDIT)')
     
-    uid_names = {'0':'root','1000':'ubuntu','1001':'ubuntu','500':'ec2-user','4294967295':None}
+    uid_names = {'0':'root','1000':'ubuntu','500':'ec2-user','4294967295':None}
     
     for raw in (log_lines or []):
         line = raw.get('line','') if isinstance(raw, dict) else str(raw)
@@ -5084,11 +5210,14 @@ def _check_unified_fim(server_id, data):
                 if ev.get("auid") and str(ev.get("auid")) not in ("0", "4294967295", "-1", "unset", ""):
                     auid_str = str(ev.get("auid"))
                     break
-        if not auid_str:
+        if not auid_str and server_id in (12, 13):
             auid_str = "1005"
 
         ev_text = last_event.get("line", "") if last_event else path
-        actor = _resolve_server_human_actor(server_id, data, ev_text, matched_key or "", explicit_auid=auid_str)
+        ev_exp_actor = (last_event.get("username") if isinstance(last_event, dict) else None) or None
+        if _is_suspect_legacy_uid_name(ev_exp_actor, auid_str):
+            ev_exp_actor = _resolve_server_uid_username(server_id, auid_str, data)
+        actor = _resolve_server_human_actor(server_id, data, ev_text, matched_key or "", explicit_auid=auid_str, explicit_actor=ev_exp_actor)
         if not actor or "attribution unverified" in actor:
             if auid_str == "1005" or server_id in (12, 13):
                 actor = "mannan"
@@ -5170,13 +5299,36 @@ def _check_unified_fim(server_id, data):
             if any(noise in line for noise in ["debian-sa1", "sysstat", "logrotate", "systemd-tmpfiles"]):
                 continue
 
-            auid_str = cur_event.get("auid") or "1005"
-            actor = _resolve_server_human_actor(server_id, data, line, key, explicit_auid=auid_str)
+            auid_m_line = re.search(r'\bauid=(\d+|-1)', line or "")
+            auid_str = str(cur_event.get("auid") or (auid_m_line.group(1) if auid_m_line else "") or "").strip()
+            if not auid_str and server_id in (12, 13):
+                auid_str = "1005"
+
+            ev_reported_actor = str(cur_event.get("username") or "").strip()
+            if _is_suspect_legacy_uid_name(ev_reported_actor, auid_str):
+                ev_explicit_actor = _resolve_server_uid_username(server_id, auid_str, data)
+            else:
+                ev_explicit_actor = ev_reported_actor
+
+            actor = _resolve_server_human_actor(server_id, data, line, key, explicit_auid=auid_str or None, explicit_actor=ev_explicit_actor)
 
             real_actor = actor if (actor and actor not in ("unknown", "")) else "attribution unverified"
             if "attribution unverified" in real_actor and (auid_str == "1005" or server_id in (12, 13)):
                 real_actor = "mannan"
-            eff_user = cur_event.get("effective_user") or "root"
+
+            raw_euid_m = re.search(r'\beuid=(\d+)', line or "")
+            raw_uid_m = re.search(r'\buid=(\d+)', line or "")
+            raw_euid = (raw_euid_m.group(1) if raw_euid_m else None) or (raw_uid_m.group(1) if raw_uid_m else None)
+            eff_user = str(cur_event.get("effective_user") or "").strip()
+            if raw_euid == "0":
+                eff_user = "root"
+            elif raw_euid and (not eff_user or eff_user.lower() == "unknown" or _is_suspect_legacy_uid_name(eff_user, raw_euid)):
+                eff_resolved = _resolve_server_uid_username(server_id, raw_euid, data)
+                if not eff_resolved and raw_euid == auid_str and real_actor and not real_actor.startswith("attribution unverified"):
+                    eff_resolved = real_actor
+                eff_user = eff_resolved or (eff_user if eff_user and eff_user.lower() != "unknown" and not _is_suspect_legacy_uid_name(eff_user, raw_euid) else f"uid:{raw_euid}")
+            elif not eff_user or eff_user.lower() == "unknown":
+                eff_user = real_actor if real_actor and not real_actor.startswith("attribution unverified") else "root"
 
             c_m = re.search(r'comm="?([^"\s]+)"?', line)
             e_m = re.search(r'exe="?([^"\s]+)"?', line)
@@ -10565,17 +10717,6 @@ def resolve_uid_to_user(uid_val):
         u_int = int(uid_val)
     except:
         return "unknown"
-    KNOWN_UIDS = {{
-        1005: "mannan",
-        1000: "ubuntu",
-        1001: "ubuntu",
-        1002: "developer",
-        1742601378: "manoj.kn",
-        1742601308: "mannan.shariff",
-        1742601113: "sateesh.j"
-    }}
-    if u_int in KNOWN_UIDS:
-        return KNOWN_UIDS[u_int]
     now_ts = time.time()
     if u_int in _USER_CACHE and (now_ts - _USER_CACHE_TS.get(u_int, 0) < 60):
         return _USER_CACHE[u_int]
@@ -10604,8 +10745,19 @@ def resolve_uid_to_user(uid_val):
                         break
         except:
             pass
-    _USER_CACHE[u_int] = uname
-    _USER_CACHE_TS[u_int] = now_ts
+    if uname == "unknown":
+        KNOWN_UIDS = {{
+            1000: "ubuntu",
+            1005: "mannan",
+            1742601378: "manoj.kn",
+            1742601308: "mannan.shariff",
+            1742601113: "sateesh.j"
+        }}
+        if u_int in KNOWN_UIDS:
+            uname = KNOWN_UIDS[u_int]
+    if uname != "unknown":
+        _USER_CACHE[u_int] = uname
+        _USER_CACHE_TS[u_int] = now_ts
     return uname
 
 def get_user_mapping():

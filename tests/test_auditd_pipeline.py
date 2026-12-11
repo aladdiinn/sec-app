@@ -487,5 +487,94 @@ class TestAuditdPipelineAcceptance(unittest.TestCase):
             self.assertEqual(shad_cnt, 1)
             self.assertEqual([r[0] for r in ing_rows], ["new1"])
 
+    def test_t17_uid_1001_resolves_to_real_host_user_never_hardcoded_ubuntu(self):
+        """Ensure UID 1001 resolves via real host/session identity (e.g. mdm_deployment) instead of hardcoded ubuntu."""
+        import importlib.util
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        spec = importlib.util.spec_from_file_location("agent_ext_uid_test", os.path.join(root, "agent_extracted.py"))
+        agent_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(agent_mod)
+        agent_mod._USER_CACHE.clear()
+
+        fake_pw = MagicMock()
+        fake_pw.pw_name = "mdm_deployment"
+        fake_pwd_mod = MagicMock()
+        fake_pwd_mod.getpwuid.return_value = fake_pw
+        with patch.dict(sys.modules, {"pwd": fake_pwd_mod}):
+            self.assertEqual(agent_mod.resolve_uid_to_user("1001"), "mdm_deployment")
+
+        # Even if an un-updated v2.2.2 agent sends username='ubuntu' for auid=1001, backend resolves to mdm_deployment
+        data_legacy_agent = {
+            "audit_events": [
+                {
+                    "serial": 7001,
+                    "epoch": time.time(),
+                    "key": "process_kill",
+                    "auid": "1001",
+                    "username": "ubuntu",
+                    "effective_user": "ubuntu",
+                    "comm": "-bash",
+                    "exe": "/usr/bin/kill",
+                    "line": 'type=SYSCALL msg=audit(1796985000.123:7001): arch=c000003e syscall=62 success=yes auid=1001 uid=1001 euid=1001 comm="-bash" exe="/usr/bin/kill" key="process_kill"',
+                }
+            ],
+            "log_lines": [
+                {"line": "Dec 11 16:00:00 ip-10-0-15-122 sshd[9001]: pam_unix(sshd:session): session opened for user mdm_deployment(uid=1001) by (uid=0)"}
+            ],
+            "commands": [],
+        }
+        alerts = []
+        with patch.object(app_module, "_create_alert_dedup", side_effect=lambda sid, rname, sev, title, msg: alerts.append((rname, sev, title, msg))), \
+             patch.object(app_module, "_resolve_kill_event_target", return_value={"target_pid": 1003835, "target_service": "Tomcat", "target_instance_path": "/application/MDM/apache-tomcat-9.0.99", "target_process": "java", "target_ports": [8008, 8080], "target_user": "mdm_dep+"}), \
+             patch.object(db, "get_audit_severity_policy", return_value={"default_severity": "critical"}), \
+             patch.object(db, "get_active_timed_change_window", return_value=None), \
+             patch.object(db, "is_audit_event_ingested", return_value=False), \
+             patch.object(db, "record_audit_event_ingested"), \
+             patch.object(db, "record_shadow_audit_evaluation"):
+            app_module._check_unified_fim(77, data_legacy_agent)
+
+        self.assertEqual(len(alerts), 1)
+        rname, sev, title, msg = alerts[0]
+        self.assertEqual(rname, "AUDIT_PROCESS_KILL")
+        self.assertIn("by mdm_deployment", title)
+        self.assertIn("user 'mdm_deployment'", msg)
+        self.assertIn("effective: 'mdm_deployment'", msg)
+        self.assertNotIn("by ubuntu", title)
+
+        # Also verify ubuntu (1000) -> sudo su - mdm_deployment (euid=1001) preserves actor=ubuntu, effective=mdm_deployment
+        data_su = {
+            "audit_events": [
+                {
+                    "serial": 7002,
+                    "epoch": time.time(),
+                    "key": "process_kill",
+                    "auid": "1000",
+                    "username": "ubuntu",
+                    "effective_user": "ubuntu",
+                    "comm": "-bash",
+                    "exe": "/usr/bin/kill",
+                    "line": 'type=SYSCALL msg=audit(1796985001.123:7002): arch=c000003e syscall=62 success=yes auid=1000 uid=1001 euid=1001 comm="-bash" exe="/usr/bin/kill" key="process_kill"',
+                }
+            ],
+            "log_lines": [
+                {"line": "Dec 11 16:00:00 ip-10-0-15-122 su: (to mdm_deployment) ubuntu on pts/1"},
+                {"line": "Dec 11 16:00:00 ip-10-0-15-122 su[9002]: pam_unix(su-l:session): session opened for user mdm_deployment(uid=1001) by ubuntu(uid=1000)"}
+            ],
+            "commands": [],
+        }
+        alerts_su = []
+        with patch.object(app_module, "_create_alert_dedup", side_effect=lambda sid, rname, sev, title, msg: alerts_su.append((rname, sev, title, msg))), \
+             patch.object(app_module, "_resolve_kill_event_target", return_value=None), \
+             patch.object(db, "get_audit_severity_policy", return_value={"default_severity": "critical"}), \
+             patch.object(db, "get_active_timed_change_window", return_value=None), \
+             patch.object(db, "is_audit_event_ingested", return_value=False), \
+             patch.object(db, "record_audit_event_ingested"), \
+             patch.object(db, "record_shadow_audit_evaluation"):
+            app_module._check_unified_fim(78, data_su)
+
+        self.assertEqual(len(alerts_su), 1)
+        self.assertIn("by ubuntu", alerts_su[0][2])
+        self.assertIn("effective: 'mdm_deployment'", alerts_su[0][3])
+
 if __name__ == '__main__':
     unittest.main()
