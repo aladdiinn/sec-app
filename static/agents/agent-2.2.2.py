@@ -2216,17 +2216,6 @@ def resolve_uid_to_user(uid_val):
         u_int = int(uid_val)
     except:
         return "unknown"
-    KNOWN_UIDS = {
-        1005: "mannan",
-        1000: "ubuntu",
-        1001: "ubuntu",
-        1002: "developer",
-        1742601378: "manoj.kn",
-        1742601308: "mannan.shariff",
-        1742601113: "sateesh.j"
-    }
-    if u_int in KNOWN_UIDS:
-        return KNOWN_UIDS[u_int]
     now_ts = time.time()
     if u_int in _USER_CACHE and (now_ts - _USER_CACHE_TS.get(u_int, 0) < 60):
         return _USER_CACHE[u_int]
@@ -2255,8 +2244,19 @@ def resolve_uid_to_user(uid_val):
                         break
         except:
             pass
-    _USER_CACHE[u_int] = uname
-    _USER_CACHE_TS[u_int] = now_ts
+    if uname == "unknown":
+        KNOWN_UIDS = {
+            1000: "ubuntu",
+            1005: "mannan",
+            1742601378: "manoj.kn",
+            1742601308: "mannan.shariff",
+            1742601113: "sateesh.j"
+        }
+        if u_int in KNOWN_UIDS:
+            uname = KNOWN_UIDS[u_int]
+    if uname != "unknown":
+        _USER_CACHE[u_int] = uname
+        _USER_CACHE_TS[u_int] = now_ts
     return uname
 
 def get_user_mapping():
