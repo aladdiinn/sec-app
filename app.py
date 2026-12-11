@@ -1720,6 +1720,14 @@ def is_pure_admin(request: Request) -> bool:
     return bool(user.get("is_admin") and role not in ("operator", "analyst", "viewer", "user"))
 
 
+def is_super_user(request: Request) -> bool:
+    """Returns True strictly for Super User (`role == 'superuser'`), excluding regular admins/operators/users."""
+    user = get_session_user(request)
+    if not user:
+        return False
+    return str(user.get("role") or "").strip().lower() == "superuser"
+
+
 def sanitize_csv_cell(val):
     """Sanitizes CSV fields to neutralize spreadsheet formula injection (=, +, -, @, \\t, \\r)."""
     if val is None:
@@ -12686,6 +12694,8 @@ def api_alert_ai_analysis(item_id: int, request: Request):
             alert_id=item_id if resolved_type == "alert" else None,
             incident_id=item_id if resolved_type != "alert" else None,
             model_name=result.get("model_name", "gemini-2.5-flash"),
+            prompt_tokens=int(result.get("prompt_tokens") or 0),
+            completion_tokens=int(result.get("completion_tokens") or 0),
             status="success",
             duration_ms=duration_ms
         )
@@ -12871,6 +12881,17 @@ async def api_get_email_logs(request: Request):
         return JSONResponse(status_code=403, content={"error": "Admin privilege required"})
     logs = db.get_recent_email_logs(limit=50)
     return {"logs": logs}
+
+@app.get("/api/settings/ai-token-usage")
+async def api_get_ai_token_usage(request: Request, months: int = 6):
+    """Super User only endpoint returning monthly AI token usage across SOC operations."""
+    user = get_session_user(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+    if not is_super_user(request):
+        return JSONResponse(status_code=403, content={"error": "Super User privilege required"})
+    safe_months = max(1, min(int(months or 6), 12))
+    return await _run_sync_off_loop(db.get_monthly_ai_token_usage, safe_months)
 
 @app.post("/api/settings/test-webhook")
 async def api_test_webhook(request: Request):

@@ -1,5 +1,7 @@
 import os
+import time
 import logging
+import threading
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -11,6 +13,36 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
 _client = None
 _client_key = None
+_usage_tls = threading.local()
+
+
+def _extract_usage_metadata(response, model_name: str, duration_ms: int = 0) -> dict:
+    """Safely extract prompt, completion/thinking, and total token counts from Gemini SDK responses."""
+    um = getattr(response, "usage_metadata", None)
+    prompt_tokens = int(getattr(um, "prompt_token_count", 0) or 0) if um is not None else 0
+    cand_tokens = int(getattr(um, "candidates_token_count", 0) or 0) if um is not None else 0
+    thoughts_tokens = int(getattr(um, "thoughts_token_count", 0) or 0) if um is not None else 0
+    total_tokens = int(getattr(um, "total_token_count", 0) or 0) if um is not None else 0
+    completion_tokens = cand_tokens + thoughts_tokens
+    if total_tokens > 0 and completion_tokens <= 0 and total_tokens >= prompt_tokens:
+        completion_tokens = total_tokens - prompt_tokens
+    if total_tokens <= 0:
+        total_tokens = prompt_tokens + completion_tokens
+    return {
+        "model_name": model_name,
+        "prompt_tokens": max(0, prompt_tokens),
+        "completion_tokens": max(0, completion_tokens),
+        "thoughts_tokens": max(0, thoughts_tokens),
+        "total_tokens": max(0, total_tokens),
+        "duration_ms": max(0, int(duration_ms or 0)),
+    }
+
+
+def pop_last_usage() -> dict:
+    """Return and clear the token usage metadata recorded by the most recent generate_content call on this thread."""
+    usage = getattr(_usage_tls, "last", None)
+    _usage_tls.last = None
+    return dict(usage) if isinstance(usage, dict) else {}
 
 def get_gemini_client():
     """
@@ -71,16 +103,19 @@ def generate_content(prompt: str) -> str:
     models_to_try = [m for m in candidates if m and not (m in seen or seen.add(m))]
     last_err = None
     
+    _usage_tls.last = None
     for model_name in models_to_try:
+        t0 = time.time()
         try:
             logger.info(f"Sending prompt to Gemini model: {model_name} (SDK: {sdk_type})")
             if sdk_type == "new":
                 response = client.models.generate_content(model=model_name, contents=prompt)
-                return response.text
             else:
                 model = client.GenerativeModel(model_name)
                 response = model.generate_content(prompt)
-                return response.text
+            dur_ms = int((time.time() - t0) * 1000)
+            _usage_tls.last = _extract_usage_metadata(response, model_name, duration_ms=dur_ms)
+            return response.text
         except Exception as e:
             logger.warning(f"Model {model_name} failed: {e}")
             last_err = e

@@ -416,9 +416,13 @@ Respond with STRICT JSON containing exactly these keys:
 No markdown fences, no extra text."""
 
         raw_output = gemini_client.generate_content(prompt)
+        usage = gemini_client.pop_last_usage() if hasattr(gemini_client, "pop_last_usage") else {}
         cleaned_json = raw_output.replace("```json", "").replace("```", "").strip()
         import json
-        data = json.loads(cleaned_json)
+        try:
+            data = json.loads(cleaned_json)
+        except Exception as parse_err:
+            raise RuntimeError(f"{parse_err}") from parse_err
 
         # Validate structured assessed_risk
         ai_risk = str(data.get("assessed_risk", "medium")).lower()
@@ -431,7 +435,10 @@ No markdown fences, no extra text."""
         data["has_conflict"] = has_conf
         data["conflict_reason"] = f"Engine marked {engine_sev.upper()} but AI assessed {ai_risk.upper()} risk." if has_conf else None
         data["configured"] = True
-        data["model_name"] = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        data["model_name"] = usage.get("model_name") or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        data["prompt_tokens"] = int(usage.get("prompt_tokens") or 0)
+        data["completion_tokens"] = int(usage.get("completion_tokens") or 0)
+        data["total_tokens"] = int(usage.get("total_tokens") or (data["prompt_tokens"] + data["completion_tokens"]))
         data["generated_at"] = datetime.now(timezone.utc).isoformat()
 
         # Unmask pseudonyms back to real names/IPs for dashboard display
@@ -458,6 +465,15 @@ No markdown fences, no extra text."""
 
     except Exception as e:
         logger.warning(f"[AI_TRIAGE] Analysis call error: {e}")
+        rem_usage = {}
+        try:
+            import gemini_client as _gc
+            if hasattr(_gc, "pop_last_usage"):
+                rem_usage = _gc.pop_last_usage() or {}
+        except Exception:
+            pass
+        p_tok = int(rem_usage.get("prompt_tokens") or 0)
+        c_tok = int(rem_usage.get("completion_tokens") or 0)
         return {
             "configured": True,
             "summary": f"Automated AI analysis encountered a temporary processing error: {e}",
@@ -469,7 +485,10 @@ No markdown fences, no extra text."""
             "confidence": "Low",
             "has_conflict": False,
             "conflict_reason": None,
-            "model_name": "gemini-2.5-flash",
+            "model_name": rem_usage.get("model_name") or "gemini-2.5-flash",
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "total_tokens": int(rem_usage.get("total_tokens") or (p_tok + c_tok)),
             "generated_at": datetime.now(timezone.utc).isoformat()
         }
 
@@ -479,6 +498,8 @@ def generate_alert_analysis(alert_title: str, alert_type: str, message: str, ser
     Never blocks email dispatch.
     """
     try:
+        import time as _t
+        t0 = _t.time()
         res = generate_comprehensive_alert_analysis({
             "title": alert_title,
             "severity": alert_type,
@@ -486,6 +507,21 @@ def generate_alert_analysis(alert_title: str, alert_type: str, message: str, ser
             "server_ip": server_ip,
             "username": username
         })
+        if res.get("configured") and res.get("model_name") != "None":
+            try:
+                import database as _db
+                dur_ms = int((_t.time() - t0) * 1000)
+                err_msg = None if "temporary processing error" not in str(res.get("summary") or "") else res.get("summary")
+                _db.log_ai_call(
+                    model_name=res.get("model_name") or "gemini-2.5-flash",
+                    prompt_tokens=int(res.get("prompt_tokens") or 0),
+                    completion_tokens=int(res.get("completion_tokens") or 0),
+                    status="error" if err_msg else "success",
+                    error_message=err_msg,
+                    duration_ms=dur_ms,
+                )
+            except Exception:
+                pass
         
         def _to_str(val):
             if isinstance(val, list):

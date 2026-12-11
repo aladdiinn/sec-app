@@ -13694,7 +13694,7 @@ def prune_auxiliary_operational_tables(
         ("login_history", "timestamp", int(os.getenv("LOGIN_HISTORY_RETENTION_DAYS", "90"))),
         ("audit_logs", "timestamp", int(os.getenv("AUDIT_LOGS_RETENTION_DAYS", "90"))),
         ("email_log", "timestamp", int(os.getenv("EMAIL_LOG_RETENTION_DAYS", "90"))),
-        ("ai_log", "created_at", int(os.getenv("AI_LOG_RETENTION_DAYS", "90"))),
+        ("ai_log", "created_at", int(os.getenv("AI_LOG_RETENTION_DAYS", "365"))),
         ("ai_analysis_cache", "created_at", int(os.getenv("AI_CACHE_RETENTION_DAYS", "90"))),
         ("agent_update_events", "created_at", int(os.getenv("AGENT_UPDATE_EVENTS_RETENTION_DAYS", "90"))),
         ("server_inventory_runs", "created_at", int(os.getenv("SERVER_INVENTORY_RUNS_RETENTION_DAYS", "30"))),
@@ -14249,6 +14249,185 @@ def log_ai_call(alert_id=None, incident_id=None, model_name="gemini-2.5-flash", 
         return False
     finally:
         conn.close()
+
+def get_monthly_ai_token_usage(months: int = 6) -> dict:
+    """Return monthly AI token consumption and call counts from ai_log across PostgreSQL and SQLite."""
+    m_count = max(1, min(int(months or 6), 12))
+    now_utc = datetime.now(timezone.utc)
+    month_slots = []
+    cur_y, cur_m = now_utc.year, now_utc.month
+    for idx in range(m_count):
+        dt_m = datetime(cur_y, cur_m, 1, 0, 0, 0, tzinfo=timezone.utc)
+        month_slots.append({
+            "month": dt_m.strftime("%Y-%m"),
+            "label": dt_m.strftime("%B %Y"),
+            "short_label": dt_m.strftime("%b %Y"),
+            "is_current": (idx == 0),
+            "is_last_month": (idx == 1),
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "calls_total": 0,
+            "calls_success": 0,
+            "calls_error": 0,
+            "calls_rate_limited": 0,
+            "legacy_unmetered_calls": 0,
+            "_models": {},
+        })
+        if cur_m == 1:
+            cur_y -= 1
+            cur_m = 12
+        else:
+            cur_m -= 1
+
+    oldest_dt = datetime.strptime(month_slots[-1]["month"] + "-01", "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    slot_map = {s["month"]: s for s in month_slots}
+    model_totals = {}
+
+    try:
+        daily_cap = int(get_setting("ai_daily_cap", "200") or 200)
+    except Exception:
+        daily_cap = 200
+
+    daily_calls = get_ai_daily_call_count()
+    conn = get_db_connection()
+    if conn:
+        try:
+            with conn.cursor() as cur:
+                is_sqlite = _is_sqlite_cursor(cur)
+                if is_sqlite:
+                    month_expr = "strftime('%Y-%m', created_at)"
+                    cutoff_param = oldest_dt.strftime("%Y-%m-%d %H:%M:%S")
+                else:
+                    month_expr = "TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM')"
+                    cutoff_param = oldest_dt
+
+                cur.execute(
+                    f"""
+                    SELECT {month_expr} AS month_key,
+                           COALESCE(NULLIF(model_name, ''), 'unknown') AS model_name,
+                           COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0) AS prompt_tokens,
+                           COALESCE(SUM(COALESCE(completion_tokens, 0)), 0) AS completion_tokens,
+                           COUNT(*) AS calls_total,
+                           SUM(CASE WHEN LOWER(COALESCE(status, '')) = 'success' THEN 1 ELSE 0 END) AS calls_success,
+                           SUM(CASE WHEN LOWER(COALESCE(status, '')) = 'error' THEN 1 ELSE 0 END) AS calls_error,
+                           SUM(CASE WHEN LOWER(COALESCE(status, '')) = 'rate_limited' THEN 1 ELSE 0 END) AS calls_rate_limited,
+                           SUM(CASE WHEN LOWER(COALESCE(status, '')) = 'success' AND COALESCE(prompt_tokens, 0) = 0 AND COALESCE(completion_tokens, 0) = 0 THEN 1 ELSE 0 END) AS legacy_unmetered_calls
+                    FROM ai_log
+                    WHERE created_at >= %s
+                    GROUP BY month_key, COALESCE(NULLIF(model_name, ''), 'unknown');
+                    """,
+                    (cutoff_param,),
+                )
+                for row in (cur.fetchall() or []):
+                    rd = dict(row) if isinstance(row, dict) else {
+                        "month_key": row[0],
+                        "model_name": row[1],
+                        "prompt_tokens": row[2],
+                        "completion_tokens": row[3],
+                        "calls_total": row[4],
+                        "calls_success": row[5],
+                        "calls_error": row[6],
+                        "calls_rate_limited": row[7],
+                        "legacy_unmetered_calls": row[8],
+                    }
+                    m_key = str(rd.get("month_key") or "").strip()
+                    slot = slot_map.get(m_key)
+                    if not slot:
+                        continue
+                    p_tok = int(rd.get("prompt_tokens") or 0)
+                    c_tok = int(rd.get("completion_tokens") or 0)
+                    t_tok = p_tok + c_tok
+                    calls_t = int(rd.get("calls_total") or 0)
+                    calls_s = int(rd.get("calls_success") or 0)
+                    calls_e = int(rd.get("calls_error") or 0)
+                    calls_r = int(rd.get("calls_rate_limited") or 0)
+                    legacy_u = int(rd.get("legacy_unmetered_calls") or 0)
+                    m_name = str(rd.get("model_name") or "unknown").strip()
+
+                    slot["prompt_tokens"] += p_tok
+                    slot["completion_tokens"] += c_tok
+                    slot["total_tokens"] += t_tok
+                    slot["calls_total"] += calls_t
+                    slot["calls_success"] += calls_s
+                    slot["calls_error"] += calls_e
+                    slot["calls_rate_limited"] += calls_r
+                    slot["legacy_unmetered_calls"] += legacy_u
+
+                    m_entry = slot["_models"].setdefault(m_name, {
+                        "model_name": m_name,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "calls": 0,
+                    })
+                    m_entry["prompt_tokens"] += p_tok
+                    m_entry["completion_tokens"] += c_tok
+                    m_entry["total_tokens"] += t_tok
+                    m_entry["calls"] += calls_t
+
+                    mt_entry = model_totals.setdefault(m_name, {
+                        "model_name": m_name,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "calls": 0,
+                    })
+                    mt_entry["prompt_tokens"] += p_tok
+                    mt_entry["completion_tokens"] += c_tok
+                    mt_entry["total_tokens"] += t_tok
+                    mt_entry["calls"] += calls_t
+        except Exception as e:
+            logger.debug(f"get_monthly_ai_token_usage error: {e}")
+        finally:
+            conn.close()
+
+    monthly_list = []
+    totals = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "calls_total": 0,
+        "calls_success": 0,
+        "calls_error": 0,
+        "calls_rate_limited": 0,
+        "legacy_unmetered_calls": 0,
+    }
+    for s in month_slots:
+        models_dict = s.pop("_models", {})
+        s["models"] = sorted(models_dict.values(), key=lambda x: (x["total_tokens"], x["calls"]), reverse=True)
+        monthly_list.append(s)
+        for k in totals:
+            totals[k] += s[k]
+
+    this_month = dict(monthly_list[0])
+    last_month = dict(monthly_list[1]) if len(monthly_list) > 1 else {
+        "month": "", "label": "Last Month", "short_label": "Last Month",
+        "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+        "calls_total": 0, "calls_success": 0, "calls_error": 0,
+        "calls_rate_limited": 0, "legacy_unmetered_calls": 0, "models": [],
+    }
+    if last_month["total_tokens"] > 0:
+        this_month["delta_pct"] = round(((this_month["total_tokens"] - last_month["total_tokens"]) / last_month["total_tokens"]) * 100.0, 1)
+    else:
+        this_month["delta_pct"] = None
+
+    totals["by_model"] = sorted(model_totals.values(), key=lambda x: (x["total_tokens"], x["calls"]), reverse=True)
+    return {
+        "ok": True,
+        "months_window": m_count,
+        "this_month": this_month,
+        "last_month": last_month,
+        "totals": totals,
+        "monthly_breakdown": monthly_list,
+        "daily": {
+            "calls_used": int(daily_calls or 0),
+            "daily_cap": daily_cap,
+            "active_model": os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+            "gemini_configured": bool(os.environ.get("GEMINI_API_KEY")),
+        },
+    }
+
 
 def get_ai_daily_call_count() -> int:
     """Return count of AI calls in last 24 hours."""

@@ -252,6 +252,72 @@ input:checked + .slider:before { transform: translateX(14px); background-color: 
     </div>
     {% endif %}
 
+    {% if user and (user.role or '')|lower == 'superuser' %}
+    <!-- AI Token Usage Analytics (Super User Only) -->
+    <div class="card glass" id="ai-token-usage-card" style="margin-bottom:24px">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:16px; flex-wrap:wrap">
+            <div>
+                <div style="display:flex; align-items:center; gap:8px">
+                    <h3 class="card-title" style="margin:0">AI Token Usage (My SOC)</h3>
+                    <span class="badge" style="font-size:10px; padding:2px 8px; background:rgba(168,85,247,0.14); color:#c084fc; border:1px solid rgba(168,85,247,0.35); font-weight:700">SUPER USER ONLY</span>
+                </div>
+                <div style="font-size:12px; color:var(--text3); margin-top:4px">Monthly Gemini token consumption across alert triage &amp; log analysis</div>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px">
+                <select id="ai-token-months" class="glass" onchange="loadAiTokenUsage()" style="padding:5px 10px; font-size:11.5px; border-radius:6px">
+                    <option value="6" selected>Last 6 Months</option>
+                    <option value="12">Last 12 Months</option>
+                </select>
+                <button type="button" class="btn btn-glass" onclick="loadAiTokenUsage()" style="font-size:11px; padding:5px 10px">↻ Refresh</button>
+            </div>
+        </div>
+
+        <!-- Monthly Summary KPIs -->
+        <div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:12px; margin-bottom:16px">
+            <div style="background:var(--bg3); padding:10px 14px; border-radius:6px; border:1px solid var(--border)">
+                <div style="font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700" id="ai-tok-this-title">This Month</div>
+                <div style="font-size:18px; font-weight:700; color:var(--cyan); margin-top:4px; font-family:monospace" id="ai-tok-this-val">--</div>
+                <div style="font-size:10.5px; color:var(--text3); margin-top:3px" id="ai-tok-this-sub">Loading...</div>
+            </div>
+            <div style="background:var(--bg3); padding:10px 14px; border-radius:6px; border:1px solid var(--border)">
+                <div style="font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700" id="ai-tok-last-title">Last Month</div>
+                <div style="font-size:18px; font-weight:700; color:var(--text); margin-top:4px; font-family:monospace" id="ai-tok-last-val">--</div>
+                <div style="font-size:10.5px; color:var(--text3); margin-top:3px" id="ai-tok-last-sub">Loading...</div>
+            </div>
+            <div style="background:var(--bg3); padding:10px 14px; border-radius:6px; border:1px solid var(--border)">
+                <div style="font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700" id="ai-tok-total-title">Tracked Total</div>
+                <div style="font-size:18px; font-weight:700; color:var(--green); margin-top:4px; font-family:monospace" id="ai-tok-total-val">--</div>
+                <div style="font-size:10.5px; color:var(--text3); margin-top:3px" id="ai-tok-total-sub">Loading...</div>
+            </div>
+            <div style="background:var(--bg3); padding:10px 14px; border-radius:6px; border:1px solid var(--border)">
+                <div style="font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700">24h Calls / Model</div>
+                <div style="font-size:16px; font-weight:700; color:var(--text); margin-top:4px; font-family:monospace" id="ai-tok-daily-val">--</div>
+                <div style="font-size:10.5px; color:var(--text3); margin-top:3px; word-break:break-all" id="ai-tok-daily-sub">--</div>
+            </div>
+        </div>
+
+        <!-- Monthly Breakdown Table -->
+        <div style="max-height:260px; overflow-y:auto; border:1px solid var(--border); border-radius:6px">
+            <table style="width:100%; border-collapse:collapse; font-size:11.5px">
+                <thead>
+                    <tr style="background:var(--bg3); border-bottom:1px solid var(--border); text-align:left; color:var(--text2)">
+                        <th style="padding:8px 12px">Month (UTC)</th>
+                        <th style="padding:8px 12px">Calls (OK / Err)</th>
+                        <th style="padding:8px 12px">Input Tokens</th>
+                        <th style="padding:8px 12px">Output Tokens</th>
+                        <th style="padding:8px 12px">Total Tokens</th>
+                        <th style="padding:8px 12px">Models Used</th>
+                    </tr>
+                </thead>
+                <tbody id="ai-token-monthly-body">
+                    <tr><td colspan="6" style="text-align:center; padding:18px; color:var(--text3)">Loading AI token usage...</td></tr>
+                </tbody>
+            </table>
+        </div>
+        <div id="ai-token-legacy-note" style="display:none; margin-top:10px; font-size:11px; color:var(--text3)"></div>
+    </div>
+    {% endif %}
+
 </div>
 {% endblock %}
 
@@ -297,6 +363,9 @@ async function loadSettings() {
         loadSesStatus();
         loadEmailLogs();
         loadAutoUpdateSettings();
+        {% if user and (user.role or '')|lower == 'superuser' %}
+        loadAiTokenUsage();
+        {% endif %}
     } catch (err) {
         showToast('Failed to load settings', 'error');
     }
@@ -616,6 +685,103 @@ async function resetCircuitBreaker() {
         showToast('Failed to reset circuit breaker: ' + e, 'error');
     }
 }
+
+{% if user and (user.role or '')|lower == 'superuser' %}
+function _escAiHtml(str) {
+    return String(str ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+}
+
+function _fmtTokens(n) {
+    const num = Number(n || 0);
+    return num.toLocaleString('en-US');
+}
+
+async function loadAiTokenUsage() {
+    const card = document.getElementById('ai-token-usage-card');
+    if (!card) return;
+    const monthsSel = document.getElementById('ai-token-months');
+    const months = monthsSel ? parseInt(monthsSel.value || '6', 10) : 6;
+    const tbody = document.getElementById('ai-token-monthly-body');
+
+    try {
+        const res = await apiFetch(`/api/settings/ai-token-usage?months=${encodeURIComponent(months)}`);
+        if (!res || !res.ok) return;
+
+        const tm = res.this_month || {};
+        const lm = res.last_month || {};
+        const tot = res.totals || {};
+        const daily = res.daily || {};
+
+        if (tm.short_label) document.getElementById('ai-tok-this-title').innerText = `This Month (${tm.short_label})`;
+        document.getElementById('ai-tok-this-val').innerText = _fmtTokens(tm.total_tokens);
+        const deltaTxt = (tm.delta_pct !== null && tm.delta_pct !== undefined)
+            ? ` · ${tm.delta_pct >= 0 ? '+' : ''}${tm.delta_pct}% vs last mo`
+            : '';
+        document.getElementById('ai-tok-this-sub').innerText =
+            `In ${_fmtTokens(tm.prompt_tokens)} · Out ${_fmtTokens(tm.completion_tokens)} · ${tm.calls_total || 0} calls${deltaTxt}`;
+
+        if (lm.short_label) document.getElementById('ai-tok-last-title').innerText = `Last Month (${lm.short_label})`;
+        document.getElementById('ai-tok-last-val').innerText = _fmtTokens(lm.total_tokens);
+        document.getElementById('ai-tok-last-sub').innerText =
+            `In ${_fmtTokens(lm.prompt_tokens)} · Out ${_fmtTokens(lm.completion_tokens)} · ${lm.calls_total || 0} calls`;
+
+        document.getElementById('ai-tok-total-title').innerText = `${res.months_window || months}-Month Total`;
+        document.getElementById('ai-tok-total-val').innerText = _fmtTokens(tot.total_tokens);
+        document.getElementById('ai-tok-total-sub').innerText =
+            `In ${_fmtTokens(tot.prompt_tokens)} · Out ${_fmtTokens(tot.completion_tokens)} · ${tot.calls_total || 0} calls`;
+
+        document.getElementById('ai-tok-daily-val').innerText = `${daily.calls_used || 0} / ${daily.daily_cap || 200}`;
+        document.getElementById('ai-tok-daily-sub').innerText =
+            daily.gemini_configured ? `Active: ${daily.active_model || 'gemini-2.5-flash'}` : 'GEMINI_API_KEY not configured';
+
+        const rows = res.monthly_breakdown || [];
+        if (!tbody) return;
+        if (!rows.length) {
+            tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding:18px; color:var(--text3)">No AI token usage recorded yet.</td></tr>';
+        } else {
+            tbody.innerHTML = rows.map(r => {
+                let tagHtml = '';
+                if (r.is_current) {
+                    tagHtml = ' <span style="background:rgba(0,212,255,0.14); color:var(--cyan); padding:1px 6px; border-radius:4px; font-size:9.5px; font-weight:700">THIS MONTH</span>';
+                } else if (r.is_last_month) {
+                    tagHtml = ' <span style="background:rgba(255,255,255,0.08); color:var(--text2); padding:1px 6px; border-radius:4px; font-size:9.5px; font-weight:700">LAST MONTH</span>';
+                }
+                const modelsTxt = (r.models && r.models.length)
+                    ? r.models.map(m => `${_escAiHtml(m.model_name)} (${m.calls})`).join(', ')
+                    : '<span style="color:var(--text3)">—</span>';
+                const errPart = (r.calls_error || 0) > 0 ? ` / <span style="color:var(--red)">${r.calls_error} err</span>` : '';
+                return `
+                <tr style="border-bottom:1px solid rgba(255,255,255,0.04)">
+                    <td style="padding:8px 12px; font-weight:600; color:var(--text)">${_escAiHtml(r.label || r.month)}${tagHtml}</td>
+                    <td style="padding:8px 12px; color:var(--text2)">${r.calls_success || 0} ok${errPart}</td>
+                    <td style="padding:8px 12px; font-family:monospace; color:var(--text2)">${_fmtTokens(r.prompt_tokens)}</td>
+                    <td style="padding:8px 12px; font-family:monospace; color:var(--text2)">${_fmtTokens(r.completion_tokens)}</td>
+                    <td style="padding:8px 12px; font-family:monospace; font-weight:700; color:${(r.total_tokens || 0) > 0 ? 'var(--cyan)' : 'var(--text3)'}">${_fmtTokens(r.total_tokens)}</td>
+                    <td style="padding:8px 12px; font-size:11px; color:var(--text2)">${modelsTxt}</td>
+                </tr>`;
+            }).join('');
+        }
+
+        const noteEl = document.getElementById('ai-token-legacy-note');
+        if (noteEl) {
+            const legacyCnt = Number(tot.legacy_unmetered_calls || 0);
+            if (legacyCnt > 0) {
+                noteEl.style.display = 'block';
+                noteEl.innerText = `Note: ${legacyCnt} historical AI call(s) logged before token metering show 0 token metadata. All new AI triage and log-analysis calls track exact input/output tokens.`;
+            } else {
+                noteEl.style.display = 'none';
+            }
+        }
+    } catch (e) {
+        if (tbody) {
+            tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding:18px; color:var(--red)">Failed to load AI token usage.</td></tr>';
+        }
+        console.error('Error loading AI token usage:', e);
+    }
+}
+{% endif %}
 
 document.addEventListener('DOMContentLoaded', loadSettings);
 </script>

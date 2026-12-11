@@ -79,6 +79,7 @@ services:
       - /application/Soc/traffic_anomaly_engine.py:/app/traffic_anomaly_engine.py
       - /application/Soc/s3_archiver.py:/app/s3_archiver.py
       - /application/Soc/gemini_client.py:/app/gemini_client.py
+      - /application/Soc/llm_analyzer.py:/app/llm_analyzer.py
       - /application/Soc/models.py:/app/models.py
       - /application/Soc/geoip_service.py:/app/geoip_service.py
       - /application/Soc/download_geoip_db.py:/app/download_geoip_db.py

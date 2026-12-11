@@ -1,6 +1,7 @@
 import os
 import json
 import gzip
+import time
 import logging
 import collections
 from datetime import datetime, timedelta
@@ -267,15 +268,39 @@ LOG DIGEST:
 {digest}
 """
 
+    t0 = time.time()
     try:
         raw_text = _generate(prompt)
+        usage = gemini_client.pop_last_usage() if hasattr(gemini_client, "pop_last_usage") else {}
+        dur_ms = int((time.time() - t0) * 1000)
+        try:
+            database.log_ai_call(
+                model_name=usage.get("model_name") or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+                prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                completion_tokens=int(usage.get("completion_tokens") or 0),
+                status="success",
+                duration_ms=dur_ms,
+            )
+        except Exception:
+            pass
         html_content = raw_text.replace("```html", "").replace("```", "").strip()
         return {
             "analysis": html_content,
             "count": len(all_logs),
             "start": str(start_time)[:19],
-            "end": str(now)[:19]
+            "end": str(now)[:19],
+            "token_usage": {
+                "model_name": usage.get("model_name") or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                "completion_tokens": int(usage.get("completion_tokens") or 0),
+                "total_tokens": int(usage.get("total_tokens") or 0),
+            },
         }
     except Exception as e:
+        dur_ms = int((time.time() - t0) * 1000)
+        try:
+            database.log_ai_call(status="error", error_message=str(e), duration_ms=dur_ms)
+        except Exception:
+            pass
         logger.error(f"Gemini analysis failed: {e}")
         return {"error": f"AI analysis failed: {str(e)}"}

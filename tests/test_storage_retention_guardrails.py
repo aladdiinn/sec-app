@@ -282,7 +282,7 @@ class TestStorageRetentionGuardrails(unittest.TestCase):
                 INSERT INTO network_traffic_history (recorded_at) VALUES (datetime('now', '-20 days')), (datetime('now', '-2 days'));
                 INSERT INTO audit_logs (action, timestamp) VALUES ('NET_DEBUG', datetime('now', '-1 hours')), ('LOGIN', datetime('now', '-120 days')), ('LOGIN', datetime('now', '-5 days'));
                 INSERT INTO email_log (timestamp) VALUES (datetime('now', '-100 days')), (datetime('now', '-5 days'));
-                INSERT INTO ai_log (created_at) VALUES (datetime('now', '-100 days')), (datetime('now', '-1 days'));
+                INSERT INTO ai_log (created_at) VALUES (datetime('now', '-400 days')), (datetime('now', '-1 days'));
                 INSERT INTO server_inventory_runs (created_at) VALUES (datetime('now', '-45 days')), (datetime('now', '-3 days'));
                 """
             )
