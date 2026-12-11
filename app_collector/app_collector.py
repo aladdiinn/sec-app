@@ -3,7 +3,7 @@
 SecurePulse Application-Level SIEM Collector (securepulse-app)
 ==============================================================
 Production-grade, zero-dependency, read-only telemetry forwarder for:
-- Apache Tomcat (Access logs, Catalina logs, application error logs)
+- Web & API Applications (Apache Tomcat, Python Uvicorn/FastAPI/Gunicorn/Flask/Django, Nginx)
 - PostgreSQL (Connection, statement, and DDL logs)
 
 Safety & Governance:
@@ -25,9 +25,11 @@ import random
 import http.client
 import urllib.parse
 import threading
+import subprocess
+from collections import deque
 from datetime import datetime, timezone
 
-COLLECTOR_VERSION = "1.8.0"
+COLLECTOR_VERSION = "1.9.0"
 
 # Configuration defaults (overridden by /etc/securepulse-app/collector.env)
 CONFIG = {
@@ -39,6 +41,8 @@ CONFIG = {
     "TARGET_PORT": os.environ.get("TARGET_PORT", ""),
     "TARGET_DB_NAME": os.environ.get("TARGET_DB_NAME", ""),
     "TOMCAT_LOG_DIR": os.environ.get("TOMCAT_LOG_DIR", ""),
+    "WEB_LOG_DIR": os.environ.get("WEB_LOG_DIR", ""),
+    "APP_LOG_PATH": os.environ.get("APP_LOG_PATH", ""),
     "PG_LOG_DIR": os.environ.get("PG_LOG_DIR", ""),
     "POLL_INTERVAL_SEC": float(os.environ.get("POLL_INTERVAL_SEC", "1.0")),
     "BATCH_MAX_LINES": int(os.environ.get("BATCH_MAX_LINES", "100")),
@@ -152,42 +156,317 @@ class PersistentSession:
 
 # ── LOG DISCOVERY ENGINE ──────────────────────────────────────────────────────
 
-def find_tomcat_log_files(target_port: str = "") -> list:
-    """Locates active Tomcat access and catalina log files across running processes and filesystem."""
-    candidates = []
+SKIP_FD_PREFIXES = ("socket:", "pipe:", "anon_inode:", "/dev/", "/proc/", "/sys/")
+SKIP_FILE_EXTS = (
+    ".gz", ".zip", ".bz2", ".xz", ".zst", ".tar",
+    ".py", ".pyc", ".pyo", ".whl", ".so", ".jar", ".war", ".class",
+    ".db", ".sqlite", ".sqlite3", ".mmdb", ".pid", ".lock", ".sock", ".sock0"
+)
+PYTHON_WEB_PROC_TOKENS = (
+    "uvicorn", "gunicorn", "fastapi", "flask", "django",
+    "waitress", "hypercorn", "daphne", "tornado", "aiohttp",
+    "manage.py", "wsgi", "asgi", "werkzeug"
+)
+HTTP_ACCESS_CHECK_RE = re.compile(r'"([A-Z]+)\s+([^"\s]+)(?:\s+HTTP/[0-9\.]+)?"\s+(\d{3})\b')
+TORNADO_ACCESS_CHECK_RE = re.compile(r'^(?:[A-Z]+:tornado\.access:\s*)?(\d{3})\s+([A-Z]+)\s+(\S+)\s+\([^)]+\)')
+EDGE_SECRET_PATTERNS = (
+    re.compile(r'((?:otp|pwd|password|passwd|pass|secret|api_?key|authorization)=)([^&\s\'"]+)', re.IGNORECASE),
+    re.compile(r'(authorization:\s*(?:bearer|basic)\s+)([A-Za-z0-9._+/=-]+)', re.IGNORECASE),
+    re.compile(r'(postgres(?:ql)?://[^/\s:]+:)([^@\s]+)(@)', re.IGNORECASE),
+)
 
-    # 1. Explicitly configured directory
-    if CONFIG["TOMCAT_LOG_DIR"] and os.path.isdir(CONFIG["TOMCAT_LOG_DIR"]):
-        candidates.append(os.path.realpath(CONFIG["TOMCAT_LOG_DIR"]))
+def redact_edge_secrets(line: str) -> str:
+    """Scrub plaintext credentials/authorization values before telemetry leaves the app host."""
+    if not line:
+        return ""
+    masked = line
+    masked = EDGE_SECRET_PATTERNS[0].sub(r'\g<1>******', masked)
+    masked = EDGE_SECRET_PATTERNS[1].sub(r'\g<1>******', masked)
+    masked = EDGE_SECRET_PATTERNS[2].sub(r'\g<1>******\g<3>', masked)
+    return masked
 
-    # 2. Port-based process inspection (Linux /proc)
-    if target_port and sys.platform.startswith("linux"):
+def _classify_web_log_source(filepath: str, default_source: str = "web_app") -> str:
+    fname = os.path.basename(filepath).lower()
+    if fname == "access.log" or "access_log" in fname or fname.startswith("localhost_access_log"):
+        return "tomcat_access"
+    if fname == "catalina.out" or (fname.startswith("catalina.") and fname.endswith(".log")):
+        return "tomcat_catalina"
+    return default_source
+
+def _is_candidate_web_log_file(filepath: str, is_stdio_fd: bool = False) -> bool:
+    if not filepath or filepath.endswith(" (deleted)"):
+        return False
+    if filepath.startswith(SKIP_FD_PREFIXES):
+        return False
+    low = filepath.lower()
+    if low.endswith(SKIP_FILE_EXTS):
+        return False
+    if not os.path.isfile(filepath):
+        return False
+    fname = os.path.basename(low)
+    if is_stdio_fd:
+        return True
+    if low.endswith((".log", ".out")):
+        return True
+    if low.endswith(".txt") and any(t in fname for t in ("access", "error", "log", "nohup", "uvicorn", "gunicorn", "catalina")):
+        return True
+    if "access_log" in fname or fname == "nohup.out":
+        return True
+    return False
+
+def _add_web_file(active_files: list, seen_paths: set, fpath: str, source: str = None):
+    if not fpath or fpath.endswith(" (deleted)"):
+        return
+    try:
+        rp = os.path.realpath(fpath)
+    except Exception:
+        rp = fpath
+    if rp in seen_paths or not os.path.isfile(rp):
+        return
+    if rp.lower().endswith((".gz", ".zip", ".bz2", ".xz", ".zst")):
+        return
+    seen_paths.add(rp)
+    active_files.append({"path": rp, "source": source or _classify_web_log_source(rp)})
+
+def _collect_dir_web_logs(dir_path: str, active_files: list, seen_paths: set):
+    if not dir_path or not os.path.isdir(dir_path):
+        return
+    d = os.path.realpath(dir_path)
+
+    access_patterns = [
+        os.path.join(d, "localhost_access_log.*.txt"),
+        os.path.join(d, "*access_log*"),
+        os.path.join(d, "*access*.log"),
+        os.path.join(d, "access.log")
+    ]
+    found_access = []
+    for pat in access_patterns:
+        for f in glob.glob(pat):
+            if os.path.isfile(f) and not f.lower().endswith(SKIP_FILE_EXTS):
+                found_access.append(f)
+    found_access.sort(key=lambda x: os.path.getmtime(x) if os.path.exists(x) else 0, reverse=True)
+    for f in found_access[:2]:
+        _add_web_file(active_files, seen_paths, f, "tomcat_access")
+
+    cat_patterns = [
+        os.path.join(d, "catalina.out"),
+        os.path.join(d, "catalina.*.log")
+    ]
+    found_cat = []
+    for pat in cat_patterns:
+        for f in glob.glob(pat):
+            if os.path.isfile(f) and not f.lower().endswith(SKIP_FILE_EXTS):
+                found_cat.append(f)
+    found_cat.sort(key=lambda x: os.path.getmtime(x) if os.path.exists(x) else 0, reverse=True)
+    for f in found_cat[:2]:
+        _add_web_file(active_files, seen_paths, f, "tomcat_catalina")
+
+    generic_patterns = [
+        os.path.join(d, "*.log"),
+        os.path.join(d, "*.out"),
+    ]
+    found_gen = []
+    for pat in generic_patterns:
+        for f in glob.glob(pat):
+            if os.path.isfile(f) and not f.lower().endswith(SKIP_FILE_EXTS):
+                found_gen.append(f)
+    found_gen.sort(key=lambda x: os.path.getmtime(x) if os.path.exists(x) else 0, reverse=True)
+    for f in found_gen[:3]:
+        _add_web_file(active_files, seen_paths, f)
+
+def _extract_cmdline_and_pid_tree(seed_pids: list) -> list:
+    """Include seed PIDs plus their parent PIDs (e.g. Uvicorn/Gunicorn master <-> workers)."""
+    all_pids = []
+    seen = set()
+    for p in seed_pids:
+        if p and p not in seen:
+            seen.add(p)
+            all_pids.append(p)
         try:
-            import subprocess
-            res = subprocess.run(["ss", "-tulpn"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
-            for line in res.stdout.splitlines():
-                if f":{target_port} " in line or f":{target_port}\t" in line:
-                    match = re.search(r'pid=(\d+)', line)
-                    if match:
-                        pid = match.group(1)
-                        cmdline_path = f"/proc/{pid}/cmdline"
-                        if os.path.exists(cmdline_path):
-                            with open(cmdline_path, "r", encoding="utf-8", errors="ignore") as f:
-                                cmd = f.read().replace('\x00', ' ')
-                                m_base = re.search(r'-Dcatalina\.base=([^\s]+)', cmd)
-                                if m_base:
-                                    log_dir = os.path.join(m_base.group(1), "logs")
-                                    if os.path.isdir(log_dir):
-                                        candidates.append(os.path.realpath(log_dir))
-                                m_home = re.search(r'-Dcatalina\.home=([^\s]+)', cmd)
-                                if m_home:
-                                    log_dir = os.path.join(m_home.group(1), "logs")
-                                    if os.path.isdir(log_dir):
-                                        candidates.append(os.path.realpath(log_dir))
+            stat_path = f"/proc/{p}/stat"
+            if os.path.exists(stat_path):
+                with open(stat_path, "r", encoding="utf-8", errors="ignore") as f:
+                    raw_stat = f.read()
+                rparen = raw_stat.rfind(")")
+                if rparen != -1:
+                    fields = raw_stat[rparen + 2:].split()
+                    if len(fields) >= 2 and fields[1].isdigit() and fields[1] not in ("0", "1"):
+                        ppid = fields[1]
+                        if ppid not in seen:
+                            seen.add(ppid)
+                            all_pids.append(ppid)
+        except Exception:
+            pass
+    return all_pids
+
+def _inspect_pid_for_web_logs(pid: str, active_files: list, seen_paths: set, tomcat_dirs: list, matched_services: list):
+    """Discover Tomcat dirs, Python/Gunicorn/Uvicorn/Nginx open log FDs, CLI log args, and systemd units for one PID."""
+    cmdline_path = f"/proc/{pid}/cmdline"
+    cmd = ""
+    if os.path.exists(cmdline_path):
+        try:
+            with open(cmdline_path, "r", encoding="utf-8", errors="ignore") as f:
+                cmd = f.read().replace('\x00', ' ')
+        except Exception:
+            cmd = ""
+
+    # 1. Tomcat Catalina JVM flags
+    m_base = re.search(r'-Dcatalina\.base=([^\s]+)', cmd)
+    if m_base:
+        log_dir = os.path.join(m_base.group(1), "logs")
+        if os.path.isdir(log_dir):
+            tomcat_dirs.append(os.path.realpath(log_dir))
+    m_home = re.search(r'-Dcatalina\.home=([^\s]+)', cmd)
+    if m_home:
+        log_dir = os.path.join(m_home.group(1), "logs")
+        if os.path.isdir(log_dir):
+            tomcat_dirs.append(os.path.realpath(log_dir))
+
+    # 2. Explicit Python/Gunicorn/Uvicorn/CLI log flags (--access-logfile, --error-logfile, --log-file, --log-config)
+    for m_arg in re.finditer(r'(?:--access-logfile|--error-logfile|--log-?file|--logfile)(?:=|\s+)([^\s]+)', cmd):
+        arg_path = m_arg.group(1).strip().strip('"').strip("'")
+        if arg_path not in ("-", "/dev/null") and os.path.isfile(arg_path):
+            _add_web_file(active_files, seen_paths, arg_path)
+
+    m_cfg = re.search(r'--log-config(?:=|\s+)([^\s]+)', cmd)
+    if m_cfg:
+        cfg_path = m_cfg.group(1).strip().strip('"').strip("'")
+        if os.path.isfile(cfg_path) and os.path.getsize(cfg_path) <= 65536:
+            try:
+                with open(cfg_path, "r", encoding="utf-8", errors="ignore") as cf:
+                    cfg_txt = cf.read()
+                for m_f in re.finditer(r'["\']?(/[^\s"\'\],;]+\.(?:log|out))["\']?', cfg_txt):
+                    if os.path.isfile(m_f.group(1)):
+                        _add_web_file(active_files, seen_paths, m_f.group(1))
+            except Exception:
+                pass
+
+    # 3. Inspect /proc/<pid>/fd for open log/nohup stdout/stderr files
+    fd_dir = f"/proc/{pid}/fd"
+    if os.path.isdir(fd_dir):
+        try:
+            for fd_name in sorted(os.listdir(fd_dir)):
+                try:
+                    link = os.readlink(os.path.join(fd_dir, fd_name))
+                    if _is_candidate_web_log_file(link, is_stdio_fd=(fd_name in ("1", "2"))):
+                        _add_web_file(active_files, seen_paths, link)
+                except Exception:
+                    pass
         except Exception:
             pass
 
-    # 3. Standard Tomcat locations
+    # 4. Inspect <cwd>/logs or <cwd>/log or <cwd>/nohup.out for Python web frameworks
+    cwd_path = f"/proc/{pid}/cwd"
+    if os.path.exists(cwd_path):
+        try:
+            cwd_real = os.path.realpath(cwd_path)
+            if os.path.isdir(cwd_real):
+                nohup_f = os.path.join(cwd_real, "nohup.out")
+                if os.path.isfile(nohup_f):
+                    _add_web_file(active_files, seen_paths, nohup_f, "web_app")
+                for sub in ("logs", "log"):
+                    sub_dir = os.path.join(cwd_real, sub)
+                    if os.path.isdir(sub_dir):
+                        _collect_dir_web_logs(sub_dir, active_files, seen_paths)
+        except Exception:
+            pass
+
+    # 5. Record permanent .service unit (if any) as fallback when zero disk log files exist
+    cg_path = f"/proc/{pid}/cgroup"
+    if os.path.exists(cg_path):
+        try:
+            with open(cg_path, "r", encoding="utf-8", errors="ignore") as cf:
+                cg_txt = cf.read()
+            m_svc = re.search(r'/([A-Za-z0-9_.@-]+\.service)\b', cg_txt)
+            if m_svc and m_svc.group(1) not in matched_services:
+                matched_services.append(m_svc.group(1))
+        except Exception:
+            pass
+
+def _find_nginx_proxy_logs_for_port(target_port: str, active_files: list, seen_paths: set):
+    """If Nginx proxies to localhost/127.0.0.1:<target_port>, include matching Nginx access logs."""
+    if not target_port or not os.path.isdir("/etc/nginx"):
+        return
+    conf_files = glob.glob("/etc/nginx/nginx.conf") + glob.glob("/etc/nginx/conf.d/*.conf") + glob.glob("/etc/nginx/sites-enabled/*")
+    matched_upstream = False
+    custom_access = []
+    port_re = re.compile(rf'(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1?\]):{re.escape(target_port)}\b')
+    for cf in conf_files:
+        if not os.path.isfile(cf):
+            continue
+        try:
+            with open(cf, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+            if port_re.search(txt):
+                matched_upstream = True
+                for m_acc in re.finditer(r'access_log\s+([^\s;]+)', txt):
+                    lp = m_acc.group(1).strip()
+                    if lp != "off" and os.path.isfile(lp):
+                        custom_access.append(lp)
+        except Exception:
+            pass
+    if matched_upstream:
+        for lp in custom_access:
+            _add_web_file(active_files, seen_paths, lp, "tomcat_access")
+        if not custom_access and os.path.isfile("/var/log/nginx/access.log"):
+            _add_web_file(active_files, seen_paths, "/var/log/nginx/access.log", "tomcat_access")
+
+def find_web_log_files(target_port: str = "") -> list:
+    """
+    Universal Web Application log locator across:
+    - Apache Tomcat (access + catalina logs)
+    - Python web apps (Uvicorn, FastAPI, Gunicorn, Flask, Django, Tornado, Waitress — /proc/<pid>/fd, CLI args, nohup.out, journald)
+    - Nginx / Apache reverse proxy access logs
+    Enforces strict port isolation on multi-app servers when target_port is specified.
+    """
+    active_files = []
+    seen_paths = set()
+    tomcat_dirs = []
+    matched_services = []
+    port_str = str(target_port or "").strip()
+
+    # 1. Explicit single log file / directory overrides
+    if CONFIG.get("APP_LOG_PATH") and os.path.isfile(CONFIG["APP_LOG_PATH"]):
+        _add_web_file(active_files, seen_paths, CONFIG["APP_LOG_PATH"])
+    for dir_key in ("WEB_LOG_DIR", "TOMCAT_LOG_DIR"):
+        d_val = CONFIG.get(dir_key, "")
+        if d_val and os.path.isdir(d_val):
+            _collect_dir_web_logs(d_val, active_files, seen_paths)
+
+    # 2. Port-based process inspection (Linux /proc & ss)
+    port_listener_found = False
+    if port_str and sys.platform.startswith("linux"):
+        try:
+            res = subprocess.run(["ss", "-tulpn"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+            port_re = re.compile(rf'(?:[:\]]){re.escape(port_str)}(?:\s|$)')
+            seed_pids = []
+            for line in res.stdout.splitlines():
+                if port_re.search(line):
+                    port_listener_found = True
+                    for pid in re.findall(r'pid=(\d+)', line):
+                        if pid not in seed_pids:
+                            seed_pids.append(pid)
+            for pid in _extract_cmdline_and_pid_tree(seed_pids):
+                _inspect_pid_for_web_logs(pid, active_files, seen_paths, tomcat_dirs, matched_services)
+            _find_nginx_proxy_logs_for_port(port_str, active_files, seen_paths)
+        except Exception:
+            pass
+
+    for td in list(dict.fromkeys(tomcat_dirs)):
+        _collect_dir_web_logs(td, active_files, seen_paths)
+
+    # If TARGET_PORT was explicitly specified and no disk files exist, allow permanent systemd journal fallback
+    if port_str and not active_files and matched_services:
+        for svc in matched_services[:1]:
+            active_files.append({"path": f"journald://{svc}", "source": "web_app", "journal_unit": svc})
+
+    # Enforce strict port scoping: when target_port is given, never mix unrelated Tomcat/Python dirs from other ports
+    if port_str and (port_listener_found or active_files):
+        return active_files
+    if port_str:
+        return active_files
+
+    # 3. Unscoped auto-detect fallback (only when TARGET_PORT is blank)
     standard_paths = [
         "/var/log/tomcat*",
         "/opt/tomcat*/logs",
@@ -201,51 +480,40 @@ def find_tomcat_log_files(target_port: str = "") -> list:
         "/application/*/*tomcat*/logs",
         "/app/*/logs",
         "/app/*/*/logs",
-        "/data/*/logs"
+        "/data/*/logs",
+        "/var/log/nginx",
     ]
+    unique_dirs = []
     for pattern in standard_paths:
         for p in glob.glob(pattern):
             if os.path.isdir(p):
-                candidates.append(os.path.realpath(p))
-
-    # Deduplicate candidate directories
-    unique_dirs = list(dict.fromkeys(candidates))
-
-    # Resolve active log files inside discovered directories
-    active_files = []
+                rp = os.path.realpath(p)
+                if rp not in unique_dirs:
+                    unique_dirs.append(rp)
     for d in unique_dirs:
-        # Access logs: prefer current date / latest modified
-        access_patterns = [
-            os.path.join(d, "localhost_access_log.*.txt"),
-            os.path.join(d, "*access_log*"),
-            os.path.join(d, "access.log")
-        ]
-        found_access = []
-        for pat in access_patterns:
-            for f in glob.glob(pat):
-                if os.path.isfile(f) and not f.endswith(".gz") and not f.endswith(".zip"):
-                    found_access.append(f)
-        found_access.sort(key=lambda x: os.path.getmtime(x) if os.path.exists(x) else 0, reverse=True)
-        for f in found_access[:2]:
-            if not any(af["path"] == f for af in active_files):
-                active_files.append({"path": f, "source": "tomcat_access"})
+        _collect_dir_web_logs(d, active_files, seen_paths)
 
-        # Catalina / application stdout logs
-        cat_patterns = [
-            os.path.join(d, "catalina.out"),
-            os.path.join(d, "catalina.*.log")
-        ]
-        found_cat = []
-        for pat in cat_patterns:
-            for f in glob.glob(pat):
-                if os.path.isfile(f) and not f.endswith(".gz") and not f.endswith(".zip"):
-                    found_cat.append(f)
-        found_cat.sort(key=lambda x: os.path.getmtime(x) if os.path.exists(x) else 0, reverse=True)
-        for f in found_cat[:2]:
-            if not any(af["path"] == f for af in active_files):
-                active_files.append({"path": f, "source": "tomcat_catalina"})
+    # Also inspect running Python web processes when TARGET_PORT is blank and nothing was found yet
+    if not active_files and sys.platform.startswith("linux") and os.path.isdir("/proc"):
+        try:
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                cmd_f = f"/proc/{entry}/cmdline"
+                if not os.path.exists(cmd_f):
+                    continue
+                with open(cmd_f, "r", encoding="utf-8", errors="ignore") as f:
+                    cmd_low = f.read().replace('\x00', ' ').lower()
+                if any(tok in cmd_low for tok in PYTHON_WEB_PROC_TOKENS):
+                    _inspect_pid_for_web_logs(entry, active_files, seen_paths, tomcat_dirs, matched_services)
+        except Exception:
+            pass
 
     return active_files
+
+def find_tomcat_log_files(target_port: str = "") -> list:
+    """Backward-compatible wrapper around find_web_log_files."""
+    return find_web_log_files(target_port)
 
 def find_postgres_log_files(target_port: str = "") -> list:
     """Locates active PostgreSQL log files across running processes, open file descriptors, and filesystem."""
@@ -357,19 +625,27 @@ USER_QUERY_TOKENS = (
 )
 
 def is_noise_tomcat_access_log(raw_line: str) -> bool:
-    """Returns True if the line is purely static asset or routine noise."""
-    if ' 200 ' not in raw_line and ' 304 ' not in raw_line:
-        return False  # Keep all 401, 403, 404, 500, etc.
+    """Returns True if the line is purely static asset or routine noise (supports Tomcat, Nginx, Gunicorn, Uvicorn, Flask)."""
+    m_req = HTTP_ACCESS_CHECK_RE.search(raw_line)
+    if m_req:
+        status_code = m_req.group(3)
+        if status_code not in ("200", "304"):
+            return False
+        method = m_req.group(1).upper()
+        raw_path = m_req.group(2)
+    else:
+        m_tor = TORNADO_ACCESS_CHECK_RE.search(raw_line)
+        if not m_tor:
+            return False
+        status_code = m_tor.group(1)
+        if status_code not in ("200", "304"):
+            return False
+        method = m_tor.group(2).upper()
+        raw_path = m_tor.group(3)
 
-    m_req = re.search(r'"([A-Z]+)\s+([^"\s]+)\s+HTTP/[0-9\.]+"', raw_line)
-    if not m_req:
-        return False
-
-    method = m_req.group(1).upper()
     if method not in ("GET", "HEAD", "OPTIONS"):
         return False
 
-    raw_path = m_req.group(2)
     path_lower = urllib.parse.unquote(raw_path).lower()
 
     if any(atk in path_lower for atk in ATTACK_PATH_TOKENS):
@@ -386,9 +662,18 @@ def is_noise_tomcat_access_log(raw_line: str) -> bool:
     return False
 
 def is_routine_access_line(raw_line: str) -> bool:
-    """Returns True if line is a standard 2xx/3xx GET/HEAD with no attacks or errors (candidate for aggregation)."""
-    if ' 200 ' not in raw_line and ' 304 ' not in raw_line and ' 204 ' not in raw_line:
-        return False
+    """Returns True if line is a standard 2xx/3xx HTTP request with no attacks or errors (candidate for aggregation)."""
+    m_req = HTTP_ACCESS_CHECK_RE.search(raw_line)
+    if m_req:
+        if m_req.group(3) not in ("200", "304", "204"):
+            return False
+    else:
+        m_tor = TORNADO_ACCESS_CHECK_RE.search(raw_line)
+        if m_tor:
+            if m_tor.group(1) not in ("200", "304", "204"):
+                return False
+        elif ' 200 ' not in raw_line and ' 304 ' not in raw_line and ' 204 ' not in raw_line:
+            return False
     p_lower = raw_line.lower()
     if any(k in p_lower for k in ATTACK_PATH_TOKENS):
         return False
@@ -459,6 +744,66 @@ class LogFileTailer:
         if self.file_obj and not self.file_obj.closed:
             try: self.file_obj.close()
             except Exception: pass
+
+class JournaldTailer:
+    """Tails live logs for a systemd .service unit when no disk log file exists."""
+
+    def __init__(self, unit_name: str, source_type: str):
+        self.filepath = f"journald://{unit_name}"
+        self.unit_name = unit_name
+        self.source_type = source_type
+        self._lines = deque(maxlen=2000)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._proc = None
+        self._start()
+
+    def _start(self):
+        try:
+            self._proc = subprocess.Popen(
+                ["journalctl", "-u", self.unit_name, "-f", "-n", "0", "-o", "cat"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                universal_newlines=True,
+                errors="replace"
+            )
+            t = threading.Thread(target=self._reader_loop, daemon=True)
+            t.start()
+        except Exception as e:
+            print(f"[WARN] Unable to attach journalctl to {self.unit_name}: {e}")
+
+    def _reader_loop(self):
+        try:
+            while not self._stop.is_set() and self._proc and self._proc.stdout:
+                line = self._proc.stdout.readline()
+                if not line:
+                    if self._proc.poll() is not None:
+                        break
+                    time.sleep(0.2)
+                    continue
+                s = line.strip()
+                if s:
+                    with self._lock:
+                        self._lines.append(s)
+        except Exception:
+            pass
+
+    def read_new_lines(self) -> list:
+        with self._lock:
+            if not self._lines:
+                return []
+            out = list(self._lines)
+            self._lines.clear()
+            return out
+
+    def close(self):
+        self._stop.set()
+        if self._proc:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+            self._proc = None
 
 # ── AUTO-UPDATE ENGINE ────────────────────────────────────────────────────────
 
@@ -592,7 +937,7 @@ def run_collector():
                 last_discover = now
                 discovered = []
                 if CONFIG["COMPONENT_ROLE"] == "web":
-                    discovered = find_tomcat_log_files(CONFIG["TARGET_PORT"])
+                    discovered = find_web_log_files(CONFIG["TARGET_PORT"])
                 elif CONFIG["COMPONENT_ROLE"] == "database":
                     discovered = find_postgres_log_files(CONFIG["TARGET_PORT"])
 
@@ -600,7 +945,10 @@ def run_collector():
                     fpath = item["path"]
                     if fpath not in tailers:
                         print(f"[{datetime.now().strftime('%H:%M:%S')}] [DISCOVER] Monitoring log file: {fpath} ({item['source']})")
-                        tailers[fpath] = LogFileTailer(fpath, item["source"])
+                        if item.get("journal_unit"):
+                            tailers[fpath] = JournaldTailer(item["journal_unit"], item["source"])
+                        else:
+                            tailers[fpath] = LogFileTailer(fpath, item["source"])
 
             # 2. Read new lines from all log tailers
             for fpath, tailer in list(tailers.items()):
@@ -633,12 +981,50 @@ def run_collector():
                         
                         # Requirement 2: Aggregate routine 2xx/3xx HTTP access lines
                         if CONFIG["AGGREGATE_ROUTINE_ACCESS"] and is_routine_access_line(line):
-                            m_p = re.search(r'"[A-Z]+\s+([^"\s]+)\s+HTTP/[0-9\.]+"\s+(\d+)', line)
+                            m_p = HTTP_ACCESS_CHECK_RE.search(line)
                             if m_p:
-                                p_clean = m_p.group(1).split("?")[0][:60]
-                                s_code = m_p.group(2)
+                                p_clean = m_p.group(2).split("?")[0][:60]
+                                s_code = m_p.group(3)
                                 agg_key = (tailer.source_type, p_clean, s_code)
                                 routine_aggregates[agg_key] = routine_aggregates.get(agg_key, 0) + 1
+                                continue
+
+                    # Generic Web / Python App Log Filtering (Uvicorn, FastAPI, Gunicorn, Flask, Django, nohup.out)
+                    elif tailer.source_type == "web_app":
+                        m_http = HTTP_ACCESS_CHECK_RE.search(line) or TORNADO_ACCESS_CHECK_RE.search(line)
+                        if m_http:
+                            if is_noise_tomcat_access_log(line):
+                                continue
+                            if CONFIG["AGGREGATE_ROUTINE_ACCESS"] and is_routine_access_line(line):
+                                if HTTP_ACCESS_CHECK_RE.search(line):
+                                    p_clean = m_http.group(2).split("?")[0][:60]
+                                    s_code = m_http.group(3)
+                                else:
+                                    p_clean = m_http.group(3).split("?")[0][:60]
+                                    s_code = m_http.group(1)
+                                agg_key = (tailer.source_type, p_clean, s_code)
+                                routine_aggregates[agg_key] = routine_aggregates.get(agg_key, 0) + 1
+                                continue
+                        else:
+                            line_l = line.lower()
+                            if any(k in line_l for k in (
+                                "started server process", "waiting for application startup",
+                                "application startup complete", "uvicorn running on",
+                                "finished server process", "shutting down",
+                                "booting worker with pid", "listening at:", "using worker:",
+                                "debugger is active", "debugger pin:"
+                            )) and not any(err_k in line_l for err_k in ("error", "exception", "critical", "fatal", "traceback")):
+                                continue
+                            is_py_security = any(k in line_l for k in (
+                                "auth_failure", "privilege_violation", "unauthorized", "forbidden",
+                                "denied", "failed login", "invalid password", "bad credentials",
+                                "login failed", "authentication failed", "attack", "exploit", "sqli",
+                                "xss", "jndi", "login", "logged in", "session created",
+                                "memoryerror", "recursionerror", "psycopg2", "asyncpg", "sqlalchemy",
+                                "pymysql", "sqlite3.operationalerror", "syntax error", "traceback",
+                                "error", "exception", "critical", "fatal", " 401 ", " 403 ", " 500 "
+                            ))
+                            if not is_py_security:
                                 continue
 
                     # Tomcat Catalina Log Filtering
@@ -663,7 +1049,7 @@ def run_collector():
                     buffered_events.append({
                         "source": tailer.source_type,
                         "file": fpath,
-                        "line": line,
+                        "line": redact_edge_secrets(line),
                         "captured_at": datetime.now(timezone.utc).isoformat()
                     })
 
