@@ -134,26 +134,26 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
 
             -- 1. Active open CRITICAL website incident (MUST APPEAR)
             INSERT INTO app_incidents (id, application_id, title, client_ip, user_name, severity, status, events_count, stages_count, mitre_tactics, first_event_at, last_event_at)
-                VALUES (101, 9, 'Successful SQL Injection Data Extraction (HTTP 200)', '157.50.206.39', 'attacker', 'critical', 'Open', 3, 1, '["Initial Access"]', '2026-12-03T10:00:00Z', '2026-12-03T10:05:00Z');
+                VALUES (101, 9, 'Successful SQL Injection Data Extraction (HTTP 200)', '157.50.206.39', 'attacker', 'critical', 'Open', 3, 1, '["Initial Access"]', datetime('now', '-10 minutes'), datetime('now', '-5 minutes'));
             INSERT INTO app_events (id, application_id, client_ip, event_type, url_path, node, status_code, severity, status, event_time)
-                VALUES (501, 9, '157.50.206.39', 'SQL_INJECTION', '/login?id=1 UNION SELECT 1--', 'JVVNL-1', 200, 'critical', 'open', '2026-12-03T10:05:00Z');
+                VALUES (501, 9, '157.50.206.39', 'SQL_INJECTION', '/login?id=1 UNION SELECT 1--', 'JVVNL-1', 200, 'critical', 'open', datetime('now', '-5 minutes'));
 
             -- 2. Closed CRITICAL & Open MEDIUM website incidents (MUST NOT APPEAR)
             INSERT INTO app_incidents (id, application_id, title, client_ip, severity, status, events_count, first_event_at, last_event_at)
-                VALUES (102, 9, 'Closed Critical SQLi', '202.83.19.201', 'critical', 'Closed', 1, '2026-12-03T09:00:00Z', '2026-12-03T09:00:00Z'),
-                       (103, 9, 'Open Medium XSS', '202.83.19.201', 'medium', 'Open', 1, '2026-12-03T10:01:00Z', '2026-12-03T10:01:00Z');
+                VALUES (102, 9, 'Closed Critical SQLi', '202.83.19.201', 'critical', 'Closed', 1, datetime('now', '-60 minutes'), datetime('now', '-60 minutes')),
+                       (103, 9, 'Open Medium XSS', '202.83.19.201', 'medium', 'Open', 1, datetime('now', '-9 minutes'), datetime('now', '-9 minutes'));
 
             -- 3. Active open CRITICAL server incident + duplicate linked alert (incident appears once, duplicate alert skipped)
             INSERT INTO incidents (id, server_id, title, severity, description, status, occurrences, last_seen)
-                VALUES (201, 11, 'Unauthorized Root Escalation', 'critical', 'SSH root escalation from 122.176.10.5', 'open', 4, '2026-12-03T10:04:00Z'),
-                       (202, 11, 'Resolved Old Incident', 'critical', 'Resolved', 'closed', 1, '2026-12-03T08:00:00Z');
+                VALUES (201, 11, 'Unauthorized Root Escalation', 'critical', 'SSH root escalation from 122.176.10.5', 'open', 4, datetime('now', '-6 minutes')),
+                       (202, 11, 'Resolved Old Incident', 'critical', 'Resolved', 'closed', 1, datetime('now', '-120 minutes'));
             INSERT INTO alerts (id, server_id, case_id, alert_type, severity, title, message, status, is_resolved, created_at)
-                VALUES (301, 11, 201, 'SUDO_ESCALATION', 'critical', 'Linked Duplicate Alert', 'dup', 'open', 0, '2026-12-03T10:04:00Z'),
-                       (306, 11, NULL, 'SUDO_ESCALATION', 'critical', 'Unauthorized Root Escalation', 'SSH root escalation from 122.176.10.5', 'open', 0, '2026-12-03T10:04:00Z'),
-                       (302, 11, NULL, 'AUDIT_DELETE', 'critical', 'Critical Audit File Deletion', 'rm -rf triggered on node', 'open', 0, '2026-12-03T10:03:00Z'),
-                       (303, 11, NULL, 'INFO_CHECK', 'warning', 'Warning Alert', 'should be excluded', 'open', 0, '2026-12-03T10:02:00Z'),
-                       (304, 11, NULL, 'RESOLVED_CRIT', 'critical', 'Resolved Critical Alert', 'should be excluded', 'open', 1, '2026-12-03T10:01:00Z'),
-                       (305, 12, NULL, 'UNASSIGNED_CRIT', 'critical', 'Other Project Alert', 'only visible in project 1', 'open', 0, '2026-12-03T10:06:00Z');
+                VALUES (301, 11, 201, 'SUDO_ESCALATION', 'critical', 'Linked Duplicate Alert', 'dup', 'open', 0, datetime('now', '-6 minutes')),
+                       (306, 11, NULL, 'SUDO_ESCALATION', 'critical', 'Unauthorized Root Escalation', 'SSH root escalation from 122.176.10.5', 'open', 0, datetime('now', '-6 minutes')),
+                       (302, 11, NULL, 'AUDIT_DELETE', 'critical', 'Critical Audit File Deletion', 'rm -rf triggered on node', 'open', 0, datetime('now', '-7 minutes')),
+                       (303, 11, NULL, 'INFO_CHECK', 'warning', 'Warning Alert', 'should be excluded', 'open', 0, datetime('now', '-8 minutes')),
+                       (304, 11, NULL, 'RESOLVED_CRIT', 'critical', 'Resolved Critical Alert', 'should be excluded', 'open', 1, datetime('now', '-9 minutes')),
+                       (305, 12, NULL, 'UNASSIGNED_CRIT', 'critical', 'Other Project Alert', 'only visible in project 1', 'open', 0, datetime('now', '-4 minutes'));
         """)
         c.commit()
         c.close()
