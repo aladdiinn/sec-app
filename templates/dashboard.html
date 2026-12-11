@@ -1253,10 +1253,14 @@ function applyCounts(counts) {
 }
 
 // ── INSTANT ZERO-MILLISECOND RESTORE FROM LOCAL CACHE (STALE-WHILE-REVALIDATE) ──
+const _dashScope = (typeof PROJECT_ID !== 'undefined' && PROJECT_ID !== null) ? `p_${PROJECT_ID}` : 'all';
+const _dashCountsKey = `soc_dash_counts_${_dashScope}`;
+const _dashServersKey = `soc_dash_servers_${_dashScope}`;
+const _dashAppsKey = `soc_dash_apps_${_dashScope}`;
 try {
-    const cCounts = JSON.parse(localStorage.getItem('soc_dash_counts') || 'null');
-    const cServers = JSON.parse(localStorage.getItem('soc_dash_servers') || 'null');
-    const cApps = JSON.parse(localStorage.getItem('soc_dash_apps') || 'null');
+    const cCounts = JSON.parse(localStorage.getItem(_dashCountsKey) || 'null');
+    const cServers = JSON.parse(localStorage.getItem(_dashServersKey) || 'null');
+    const cApps = JSON.parse(localStorage.getItem(_dashAppsKey) || 'null');
     if (cCounts) applyCounts(cCounts);
     if (cServers && Array.isArray(cServers) && cServers.length > 0) globalServersList = cServers;
     if (cApps && Array.isArray(cApps) && cApps.length > 0) globalAppsList = cApps;
@@ -1268,29 +1272,32 @@ try {
 async function loadDashboardData() {
     if (_isDashboardLoading) return;
     _isDashboardLoading = true;
+    const pidQuery = (typeof PROJECT_ID !== 'undefined' && PROJECT_ID !== null)
+        ? `?project_id=${encodeURIComponent(PROJECT_ID)}`
+        : '';
     try {
         // Parallel non-blocking fetches — update UI immediately as each endpoint resolves
-        const countsPromise = apiFetch('/api/dashboard/counts', { timeout: 8000 }).then(counts => {
+        const countsPromise = apiFetch(`/api/dashboard/counts${pidQuery}`, { timeout: 8000 }).then(counts => {
             if (counts) {
                 applyCounts(counts);
-                try { localStorage.setItem('soc_dash_counts', JSON.stringify(counts)); } catch(e){}
+                try { localStorage.setItem(_dashCountsKey, JSON.stringify(counts)); } catch(e){}
             }
         }).catch(err => console.debug('counts fetch err', err));
 
-        const serversPromise = apiFetch('/api/servers', { timeout: 8000 }).then(sVal => {
+        const serversPromise = apiFetch(`/api/servers${pidQuery}`, { timeout: 8000 }).then(sVal => {
             if (sVal) {
                 window._dashServersLoaded = true;
                 globalServersList = Array.isArray(sVal) ? sVal : (sVal.servers || []);
-                try { localStorage.setItem('soc_dash_servers', JSON.stringify(globalServersList)); } catch(e){}
+                try { localStorage.setItem(_dashServersKey, JSON.stringify(globalServersList)); } catch(e){}
                 renderServicesGrid();
             }
         }).catch(err => console.debug('servers fetch err', err));
 
-        const appsPromise = apiFetch('/api/apps', { timeout: 8000 }).then(aVal => {
+        const appsPromise = apiFetch(`/api/apps${pidQuery}`, { timeout: 8000 }).then(aVal => {
             if (aVal) {
                 window._dashAppsLoaded = true;
                 globalAppsList = Array.isArray(aVal) ? aVal : [];
-                try { localStorage.setItem('soc_dash_apps', JSON.stringify(globalAppsList)); } catch(e){}
+                try { localStorage.setItem(_dashAppsKey, JSON.stringify(globalAppsList)); } catch(e){}
                 renderServicesGrid();
             }
         }).catch(err => console.debug('apps fetch err', err));

@@ -67,9 +67,12 @@ async function loadApplications() {
     const grid = document.getElementById('apps-grid');
     if (!grid) return;
     const filter = document.getElementById('app-status-filter')?.value || 'all';
+    const pidParam = (typeof PROJECT_ID !== 'undefined' && PROJECT_ID !== null)
+        ? `&project_id=${encodeURIComponent(PROJECT_ID)}`
+        : '';
 
     try {
-        const res = await fetch(`/api/apps?status=${encodeURIComponent(filter)}`);
+        const res = await fetch(`/api/apps?status=${encodeURIComponent(filter)}${pidParam}`);
         if (res.ok) {
             const data = await res.json();
             currentApplications = Array.isArray(data) ? data : (data.applications || []);

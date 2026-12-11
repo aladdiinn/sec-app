@@ -748,8 +748,13 @@ function formatLocal(dateStr) {
         }
         _isServersLoading = true;
         const status = document.getElementById('filter-status').value;
-        let url = `/api/servers`;
-        if (status) url += `?status=${status}`;
+        const params = new URLSearchParams();
+        if (status) params.set('status', status);
+        if (typeof PROJECT_ID !== 'undefined' && PROJECT_ID !== null) {
+            params.set('project_id', PROJECT_ID);
+        }
+        const qs = params.toString();
+        const url = qs ? `/api/servers?${qs}` : `/api/servers`;
 
         try {
             let data = await apiFetch(url);

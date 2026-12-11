@@ -1,8 +1,9 @@
+import asyncio
 import os
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from starlette.requests import Request
 
 os.environ["TESTING"] = "1"
@@ -159,6 +160,149 @@ class TestProjectViewAndUserTable(unittest.TestCase):
             um_src = f.read()
         self.assertIn("USER / USERNAME / EMAIL", um_src)
         self.assertIn("@${safeUsername}", um_src)
+
+    def test_apps_strict_project_isolation_in_project_mode(self):
+        admin_user = {"id": 1, "username": "admin", "role": "superuser", "is_admin": True}
+        sample_apps = [
+            {"id": 10, "name": "BESCOM-HES WEB", "project_id": 1, "status": "UP"},
+            {"id": 20, "name": "BESCOM-MDM-WEB", "project_id": 2, "status": "UP"},
+            {"id": 30, "name": "JVVNL-NCMS", "project_id": 3, "status": "TROUBLE"},
+        ]
+        seen_calls = []
+
+        def _fake_get_apps(project_id=None, status_filter=None):
+            seen_calls.append((project_id, status_filter))
+            if project_id is None:
+                return list(sample_apps)
+            allowed = {project_id} if isinstance(project_id, int) else set(project_id)
+            return [a for a in sample_apps if a["project_id"] in allowed]
+
+        app_module._apps_cache.clear()
+        try:
+            # 1. Admin in Project Mode requesting /api/apps?status=all gets ONLY project 2 apps
+            req_pm = _make_request("/api/apps", "GET", session={"user_id": 1, "project_id": 2}, query_string=b"status=all")
+            with patch.object(app_module, "get_session_user", return_value=admin_user), \
+                 patch.object(app_module, "is_admin_user", return_value=True), \
+                 patch.object(db, "get_applications", side_effect=_fake_get_apps):
+                res_pm = asyncio.run(app_module.api_get_apps(req_pm, status="all"))
+            self.assertEqual([a["name"] for a in res_pm], ["BESCOM-MDM-WEB"])
+            self.assertEqual(seen_calls[-1], (2, "all"))
+
+            # 2. Explicit ?all=true still bypasses project scope for admins (projects overview)
+            req_all = _make_request("/api/apps", "GET", session={"user_id": 1, "project_id": 2}, query_string=b"all=true&status=all")
+            with patch.object(app_module, "get_session_user", return_value=admin_user), \
+                 patch.object(app_module, "is_admin_user", return_value=True), \
+                 patch.object(db, "get_applications", side_effect=_fake_get_apps):
+                res_all = asyncio.run(app_module.api_get_apps(req_all, status="all"))
+            self.assertEqual(len(res_all), 3)
+            self.assertEqual(seen_calls[-1], (None, "all"))
+
+            # 3. status=all_including_pending still returns all for admins
+            req_pend = _make_request("/api/apps", "GET", session={"user_id": 1, "project_id": 2}, query_string=b"status=all_including_pending")
+            with patch.object(app_module, "get_session_user", return_value=admin_user), \
+                 patch.object(app_module, "is_admin_user", return_value=True), \
+                 patch.object(db, "get_applications", side_effect=_fake_get_apps):
+                res_pend = asyncio.run(app_module.api_get_apps(req_pend, status="all_including_pending"))
+            self.assertEqual(len(res_pend), 3)
+            self.assertEqual(seen_calls[-1], (None, "all_including_pending"))
+
+            # 4. Switching / exiting projects invalidates _apps_cache
+            self.assertTrue(len(app_module._apps_cache) > 0)
+            req_exit = _make_request("/api/projects/exit", "POST", session={"user_id": 1, "project_id": 2})
+            with patch.object(db, "log_audit"):
+                _run_async(app_module.api_exit_project(req_exit))
+            self.assertEqual(len(app_module._apps_cache), 0)
+        finally:
+            app_module._apps_cache.clear()
+
+    def test_servers_and_counts_strict_project_isolation(self):
+        sample_servers = [
+            {"id": 1, "name": "mdm-web", "project_id": 2, "status": "online", "is_maintenance": False},
+            {"id": 2, "name": "mdm-db", "project_id": 2, "status": "offline", "is_maintenance": False},
+            {"id": 3, "name": "mdm-maint", "project_id": 2, "status": "online", "is_maintenance": True},
+        ]
+        app_module._servers_cache.clear()
+        try:
+            req = _make_request("/api/servers", "GET", session={"user_id": 1, "project_id": 2})
+            with patch.object(app_module, "get_effective_project_id", return_value=2), \
+                 patch.object(db, "get_servers", return_value=list(sample_servers)) as mock_get_servers, \
+                 patch.object(db, "get_server_counts", return_value={"total": 3, "secure": 1, "warning": 1, "critical": 1}) as mock_counts:
+                res = app_module.api_get_servers(req)
+            mock_get_servers.assert_called_once_with(project_id=2)
+            mock_counts.assert_called_once_with(project_id=2)
+            self.assertEqual(len(res["servers"]), 3)
+            self.assertEqual(res["counts"]["total"], 3)
+
+            with patch.object(app_module, "get_effective_project_id", return_value=2), \
+                 patch.object(db, "get_servers", return_value=list(sample_servers)), \
+                 patch.object(db, "get_server_counts", return_value={"total": 3, "secure": 1, "warning": 1, "critical": 1}):
+                res_off = app_module.api_get_servers(req, status="offline")
+                res_on = app_module.api_get_servers(req, status="online")
+                res_maint = app_module.api_get_servers(req, status="maintenance")
+            self.assertEqual([s["name"] for s in res_off["servers"]], ["mdm-db"])
+            self.assertEqual([s["name"] for s in res_on["servers"]], ["mdm-web"])
+            self.assertEqual([s["name"] for s in res_maint["servers"]], ["mdm-maint"])
+        finally:
+            app_module._servers_cache.clear()
+
+        # Verify db.get_server_counts(project_id=2) applies project filter SQL
+        executed = []
+        fake_cur = MagicMock()
+        fake_cur.fetchone.side_effect = [{"total": 3}, {"critical": 1}, {"warning": 1}]
+        fake_cur.execute.side_effect = lambda sql, params=None: executed.append((sql, params))
+        fake_conn = MagicMock()
+        fake_conn.cursor.return_value.__enter__.return_value = fake_cur
+        with patch.object(db, "get_db_connection", return_value=fake_conn), \
+             patch.object(db, "is_unassigned_project", return_value=False):
+            counts = db.get_server_counts(project_id=2)
+        self.assertEqual(counts, {"total": 3, "secure": 1, "warning": 1, "critical": 1})
+        self.assertEqual(len(executed), 3)
+        for sql, params in executed:
+            self.assertIn("project_id = %s", sql)
+            self.assertEqual(params, [2])
+
+        # Verify db.get_dashboard_counts(project_id=2) scopes application_components and skips legacy_apps fallback
+        dash_executed = []
+        dash_cur = MagicMock()
+        dash_cur.execute.side_effect = lambda sql, params=None: dash_executed.append((sql, params))
+        dash_cur.fetchone.side_effect = [
+            {"total_servers": 4, "down_servers": 1, "maint_servers": 0, "total_db": 1, "legacy_apps": 2},
+            {"cnt": 1},
+            {"cnt": 1},
+            {"cnt": 0},
+            {"total_alerts": 5, "unresolved_alerts": 2},
+        ]
+        dash_cur.fetchall.return_value = []
+        dash_conn = MagicMock()
+        dash_conn.cursor.return_value.__enter__.return_value = dash_cur
+        with patch.object(db, "get_db_connection", return_value=dash_conn), \
+             patch.object(db, "is_unassigned_project", return_value=False):
+            dash_counts = db.get_dashboard_counts(project_id=2)
+        self.assertEqual(dash_counts["total_apps"], 0)
+        self.assertTrue(any("JOIN applications a ON a.id = ac.application_id" in sql and "a.project_id = %s" in sql for sql, _ in dash_executed))
+        self.assertTrue(any("FROM applications WHERE status != 'PENDING_APPROVAL' AND project_id = %s" in sql for sql, _ in dash_executed))
+
+    def test_templates_scope_dash_cache_and_pass_project_id(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "templates", "dashboard.html"), "r", encoding="utf-8") as f:
+            dash_src = f.read()
+        self.assertIn("const _dashScope = (typeof PROJECT_ID !== 'undefined' && PROJECT_ID !== null) ? `p_${PROJECT_ID}` : 'all';", dash_src)
+        self.assertIn("soc_dash_counts_${_dashScope}", dash_src)
+        self.assertIn("soc_dash_servers_${_dashScope}", dash_src)
+        self.assertIn("soc_dash_apps_${_dashScope}", dash_src)
+        self.assertIn("`/api/dashboard/counts${pidQuery}`", dash_src)
+        self.assertIn("`/api/servers${pidQuery}`", dash_src)
+        self.assertIn("`/api/apps${pidQuery}`", dash_src)
+
+        with open(os.path.join(root, "templates", "apps.html"), "r", encoding="utf-8") as f:
+            apps_src = f.read()
+        self.assertIn("`&project_id=${encodeURIComponent(PROJECT_ID)}`", apps_src)
+        self.assertIn("/api/apps?status=${encodeURIComponent(filter)}${pidParam}", apps_src)
+
+        with open(os.path.join(root, "templates", "servers.html"), "r", encoding="utf-8") as f:
+            srv_src = f.read()
+        self.assertIn("params.set('project_id', PROJECT_ID);", srv_src)
+        self.assertIn("const url = qs ? `/api/servers?${qs}` : `/api/servers`;", srv_src)
 
 
 if __name__ == "__main__":

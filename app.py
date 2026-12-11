@@ -2614,17 +2614,31 @@ def vulnerabilities_page(request: Request):
 
 _servers_cache = {}
 
+def _matches_server_status(srv: dict, status_filter: str) -> bool:
+    st = (srv.get("status") or "").lower()
+    is_maint = bool(srv.get("is_maintenance")) or st in ("maintenance", "isolated")
+    if status_filter == "maintenance":
+        return is_maint
+    if status_filter == "offline":
+        return (not is_maint) and st in ("offline", "down")
+    if status_filter == "online":
+        return (not is_maint) and st not in ("offline", "down")
+    return st == status_filter
+
 @app.get("/api/servers")
-def api_get_servers(request: Request):
+def api_get_servers(request: Request, status: Optional[str] = None):
     pid = get_effective_project_id(request)
+    status_norm = (status or "").strip().lower()
     now = time.time()
-    cache_key = str(pid)
+    cache_key = (str(pid), status_norm)
     entry = _servers_cache.get(cache_key)
     if entry and (now - entry[0] < 3.0):
         return entry[1]
 
     servers = db.get_servers(project_id=pid)
-    counts = db.get_server_counts()
+    if status_norm and status_norm != "all":
+        servers = [s for s in servers if _matches_server_status(s, status_norm)]
+    counts = db.get_server_counts(project_id=pid)
     res = {"servers": servers, "counts": counts}
     _servers_cache[cache_key] = (now, res)
     return res
@@ -8218,6 +8232,8 @@ async def api_select_project(project_id: int, request: Request):
     pname = project.get("name") if project else f"Project #{project_id}"
     uname = request.session.get('username', 'system') if hasattr(request, 'session') else 'system'
     db.log_audit(uname, 'SELECT_PROJECT', 'project', project_id, f"Switched session to project '{pname}'")
+    _apps_cache.clear()
+    _invalidate_dash_caches()
     return {"ok": True, "redirect": "/assets", "project_id": project_id, "project_name": pname}
 
 @app.post("/api/projects/exit")
@@ -8226,6 +8242,8 @@ async def api_exit_project(request: Request):
     uname = request.session.get('username', 'system') if hasattr(request, 'session') else 'system'
     if old_pid:
         db.log_audit(uname, 'EXIT_PROJECT', 'project', old_pid, "Exited project view mode to main dashboard")
+    _apps_cache.clear()
+    _invalidate_dash_caches()
     return {"ok": True, "redirect": "/dashboard"}
 
 @app.get("/api/projects")
@@ -13003,6 +13021,10 @@ _dashboard_counts_cache = {}
 def _invalidate_dash_caches():
     _servers_cache.clear()
     _dashboard_counts_cache.clear()
+    try:
+        _apps_cache.clear()
+    except NameError:
+        pass
 
 @app.get("/api/dashboard/counts")
 def api_dashboard_counts_new(request: Request):
@@ -14516,7 +14538,7 @@ def _get_apps_sync(request: Request, status: Optional[str] = None):
     user = get_session_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
-    if is_admin_user(request) and (request.query_params.get("all") == "true" or status in ("all_including_pending", "all")):
+    if is_admin_user(request) and (request.query_params.get("all") == "true" or status == "all_including_pending"):
         pid = None
     else:
         pid = get_effective_project_id(request)

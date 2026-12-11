@@ -4316,30 +4316,32 @@ def save_agent_data(server_id: int, data: dict):
     finally:
         conn.close()
 
-def get_server_counts():
+def get_server_counts(project_id=None):
     """Return counts dict: {"total": N, "secure": N, "warning": N, "critical": N}."""
     conn = get_db_connection()
     counts = {"total": 0, "secure": 0, "warning": 0, "critical": 0}
     if not conn:
         return counts
     try:
+        pid_clause, pid_params = _build_pid_filter("project_id", project_id)
+        where_clause = ("WHERE " + pid_clause[5:]) if pid_clause else ""
         with conn.cursor() as cur:
             try:
-                cur.execute("SELECT COUNT(*) as total FROM servers;")
+                cur.execute(f"SELECT COUNT(*) as total FROM servers {where_clause};", pid_params)
                 row = cur.fetchone()
                 counts["total"] = row.get("total", 0) if isinstance(row, dict) else (row[0] if row else 0)
             except Exception:
                 counts["total"] = 0
 
             try:
-                cur.execute("SELECT COUNT(*) as critical FROM servers WHERE severity = 'critical';")
+                cur.execute(f"SELECT COUNT(*) as critical FROM servers WHERE severity = 'critical'{pid_clause};", pid_params)
                 row = cur.fetchone()
                 counts["critical"] = row.get("critical", 0) if isinstance(row, dict) else (row[0] if row else 0)
             except Exception:
                 counts["critical"] = 0
 
             try:
-                cur.execute("SELECT COUNT(*) as warning FROM servers WHERE severity = 'warning';")
+                cur.execute(f"SELECT COUNT(*) as warning FROM servers WHERE severity = 'warning'{pid_clause};", pid_params)
                 row = cur.fetchone()
                 counts["warning"] = row.get("warning", 0) if isinstance(row, dict) else (row[0] if row else 0)
             except Exception:
@@ -8576,24 +8578,23 @@ def get_dashboard_counts(project_id=None):
             up_apps = 0
 
             try:
-                cur.execute("SELECT COUNT(*) as cnt FROM application_components WHERE enabled = TRUE;")
+                if project_id is not None:
+                    comp_clause, comp_params = _build_pid_filter("a.project_id", project_id)
+                    cur.execute(f"""
+                        SELECT COUNT(*) as cnt
+                        FROM application_components ac
+                        JOIN applications a ON a.id = ac.application_id
+                        WHERE ac.enabled = TRUE AND COALESCE(a.status, '') != 'PENDING_APPROVAL'{comp_clause};
+                    """, comp_params)
+                else:
+                    cur.execute("SELECT COUNT(*) as cnt FROM application_components WHERE enabled = TRUE;")
                 total_app_nodes = (cur.fetchone() or {}).get("cnt", 0)
             except Exception: pass
 
             try:
                 # Fast direct aggregation on applications table (< 0.5ms, zero scans on app_events)
-                sql_app_where = "WHERE status != 'PENDING_APPROVAL'"
-                app_params = []
-                if project_id is not None:
-                    if isinstance(project_id, list):
-                        if project_id:
-                            sql_app_where += " AND project_id = ANY(%s)"
-                            app_params.append(project_id)
-                        else:
-                            sql_app_where += " AND 1=0"
-                    else:
-                        sql_app_where += " AND project_id = %s"
-                        app_params.append(int(project_id))
+                app_clause, app_params = _build_pid_filter("project_id", project_id)
+                sql_app_where = f"WHERE status != 'PENDING_APPROVAL'{app_clause}"
 
                 cur.execute(f"SELECT status, COUNT(*) as cnt FROM applications {sql_app_where} GROUP BY status;", app_params)
                 app_rows = cur.fetchall() or []
@@ -8614,7 +8615,7 @@ def get_dashboard_counts(project_id=None):
             except Exception as e:
                 logger.error(f"Error querying app status counts: {e}")
 
-            if total_apps == 0:
+            if total_apps == 0 and project_id is None:
                 total_apps = legacy_apps
 
             cur.execute(f"""
