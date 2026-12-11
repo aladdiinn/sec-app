@@ -243,21 +243,71 @@ def scan_fim_changes():
 
     return fim_commands
 
+def _acquire_worker_advisory_lock(lock_id: int, worker_name: str):
+    """Acquire a non-blocking PostgreSQL session advisory lock for single-leader worker coordination."""
+    import database as _db
+    lock_conn = _db.get_db_connection()
+    if not lock_conn:
+        logger.warning(f"[{worker_name}] Could not obtain DB connection for advisory lock {lock_id}.")
+        return None
+    try:
+        cur = lock_conn.cursor()
+        try:
+            is_sqlite = (
+                _db._is_sqlite_cursor(cur)
+                if hasattr(_db, "_is_sqlite_cursor")
+                else ("sqlite" in type(getattr(cur, "cursor", cur)).__module__.lower())
+            )
+            if not is_sqlite:
+                cur.execute("SELECT pg_try_advisory_lock(%s);", (int(lock_id),))
+                row = cur.fetchone()
+                acquired = (
+                    bool(_db._row_first_val(row, False))
+                    if hasattr(_db, "_row_first_val")
+                    else bool((list(row.values())[0] if isinstance(row, dict) else row[0]) if row else False)
+                )
+                if not acquired:
+                    lock_conn.close()
+                    return None
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+        return lock_conn
+    except Exception as ex_lock:
+        logger.warning(f"[{worker_name}] Advisory lock {lock_id} acquisition error: {ex_lock}")
+        try:
+            lock_conn.close()
+        except Exception:
+            pass
+        return None
+
+
+def _ensure_worker_advisory_lock(lock_conn, lock_id: int, worker_name: str):
+    """Verify session advisory lock connection is still open, re-acquiring cleanly if DB restarted."""
+    if lock_conn is not None:
+        raw_c = getattr(lock_conn, "_conn", lock_conn)
+        closed_val = getattr(raw_c, "closed", 0)
+        is_closed = bool(getattr(lock_conn, "_closed", False)) or (isinstance(closed_val, int) and closed_val != 0)
+        if not is_closed:
+            try:
+                with lock_conn.cursor() as cur:
+                    cur.execute("SELECT 1;")
+                    cur.fetchone()
+                return lock_conn
+            except Exception:
+                try:
+                    lock_conn.close()
+                except Exception:
+                    pass
+    return _acquire_worker_advisory_lock(lock_id, worker_name)
+
+
 def run_port_5522_ssh_honeypot():
     """Listens on port 5522 for test SSH connections and reports AUTH_FAIL immediately."""
-    import database as __db
-    __lock_conn = __db.get_db_connection()
-    if not __lock_conn: return
-    try:
-        __cur = __lock_conn.cursor()
-        __cur.execute("SELECT pg_try_advisory_lock(1003);")
-        if not __cur.fetchone()[0]:
-            __cur.close()
-            __lock_conn.close()
-            return
-        __cur.close()
-    except Exception:
-        __lock_conn.close()
+    __lock_conn = _acquire_worker_advisory_lock(1003, "SSH-HONEYPOT")
+    if not __lock_conn:
         return
 
     try:
@@ -302,19 +352,8 @@ def run_port_5522_ssh_honeypot():
 
 def run_background_host_watcher():
     """Background daemon thread that monitors real SSH failures, bash commands, processes, and FIM."""
-    import database as __db
-    __lock_conn = __db.get_db_connection()
-    if not __lock_conn: return
-    try:
-        __cur = __lock_conn.cursor()
-        __cur.execute("SELECT pg_try_advisory_lock(1002);")
-        if not __cur.fetchone()[0]:
-            __cur.close()
-            __lock_conn.close()
-            return
-        __cur.close()
-    except Exception:
-        __lock_conn.close()
+    __lock_conn = _acquire_worker_advisory_lock(1002, "HOST-WATCHER")
+    if not __lock_conn:
         return
 
     global _watcher_auth_pos, _watcher_hist_positions, _seen_event_signatures
@@ -522,129 +561,265 @@ try:
 except Exception:
     pass
 
-def run_database_retention_loop():
-    """Background worker to automatically drop expired daily app_events partitions, purge routine events, and enforce storage limits for 200+ servers and 100+ app nodes."""
-    if str(os.environ.get("TESTING") or "").strip().lower() in ("1", "true", "yes", "on"):
-        return
-    __lock_conn = db.get_db_connection()
-    if not __lock_conn:
-        return
+def _get_local_soc_server_id(conn) -> int:
+    """Resolve the SOC server's own asset server_id for storage-pressure health alerts."""
     try:
-        __cur = __lock_conn.cursor()
-        is_sqlite = "sqlite" in type(getattr(__cur, "cursor", __cur)).__module__
-        if not is_sqlite:
-            __cur.execute("SELECT pg_try_advisory_lock(1005);")
-            if not (__cur.fetchone() or [False])[0]:
-                __cur.close()
-                __lock_conn.close()
-                return
-        __cur.close()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id FROM servers
+                WHERE LOWER(COALESCE(hostname, '')) LIKE '%soc%'
+                   OR LOWER(COALESCE(name, '')) LIKE '%soc%'
+                   OR COALESCE(ip, '') = '127.0.0.1'
+                ORDER BY id ASC
+                LIMIT 1;
+                """
+            )
+            sid = db._row_first_val(cur.fetchone(), None)
+            if sid:
+                return int(sid)
     except Exception:
+        pass
+    return 1
+
+
+def run_database_retention_cycle(disk_probe_path: Optional[str] = None) -> dict:
+    """Execute one full database retention, eviction-queue cap, vacuum, and disk-pressure relief pass."""
+    import app_siem_db
+
+    summary = {
+        "routine_app_events_pruned": 0,
+        "dropped_partitions": [],
+        "raw_audit_pruned": 0,
+        "user_audit_pruned": 0,
+        "eviction_backlog": {},
+        "aux_pruned": {},
+        "vacuumed": [],
+        "pressure_triggered": False,
+        "critical_pressure": False,
+        "metrics_after": {},
+    }
+    conn = db.get_db_connection()
+    if not conn:
+        return summary
+    try:
+        pushed_ret_days = max(1, int(os.getenv("PUSHED_LOGS_RETENTION_DAYS", "7")))
+        app_ret_days = max(1, int(os.getenv("APP_EVENTS_RETENTION_DAYS", "7")))
+        raw_ret_days = max(1, int(os.getenv("RAW_AUDIT_RETENTION_DAYS", "4")))
+        uas_ret_days = max(7, int(os.getenv("USER_AUDIT_RETENTION_DAYS", "90")))
+        ev_max_hours = max(1, int(os.getenv("EVICTION_QUEUE_MAX_HOURS", "24")))
+        ev_max_rows = max(1000, int(os.getenv("EVICTION_QUEUE_MAX_ROWS", "100000")))
+        ev_emerg_rows = max(ev_max_rows, int(os.getenv("EVICTION_QUEUE_EMERGENCY_ROWS", "500000")))
+        ev_emerg_mb = max(32.0, float(os.getenv("EVICTION_QUEUE_EMERGENCY_MB", "256.0")))
+
+        # 1. Prune routine INFO HTTP/DB access lines from active app_events & trim aged pushed_logs
         try:
-            __lock_conn.close()
+            summary["routine_app_events_pruned"] = app_siem_db.auto_prune_and_compact_app_events(
+                conn, batch_size=3000, max_batches=25, pushed_retention_days=pushed_ret_days
+            )
+        except Exception as ex_comp:
+            logger.debug(f"[STORAGE-RETENTION] app_events compaction note: {ex_comp}")
+
+        # 2. Drop expired daily app_events partitions + keep future daily partitions pre-created
+        try:
+            dropped = app_siem_db.purge_expired_app_events_partitions(conn, retention_days=app_ret_days)
+            summary["dropped_partitions"] = dropped or []
+            if dropped:
+                logger.info(f"[STORAGE-RETENTION] Auto-dropped {len(dropped)} expired partition(s): {dropped}")
+        except Exception as ex_part:
+            logger.debug(f"[STORAGE-RETENTION] partition purge note: {ex_part}")
+    finally:
+        conn.close()
+
+    # 3. Prune expired raw_audit_events, audit_ingestion_log & shadow_audit_evaluations
+    try:
+        pruned_audit = db.prune_expired_audit_data(retention_days=raw_ret_days, batch_size=20000, max_batches=50)
+        summary["raw_audit_pruned"] = pruned_audit
+        if pruned_audit:
+            logger.info(f"[STORAGE-RETENTION] Pruned {pruned_audit} expired audit telemetry row(s) (> {raw_ret_days}d).")
+    except Exception as ex_pa:
+        logger.debug(f"[STORAGE-RETENTION] raw audit prune note: {ex_pa}")
+
+    # 3b. Prune expired user_audit_sessions (> 90 days) & aged report jobs (> 7 days)
+    try:
+        pruned_uas = db.prune_expired_user_audit_data(retention_days=uas_ret_days)
+        summary["user_audit_pruned"] = pruned_uas
+        if pruned_uas:
+            logger.info(f"[STORAGE-RETENTION] Pruned {pruned_uas} expired user audit session(s) (> {uas_ret_days}d).")
+    except Exception as ex_puas:
+        logger.debug(f"[STORAGE-RETENTION] user audit prune note: {ex_puas}")
+
+    # 4. Enforce logs_eviction_queue age/row/size caps even if S3 is offline
+    try:
+        summary["eviction_backlog"] = db.prune_eviction_queue_backlog(
+            max_age_hours=ev_max_hours,
+            max_rows=ev_max_rows,
+            emergency_rows=ev_emerg_rows,
+            emergency_mb=ev_emerg_mb,
+        )
+    except Exception as ex_evq:
+        logger.debug(f"[STORAGE-RETENTION] eviction backlog note: {ex_evq}")
+
+    # 5. Cleanup auxiliary operational tables in bounded batches
+    try:
+        summary["aux_pruned"] = db.prune_auxiliary_operational_tables()
+    except Exception as ex_aux:
+        logger.debug(f"[STORAGE-RETENTION] auxiliary prune note: {ex_aux}")
+
+    # 6. Check DB size & real filesystem free space; auto-escalate relief if disk/DB pressure exists
+    max_db_gb = float(os.getenv("SOC_DB_MAX_GB", "12.0"))
+    min_free_gb = float(os.getenv("SOC_MIN_FREE_GB", "6.0"))
+    max_used_pct = float(os.getenv("SOC_MAX_DISK_USED_PCT", "88.0"))
+    crit_free_gb = float(os.getenv("SOC_CRITICAL_FREE_GB", "3.5"))
+    crit_used_pct = float(os.getenv("SOC_CRITICAL_DISK_USED_PCT", "93.0"))
+    emerg_min_app_days = max(2, int(os.getenv("APP_EVENTS_EMERGENCY_MIN_DAYS", "2")))
+    emerg_min_raw_days = max(1, int(os.getenv("RAW_AUDIT_EMERGENCY_MIN_DAYS", "1")))
+
+    metrics = db.get_database_storage_metrics(disk_probe_path=disk_probe_path)
+
+    def _eval_pressure(m: dict):
+        db_gb = float(m.get("db_size_gb") or 0.0)
+        free_gb = m.get("disk_free_gb")
+        used_pct = m.get("disk_used_pct")
+        press = (db_gb > max_db_gb) or (
+            free_gb is not None and (float(free_gb) < min_free_gb or (used_pct is not None and float(used_pct) >= max_used_pct))
+        )
+        crit = (db_gb > max_db_gb * 1.35) or (
+            free_gb is not None and (float(free_gb) < crit_free_gb or (used_pct is not None and float(used_pct) >= crit_used_pct))
+        )
+        return press, crit
+
+    is_pressure, is_critical = _eval_pressure(metrics)
+    vacuum_targets = []
+    if summary["raw_audit_pruned"] >= 25000:
+        vacuum_targets.extend(["raw_audit_events", "audit_ingestion_log"])
+    if summary["eviction_backlog"].get("deleted", 0) >= 25000:
+        vacuum_targets.append("logs_eviction_queue")
+    if (summary["aux_pruned"] or {}).get("network_traffic_history", 0) >= 25000:
+        vacuum_targets.append("network_traffic_history")
+
+    if is_pressure:
+        summary["pressure_triggered"] = True
+        logger.warning(
+            f"[STORAGE-PRESSURE] Threshold exceeded "
+            f"(db={metrics.get('db_size_gb')} GB/{max_db_gb} GB, "
+            f"disk_free={metrics.get('disk_free_gb')} GB, disk_used={metrics.get('disk_used_pct')}%, "
+            f"eviction_q={metrics.get('eviction_queue_mb')} MB, raw_audit={metrics.get('raw_audit_mb')} MB, "
+            f"app_events={metrics.get('app_events_mb')} MB). Executing progressive relief."
+        )
+        # Tighter S3 eviction-queue relief
+        try:
+            db.prune_eviction_queue_backlog(
+                max_age_hours=6 if not is_critical else 2,
+                max_rows=25000,
+                emergency_rows=100000,
+                emergency_mb=64.0,
+                max_batches=40,
+            )
         except Exception:
             pass
+
+        # Tighten transient raw_audit_events down safely (min 1-2d)
+        try:
+            target_raw_days = emerg_min_raw_days if is_critical else max(2, min(raw_ret_days, 2))
+            extra_raw = db.prune_expired_audit_data(retention_days=target_raw_days, batch_size=25000, max_batches=100)
+            summary["raw_audit_pruned"] += extra_raw
+        except Exception:
+            pass
+
+        # Tighten app_events partitions down safely (never dropping today or yesterday)
+        conn_em = db.get_db_connection()
+        if conn_em:
+            try:
+                target_app_days = emerg_min_app_days if is_critical else max(emerg_min_app_days, min(app_ret_days, 3))
+                extra_dropped = app_siem_db.purge_expired_app_events_partitions(conn_em, retention_days=target_app_days)
+                if extra_dropped:
+                    summary["dropped_partitions"].extend(extra_dropped)
+                app_siem_db.auto_prune_and_compact_app_events(
+                    conn_em, batch_size=4000, max_batches=40, pushed_retention_days=3
+                )
+            finally:
+                conn_em.close()
+
+        # Tighten 7d network_traffic_history cleanly
+        try:
+            db.prune_auxiliary_operational_tables(table_retention_overrides={"network_traffic_history": 7}, max_batches=30)
+        except Exception:
+            pass
+
+        vacuum_targets.extend(["raw_audit_events", "audit_ingestion_log", "logs_eviction_queue", "pushed_logs", "network_traffic_history"])
+
+    # 7. Run non-blocking VACUUM on churned tables or high-dead-tuple tables
+    try:
+        summary["vacuumed"] = db.run_table_vacuum_maintenance(tables=vacuum_targets or None, dead_tuple_threshold=50000)
+    except Exception as ex_vac:
+        logger.debug(f"[STORAGE-RETENTION] vacuum note: {ex_vac}")
+
+    if is_pressure:
+        metrics = db.get_database_storage_metrics(disk_probe_path=disk_probe_path)
+        _, is_critical = _eval_pressure(metrics)
+        summary["critical_pressure"] = bool(is_critical)
+        if is_critical:
+            c_sid = db.get_db_connection()
+            soc_sid = _get_local_soc_server_id(c_sid) if c_sid else 1
+            if c_sid:
+                c_sid.close()
+            try:
+                _create_alert_dedup(
+                    soc_sid,
+                    "STORAGE_PRESSURE",
+                    "critical",
+                    f"Low Disk Space on SOC Host ({metrics.get('disk_free_gb')} GB free / {metrics.get('disk_used_pct')}% used)",
+                    (
+                        f"Storage pressure persisted after automated SOC retention cleanup. "
+                        f"DB size: {metrics.get('db_size_gb')} GB (app_events: {metrics.get('app_events_mb')} MB, "
+                        f"raw_audit_events: {metrics.get('raw_audit_mb')} MB, eviction_queue: {metrics.get('eviction_queue_mb')} MB). "
+                        f"Filesystem '{metrics.get('disk_path')}' has {metrics.get('disk_free_gb')} GB free ({metrics.get('disk_used_pct')}% used)."
+                    ),
+                )
+            except Exception as ex_al:
+                logger.debug(f"[STORAGE-PRESSURE] alert note: {ex_al}")
+
+    summary["metrics_after"] = metrics
+    logger.info(
+        f"[STORAGE-MONITOR] db={metrics.get('db_size_gb')} GB, disk_free={metrics.get('disk_free_gb')} GB "
+        f"({metrics.get('disk_used_pct')}% used), dropped_parts={len(summary['dropped_partitions'])}, "
+        f"raw_pruned={summary['raw_audit_pruned']}, vacuumed={summary['vacuumed']}"
+    )
+    return summary
+
+
+def run_database_retention_loop():
+    """Background worker to enforce daily partition drops, raw audit pruning, eviction queue caps, and disk-pressure guardrails."""
+    if str(os.environ.get("TESTING") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return
+    __lock_conn = _acquire_worker_advisory_lock(1005, "STORAGE-RETENTION")
+    if not __lock_conn:
         return
 
     time.sleep(60)
     logger.info("[STORAGE-RETENTION] Automated Database Storage & Partition Retention Worker initialized (Leader lock held).")
     while True:
+        sleep_sec = max(60, int(os.getenv("STORAGE_RETENTION_INTERVAL_SEC", "900")))
         try:
-            conn = db.get_db_connection()
-            if conn:
-                try:
-                    import app_siem_db
-
-                    # 1. Automatically prune routine INFO events (2xx/3xx) from active partitions & trim old pushed_logs
-                    app_siem_db.auto_prune_and_compact_app_events(conn, batch_size=3000, max_batches=25)
-
-                    # 2. Purge expired daily partitions (default 7 days rolling retention for raw events in PostgreSQL)
-                    ret_days = int(os.getenv("APP_EVENTS_RETENTION_DAYS", "7"))
-                    dropped = app_siem_db.purge_expired_app_events_partitions(conn, retention_days=ret_days)
-                    if dropped:
-                        logger.info(f"[STORAGE-RETENTION] Auto-dropped {len(dropped)} expired partition(s): {dropped}")
-
-                    # 3. Prune expired raw_audit_events, audit_ingestion_log & shadow_audit_evaluations (default 7 days)
-                    try:
-                        raw_ret_days = int(os.getenv("RAW_AUDIT_RETENTION_DAYS", "7"))
-                        pruned_audit = db.prune_expired_audit_data(retention_days=raw_ret_days)
-                        if pruned_audit:
-                            logger.info(f"[STORAGE-RETENTION] Pruned {pruned_audit} expired audit telemetry row(s) (> {raw_ret_days}d).")
-                    except Exception as ex_pa:
-                        logger.debug(f"[STORAGE-RETENTION] raw audit prune note: {ex_pa}")
-
-                    # 3b. Prune expired user_audit_sessions (> 90 days) & aged report jobs (> 7 days)
-                    try:
-                        pruned_uas = db.prune_expired_user_audit_data(retention_days=90)
-                        if pruned_uas:
-                            logger.info(f"[STORAGE-RETENTION] Pruned {pruned_uas} expired user audit session(s) (> 90d).")
-                    except Exception as ex_puas:
-                        logger.debug(f"[STORAGE-RETENTION] user audit prune note: {ex_puas}")
-
-                    # 4. Cleanup older auxiliary metrics, leftover NET_DEBUG audit spam & aged audit_logs
-                    with conn.cursor() as cur:
-                        for clean_sql in (
-                            "DELETE FROM network_traffic_history WHERE recorded_at < NOW() - INTERVAL '90 days';",
-                            "DELETE FROM commands WHERE executed_at < NOW() - INTERVAL '90 days';",
-                            "DELETE FROM login_history WHERE timestamp < NOW() - INTERVAL '90 days';",
-                            "DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE action = 'NET_DEBUG' LIMIT 25000);",
-                            "DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE timestamp < NOW() - INTERVAL '90 days' LIMIT 25000);",
-                        ):
-                            try:
-                                cur.execute(clean_sql)
-                                conn.commit()
-                            except Exception:
-                                try:
-                                    conn.rollback()
-                                except Exception:
-                                    pass
-
-                        try:
-                            cur.execute("SELECT COUNT(*) FROM logs_eviction_queue;")
-                            q_cnt_row = cur.fetchone()
-                            q_cnt = int((q_cnt_row.get("count") if isinstance(q_cnt_row, dict) else q_cnt_row[0]) or 0) if q_cnt_row else 0
-                            if q_cnt > 25000:
-                                cur.execute("""
-                                    DELETE FROM logs_eviction_queue
-                                    WHERE id < (
-                                        SELECT id FROM logs_eviction_queue ORDER BY id DESC OFFSET 25000 LIMIT 1
-                                    );
-                                """)
-                                conn.commit()
-                        except Exception:
-                            try:
-                                conn.rollback()
-                            except Exception:
-                                pass
-                except Exception as inner_e:
-                    logger.warning(f"[STORAGE-RETENTION] Retention cycle note: {inner_e}")
-                    try:
-                        conn.rollback()
-                    except Exception:
-                        pass
-                finally:
-                    conn.close()
+            __lock_conn = _ensure_worker_advisory_lock(__lock_conn, 1005, "STORAGE-RETENTION")
+            if not __lock_conn:
+                logger.info("[STORAGE-RETENTION] Leader lock held by another worker after DB reconnect; exiting duplicate loop.")
+                return
+            cycle_res = run_database_retention_cycle()
+            if cycle_res.get("pressure_triggered"):
+                sleep_sec = min(sleep_sec, 300)
         except Exception as e:
             logger.error(f"[STORAGE-RETENTION] Error in retention loop: {e}")
 
-        # Automatically run every 30 minutes (1800s) to keep database compact without manual intervention
-        time.sleep(1800)
+        time.sleep(sleep_sec)
 
 def run_s3_archiver_loop():
-    """Background thread to archive old logs to S3 every 5 minutes."""
-    import database as __db
-    __lock_conn = __db.get_db_connection()
-    if not __lock_conn: return
-    try:
-        __cur = __lock_conn.cursor()
-        __cur.execute("SELECT pg_try_advisory_lock(1001);")
-        if not __cur.fetchone()[0]:
-            __cur.close()
-            __lock_conn.close()
-            return
-        __cur.close()
-    except Exception:
-        __lock_conn.close()
+    """Background thread to drain logs_eviction_queue to S3 every 60 seconds and enforce S3 object retention."""
+    if str(os.environ.get("TESTING") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return
+    __lock_conn = _acquire_worker_advisory_lock(1001, "S3-ARCHIVER")
+    if not __lock_conn:
         return
 
     try:
@@ -656,12 +831,17 @@ def run_s3_archiver_loop():
         except Exception:
             pass
         return
-        
+
+    logger.info("[S3-ARCHIVER] Background S3 Log Archiver initialized (Leader lock held).")
     _last_s3_purge = 0.0
     while True:
         try:
             # Sleep first so it doesn't run immediately on boot while DB is starting
             time.sleep(60)
+            __lock_conn = _ensure_worker_advisory_lock(__lock_conn, 1001, "S3-ARCHIVER")
+            if not __lock_conn:
+                logger.info("[S3-ARCHIVER] Leader lock held by another worker after DB reconnect; exiting duplicate loop.")
+                return
             conn = db.get_db_connection()
             if conn:
                 try:
@@ -675,6 +855,7 @@ def run_s3_archiver_loop():
                     conn.close()
         except Exception as e:
             logger.error(f"Error in S3 archiver loop: {e}")
+            time.sleep(30)
 
 def ensure_app_siem_schema_columns(run_boot_cleanup: bool = False):
     """Additive & Idempotent column migration without acquiring locks when schema already exists."""
@@ -4373,7 +4554,7 @@ def _create_alert_dedup(server_id, alert_type, severity, title, message):
     cache_key = (int(server_id) if server_id else 0, str(alert_type), cmd_sub) if cmd_sub else (int(server_id) if server_id else 0, str(alert_type))
     now = time.time()
     last_time = _dedup_alerts_cache.get(cache_key, 0)
-    dedup_window = 86400 if 'DANGEROUS_PORT' in alert_type else (300 if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR") else 15)
+    dedup_window = 86400 if ('DANGEROUS_PORT' in alert_type or at_up == 'STORAGE_PRESSURE') else (300 if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR") else 15)
     if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR") and not cmd_sub:
         sid_int = int(server_id) if server_id else 0
         recent_sourced = max(

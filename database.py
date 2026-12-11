@@ -22,6 +22,7 @@ import uuid
 import secrets
 import sqlite3
 import json
+import shutil
 import subprocess
 import ipaddress
 import urllib.parse
@@ -2634,6 +2635,47 @@ def _run_heavy_data_migrations(conn, cur, is_sqlite: bool = False):
                 _mark_migration_applied(conn, cur, "20261204_hist_audit_attr_v1")
         except Exception as ex_bf:
             logger.debug(f"backfill_historical_audit_attributions on init_db: {ex_bf}")
+
+    # 5. Non-blocking timestamp indexes for storage retention workers (CONCURRENTLY on PG)
+    if is_sqlite or not _has_migration_applied(cur, "20261211_retention_indexes_v1"):
+        retention_idx_stmts = [
+            "CREATE INDEX {conc}IF NOT EXISTS idx_logs_eviction_created ON logs_eviction_queue (created_at);",
+            "CREATE INDEX {conc}IF NOT EXISTS idx_audit_ingestion_log_ingested ON audit_ingestion_log (ingested_at);",
+            "CREATE INDEX {conc}IF NOT EXISTS idx_shadow_audit_eval_at ON shadow_audit_evaluations (evaluated_at);",
+            "CREATE INDEX {conc}IF NOT EXISTS idx_ai_cache_created ON ai_analysis_cache (created_at);",
+            "CREATE INDEX {conc}IF NOT EXISTS idx_incident_corr_created ON incident_correlation_log (created_at);",
+            "CREATE INDEX {conc}IF NOT EXISTS idx_agent_update_events_created ON agent_update_events (created_at);",
+            "CREATE INDEX {conc}IF NOT EXISTS idx_server_inv_runs_created ON server_inventory_runs (created_at);",
+            "CREATE INDEX {conc}IF NOT EXISTS idx_server_pkg_hist_detected ON server_package_history (detected_at);",
+            "CREATE INDEX {conc}IF NOT EXISTS idx_domain_scanner_hist_scanned ON domain_scanner_history (scanned_at);",
+            "CREATE INDEX {conc}IF NOT EXISTS idx_commands_executed_at ON commands (executed_at);",
+            "CREATE INDEX {conc}IF NOT EXISTS idx_login_history_ts ON login_history (timestamp);",
+            "CREATE INDEX {conc}IF NOT EXISTS idx_net_traffic_recorded_at ON network_traffic_history (recorded_at);",
+        ]
+        all_ok = True
+        if is_sqlite:
+            for tmpl in retention_idx_stmts:
+                _exec_ddl_safe(conn, cur, tmpl.format(conc=""), commit=True)
+        else:
+            raw_pg = getattr(conn, "_conn", conn)
+            prev_ac = getattr(raw_pg, "autocommit", True)
+            try:
+                if hasattr(conn, "commit"):
+                    conn.commit()
+                raw_pg.autocommit = True
+                for tmpl in retention_idx_stmts:
+                    if not _exec_ddl_safe(conn, cur, tmpl.format(conc="CONCURRENTLY "), commit=False):
+                        all_ok = False
+            except Exception as ex_idx:
+                all_ok = False
+                logger.debug(f"Retention index build note: {ex_idx}")
+            finally:
+                try:
+                    raw_pg.autocommit = prev_ac
+                except Exception:
+                    pass
+            if all_ok:
+                _mark_migration_applied(conn, cur, "20261211_retention_indexes_v1")
 
 
 def run_deferred_startup_migrations() -> bool:
@@ -13444,7 +13486,7 @@ def _prune_table_in_batches(conn, cur, delete_sql: str, params: tuple, max_batch
     return total_deleted
 
 
-def prune_expired_audit_data(retention_days: int = 7, batch_size: int = 20000, max_batches: int = 25) -> int:
+def prune_expired_audit_data(retention_days: int = 7, batch_size: int = 20000, max_batches: int = 50) -> int:
     """Prune raw audit events, shadow evaluations, and ingestion keys older than retention_days in bounded batches."""
     conn = get_db_connection()
     if not conn:
@@ -13502,6 +13544,361 @@ def prune_expired_audit_data(retention_days: int = 7, batch_size: int = 20000, m
     except Exception as e:
         logger.debug(f"prune_expired_audit_data error: {e}")
         return deleted_total
+    finally:
+        conn.close()
+
+
+_VACUUM_SAFE_TABLES = frozenset({
+    "raw_audit_events",
+    "audit_ingestion_log",
+    "shadow_audit_evaluations",
+    "logs_eviction_queue",
+    "pushed_logs",
+    "network_traffic_history",
+    "audit_logs",
+    "app_events_default",
+    "commands",
+    "login_history",
+    "user_audit_sessions",
+    "email_log",
+    "ai_log",
+    "ai_analysis_cache",
+    "server_inventory_runs",
+    "incident_correlation_log",
+})
+
+
+def _truncate_table_pg_safe(conn, cur, table_name: str, lock_timeout_ms: int = 1000) -> bool:
+    """Safely TRUNCATE a high-churn PostgreSQL staging table using a short lock timeout."""
+    if table_name not in _VACUUM_SAFE_TABLES or _is_sqlite_cursor(cur):
+        return False
+    try:
+        cur.execute(f"SET LOCAL lock_timeout = '{max(100, int(lock_timeout_ms))}ms';")
+        cur.execute(f"TRUNCATE TABLE {table_name};")
+        if hasattr(conn, "commit"):
+            conn.commit()
+        return True
+    except Exception as ex_tr:
+        if hasattr(conn, "rollback"):
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        logger.debug(f"Safe truncate skipped for {table_name}: {ex_tr}")
+        return False
+
+
+def prune_eviction_queue_backlog(
+    max_age_hours: int = 24,
+    max_rows: int = 100000,
+    emergency_rows: int = 500000,
+    emergency_mb: float = 256.0,
+    batch_size: int = 20000,
+    max_batches: int = 25,
+) -> dict:
+    """Keep logs_eviction_queue bounded by age, row count, and table disk size even if S3 is offline."""
+    result = {"deleted": 0, "truncated": False, "size_mb": 0.0}
+    conn = get_db_connection()
+    if not conn:
+        return result
+    hours = max(1, int(max_age_hours or 24))
+    keep_rows = max(1, int(max_rows if max_rows is not None else 100000))
+    crit_rows = max(keep_rows, int(emergency_rows if emergency_rows is not None else 500000))
+    crit_bytes = max(16.0, float(emergency_mb if emergency_mb is not None else 256.0)) * 1024 * 1024
+    b_size = max(1, int(batch_size if batch_size is not None else 20000))
+    b_max = max(1, int(max_batches or 25))
+    try:
+        with conn.cursor() as cur:
+            is_sqlite = _is_sqlite_cursor(cur)
+            if not is_sqlite:
+                cur.execute("SELECT COALESCE(pg_total_relation_size('logs_eviction_queue'), 0) AS sz;")
+                sz_bytes = int(_row_first_val(cur.fetchone(), 0) or 0)
+                result["size_mb"] = round(sz_bytes / (1024 * 1024), 2)
+
+                cur.execute("SELECT id FROM logs_eviction_queue ORDER BY id DESC LIMIT 1 OFFSET %s;", (crit_rows,))
+                over_crit_rows = cur.fetchone() is not None
+                if sz_bytes >= crit_bytes or over_crit_rows:
+                    if _truncate_table_pg_safe(conn, cur, "logs_eviction_queue", lock_timeout_ms=1000):
+                        result["truncated"] = True
+                        logger.warning(
+                            f"[STORAGE-RETENTION] Reclaimed logs_eviction_queue via TRUNCATE "
+                            f"(size={result['size_mb']} MB, limit={emergency_mb} MB / {crit_rows} rows)."
+                        )
+                        return result
+
+            # 1. Remove unarchived eviction rows older than max_age_hours in bounded batches
+            if is_sqlite:
+                age_sql = "DELETE FROM logs_eviction_queue WHERE id IN (SELECT id FROM logs_eviction_queue WHERE created_at < datetime('now', %s) ORDER BY id ASC LIMIT %s);"
+                age_params = (f"-{hours} hours", b_size)
+            else:
+                age_sql = "DELETE FROM logs_eviction_queue WHERE id IN (SELECT id FROM logs_eviction_queue WHERE created_at < NOW() - make_interval(hours => %s) ORDER BY id ASC LIMIT %s);"
+                age_params = (hours, b_size)
+            try:
+                result["deleted"] += _prune_table_in_batches(
+                    conn, cur, age_sql, age_params, max_batches=b_max, batch_size=b_size
+                )
+            except Exception as ex_age:
+                if hasattr(conn, "rollback"):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                logger.debug(f"prune_eviction_queue_backlog age note: {ex_age}")
+
+            # 2. Enforce hot queue row cap using PK index scan (zero full-table COUNT)
+            try:
+                cur.execute("SELECT id FROM logs_eviction_queue ORDER BY id DESC LIMIT 1 OFFSET %s;", (keep_rows,))
+                cutoff_id = _row_first_val(cur.fetchone(), None)
+                if cutoff_id is not None:
+                    cap_sql = "DELETE FROM logs_eviction_queue WHERE id IN (SELECT id FROM logs_eviction_queue WHERE id <= %s ORDER BY id ASC LIMIT %s);"
+                    result["deleted"] += _prune_table_in_batches(
+                        conn, cur, cap_sql, (cutoff_id, b_size), max_batches=b_max, batch_size=b_size
+                    )
+            except Exception as ex_cap:
+                if hasattr(conn, "rollback"):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                logger.debug(f"prune_eviction_queue_backlog cap note: {ex_cap}")
+
+            # 3. Reclaim empty table heap/index pages when queue hits 0 rows
+            if not is_sqlite:
+                try:
+                    cur.execute("SELECT 1 FROM logs_eviction_queue LIMIT 1;")
+                    if cur.fetchone() is None:
+                        cur.execute("SELECT COALESCE(pg_total_relation_size('logs_eviction_queue'), 0) AS sz;")
+                        rem_sz = int(_row_first_val(cur.fetchone(), 0) or 0)
+                        if rem_sz > 1024 * 1024:
+                            if _truncate_table_pg_safe(conn, cur, "logs_eviction_queue", lock_timeout_ms=500):
+                                result["truncated"] = True
+                except Exception:
+                    pass
+        return result
+    except Exception as e:
+        logger.debug(f"prune_eviction_queue_backlog error: {e}")
+        return result
+    finally:
+        conn.close()
+
+
+def prune_auxiliary_operational_tables(
+    table_retention_overrides: Optional[dict] = None,
+    batch_size: int = 20000,
+    max_batches: int = 15,
+) -> dict:
+    """Prune high-churn auxiliary operational tables in bounded batches across PostgreSQL and SQLite."""
+    specs = [
+        ("network_traffic_history", "recorded_at", int(os.getenv("NETWORK_TRAFFIC_RETENTION_DAYS", "14"))),
+        ("commands", "executed_at", int(os.getenv("COMMANDS_RETENTION_DAYS", "90"))),
+        ("login_history", "timestamp", int(os.getenv("LOGIN_HISTORY_RETENTION_DAYS", "90"))),
+        ("audit_logs", "timestamp", int(os.getenv("AUDIT_LOGS_RETENTION_DAYS", "90"))),
+        ("email_log", "timestamp", int(os.getenv("EMAIL_LOG_RETENTION_DAYS", "90"))),
+        ("ai_log", "created_at", int(os.getenv("AI_LOG_RETENTION_DAYS", "90"))),
+        ("ai_analysis_cache", "created_at", int(os.getenv("AI_CACHE_RETENTION_DAYS", "90"))),
+        ("agent_update_events", "created_at", int(os.getenv("AGENT_UPDATE_EVENTS_RETENTION_DAYS", "90"))),
+        ("server_inventory_runs", "created_at", int(os.getenv("SERVER_INVENTORY_RUNS_RETENTION_DAYS", "30"))),
+        ("server_package_history", "detected_at", int(os.getenv("SERVER_PKG_HISTORY_RETENTION_DAYS", "180"))),
+        ("domain_scanner_history", "scanned_at", int(os.getenv("DOMAIN_SCANNER_HISTORY_RETENTION_DAYS", "90"))),
+        ("incident_correlation_log", "created_at", int(os.getenv("INCIDENT_CORR_LOG_RETENTION_DAYS", "90"))),
+    ]
+    overrides = table_retention_overrides or {}
+    deleted_by_table = {}
+    conn = get_db_connection()
+    if not conn:
+        return deleted_by_table
+    b_size = max(100, int(batch_size or 20000))
+    b_max = max(1, int(max_batches or 15))
+    try:
+        with conn.cursor() as cur:
+            is_sqlite = _is_sqlite_cursor(cur)
+            # Clean leftover NET_DEBUG spam in bounded chunks first
+            if "action" in _get_table_columns(cur, "audit_logs"):
+                try:
+                    net_cnt = _prune_table_in_batches(
+                        conn, cur,
+                        "DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE action = 'NET_DEBUG' LIMIT %s);",
+                        (b_size,), max_batches=b_max, batch_size=b_size,
+                    )
+                    if net_cnt:
+                        deleted_by_table["audit_logs"] = deleted_by_table.get("audit_logs", 0) + net_cnt
+                except Exception:
+                    if hasattr(conn, "rollback"):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+
+            for tbl, ts_col, default_days in specs:
+                cols = _get_table_columns(cur, tbl)
+                if ts_col not in cols:
+                    continue
+                ret_days = max(1, int(overrides.get(tbl, default_days) or default_days))
+                try:
+                    if is_sqlite:
+                        sql = f"DELETE FROM {tbl} WHERE id IN (SELECT id FROM {tbl} WHERE {ts_col} < datetime('now', %s) LIMIT %s);"
+                        params = (f"-{ret_days} days", b_size)
+                    else:
+                        sql = f"DELETE FROM {tbl} WHERE id IN (SELECT id FROM {tbl} WHERE {ts_col} < NOW() - make_interval(days => %s) LIMIT %s);"
+                        params = (ret_days, b_size)
+                    cnt = _prune_table_in_batches(
+                        conn, cur, sql, params, max_batches=b_max, batch_size=b_size
+                    )
+                    if cnt:
+                        deleted_by_table[tbl] = deleted_by_table.get(tbl, 0) + cnt
+                except Exception as ex_aux:
+                    if hasattr(conn, "rollback"):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    logger.debug(f"prune_auxiliary_operational_tables({tbl}) note: {ex_aux}")
+        return deleted_by_table
+    except Exception as e:
+        logger.debug(f"prune_auxiliary_operational_tables error: {e}")
+        return deleted_by_table
+    finally:
+        conn.close()
+
+
+def run_table_vacuum_maintenance(tables: Optional[list] = None, dead_tuple_threshold: int = 50000) -> list:
+    """Run non-blocking VACUUM on PostgreSQL tables with high dead tuples or large recent prunes."""
+    vacuumed = []
+    conn = get_db_connection()
+    if not conn:
+        return vacuumed
+    try:
+        with conn.cursor() as cur:
+            if _is_sqlite_cursor(cur):
+                return vacuumed
+            targets = set()
+            for t in (tables or []):
+                if t in _VACUUM_SAFE_TABLES:
+                    targets.add(t)
+            try:
+                cur.execute(
+                    """
+                    SELECT relname
+                    FROM pg_stat_user_tables
+                    WHERE relname = ANY(%s)
+                      AND n_dead_tup >= %s;
+                    """,
+                    (list(_VACUUM_SAFE_TABLES), max(1, int(dead_tuple_threshold or 50000))),
+                )
+                for row in (cur.fetchall() or []):
+                    rn = row.get("relname") if isinstance(row, dict) else row[0]
+                    if rn in _VACUUM_SAFE_TABLES:
+                        targets.add(rn)
+            except Exception as ex_stat:
+                logger.debug(f"vacuum stat check note: {ex_stat}")
+
+            if not targets:
+                return vacuumed
+
+            raw_pg = getattr(conn, "_conn", conn)
+            prev_ac = getattr(raw_pg, "autocommit", True)
+            try:
+                if hasattr(conn, "commit"):
+                    conn.commit()
+                raw_pg.autocommit = True
+                for tbl in sorted(targets):
+                    if tbl not in _VACUUM_SAFE_TABLES:
+                        continue
+                    try:
+                        cur.execute(f"VACUUM {tbl};")
+                        vacuumed.append(tbl)
+                    except Exception as ex_v:
+                        logger.debug(f"VACUUM {tbl} note: {ex_v}")
+            finally:
+                try:
+                    raw_pg.autocommit = prev_ac
+                except Exception:
+                    pass
+        return vacuumed
+    except Exception as e:
+        logger.debug(f"run_table_vacuum_maintenance error: {e}")
+        return vacuumed
+    finally:
+        conn.close()
+
+
+def get_database_storage_metrics(disk_probe_path: Optional[str] = None) -> dict:
+    """Measure live PostgreSQL database/table sizes and filesystem capacity for proactive storage enforcement."""
+    metrics = {
+        "db_size_bytes": 0,
+        "db_size_gb": 0.0,
+        "eviction_queue_mb": 0.0,
+        "raw_audit_mb": 0.0,
+        "audit_ingestion_mb": 0.0,
+        "app_events_mb": 0.0,
+        "disk_path": None,
+        "disk_total_gb": None,
+        "disk_used_gb": None,
+        "disk_free_gb": None,
+        "disk_used_pct": None,
+        "is_sqlite": False,
+    }
+    probe_candidates = [disk_probe_path] if disk_probe_path else [
+        os.path.join(os.path.dirname(__file__), "logs"),
+        os.path.dirname(__file__),
+        "/app/logs",
+        "/",
+    ]
+    for cand in probe_candidates:
+        if cand and os.path.exists(cand):
+            try:
+                usage = shutil.disk_usage(cand)
+                total = float(usage.total or 0)
+                used = float(usage.used or 0)
+                free = float(usage.free or 0)
+                metrics["disk_path"] = cand
+                metrics["disk_total_gb"] = round(total / (1024 ** 3), 2)
+                metrics["disk_used_gb"] = round(used / (1024 ** 3), 2)
+                metrics["disk_free_gb"] = round(free / (1024 ** 3), 2)
+                metrics["disk_used_pct"] = round((used / total) * 100.0, 1) if total > 0 else 0.0
+                break
+            except Exception:
+                continue
+
+    conn = get_db_connection()
+    if not conn:
+        return metrics
+    try:
+        with conn.cursor() as cur:
+            if _is_sqlite_cursor(cur):
+                metrics["is_sqlite"] = True
+                return metrics
+            cur.execute("SELECT COALESCE(pg_database_size(current_database()), 0) AS db_bytes;")
+            db_bytes = int(_row_first_val(cur.fetchone(), 0) or 0)
+            metrics["db_size_bytes"] = db_bytes
+            metrics["db_size_gb"] = round(db_bytes / (1024 ** 3), 2)
+
+            for field, tbl in (
+                ("eviction_queue_mb", "logs_eviction_queue"),
+                ("raw_audit_mb", "raw_audit_events"),
+                ("audit_ingestion_mb", "audit_ingestion_log"),
+            ):
+                try:
+                    cur.execute(f"SELECT CASE WHEN to_regclass('{tbl}') IS NULL THEN 0 ELSE pg_total_relation_size('{tbl}') END;")
+                    sz = int(_row_first_val(cur.fetchone(), 0) or 0)
+                    metrics[field] = round(sz / (1024 * 1024), 2)
+                except Exception:
+                    pass
+
+            try:
+                cur.execute("""
+                    SELECT COALESCE(SUM(pg_total_relation_size(inhrelid)), 0)
+                    FROM pg_inherits
+                    WHERE inhparent = 'app_events'::regclass;
+                """)
+                ae_sz = int(_row_first_val(cur.fetchone(), 0) or 0)
+                metrics["app_events_mb"] = round(ae_sz / (1024 * 1024), 2)
+            except Exception:
+                pass
+        return metrics
+    except Exception as e:
+        logger.debug(f"get_database_storage_metrics error: {e}")
+        return metrics
     finally:
         conn.close()
 

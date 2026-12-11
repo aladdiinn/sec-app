@@ -20,6 +20,10 @@ AWS_REGION = os.environ.get("AWS_S3_REGION") or os.environ.get("AWS_REGION") or 
 _s3_stream_buffer = []
 _s3_stream_lock = threading.Lock()
 _s3_flusher_thread_started = False
+_s3_stream_seq = 0
+_MAX_DIRECT_STREAM_BUFFER = int(os.environ.get("S3_MAX_STREAM_BUFFER", "25000"))
+_last_buffer_cap_warn = 0.0
+_buffer_cap_dropped = 0
 
 # Regex for Apache / Tomcat / Nginx access log lines (resilient to comma-separated proxy IPs and HTTP/2)
 TOMCAT_ACCESS_RE = re.compile(
@@ -181,11 +185,26 @@ def enqueue_direct_log_to_s3(server_id=None, log_type="system", source="unknown"
         "hostname": hostname
     }
 
+    global _last_buffer_cap_warn, _buffer_cap_dropped
     should_flush_now = False
+    warn_dropped = 0
+    cap = max(100, int(_MAX_DIRECT_STREAM_BUFFER or 25000))
     with _s3_stream_lock:
+        if len(_s3_stream_buffer) >= cap:
+            trim = max(1, len(_s3_stream_buffer) - cap + 1)
+            del _s3_stream_buffer[:trim]
+            _buffer_cap_dropped += trim
+            now_mono = time.monotonic()
+            if now_mono - _last_buffer_cap_warn >= 60.0:
+                warn_dropped = _buffer_cap_dropped
+                _buffer_cap_dropped = 0
+                _last_buffer_cap_warn = now_mono
         _s3_stream_buffer.append(entry)
         if len(_s3_stream_buffer) >= 1000:
             should_flush_now = True
+
+    if warn_dropped > 0:
+        logger.warning(f"[S3-DIRECT-STREAM] In-memory buffer cap reached ({cap}); dropped {warn_dropped} oldest routine entries to protect RAM.")
 
     if not _s3_flusher_thread_started:
         _start_flusher_thread()
@@ -283,6 +302,7 @@ def flush_direct_s3_stream():
     timestamp_str = now.strftime("%H_%M_%S")
 
     total_uploaded = 0
+    global _s3_stream_seq
 
     for (sid, l_type, src), grp in groups.items():
         logs_list = grp["logs"]
@@ -306,8 +326,12 @@ def flush_direct_s3_stream():
         machine_id = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', str(machine_id))
         srv_ip = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', str(srv_ip))
 
+        with _s3_stream_lock:
+            _s3_stream_seq = (_s3_stream_seq + 1) % 1000000
+            seq_no = _s3_stream_seq
+
         # S3 Key Format: {machine_id}/{server_ip}/logs/{safe_log_type}/{file_id}/{yyyy}/{mm}/{dd}/{hh}/{timestamp_str}.jsonl.gz
-        s3_key = f"{machine_id}/{srv_ip}/logs/{safe_log_type}/{file_id}/{year}/{month}/{day}/{hour}/{timestamp_str}_{len(logs_list)}.jsonl.gz"
+        s3_key = f"{machine_id}/{srv_ip}/logs/{safe_log_type}/{file_id}/{year}/{month}/{day}/{hour}/{timestamp_str}_{len(logs_list)}_{seq_no}.jsonl.gz"
 
         try:
             json_data = json.dumps(logs_list, default=str)
@@ -321,136 +345,166 @@ def flush_direct_s3_stream():
             )
             total_uploaded += len(logs_list)
         except Exception as up_err:
-            logger.debug(f"[S3-DIRECT-STREAM] PutObject note for {s3_key}: {up_err}")
+            logger.warning(f"[S3-DIRECT-STREAM] PutObject failed for {s3_key}: {up_err}")
 
     if total_uploaded > 0:
         logger.info(f"[S3-DIRECT-STREAM] Streamed {total_uploaded} asset-level logs directly to S3 (0 bytes written to PostgreSQL).")
 
-def archive_logs_to_s3(db_conn):
+def archive_logs_to_s3(db_conn, max_rows_per_batch=10000, max_batches=20):
     """
-    Finds all logs in the eviction queue, batches them by server_id and source (file_id),
-    uploads them to S3, and then deletes them from the queue.
+    Finds oldest logs in the eviction queue in bounded OOM-safe batches,
+    uploads them to S3, deletes uploaded rows, and reclaims empty space cleanly.
     """
     s3_client = get_s3_client()
     try:
         ensure_bucket_exists(s3_client)
     except Exception:
         logger.error("Could not ensure S3 bucket exists. Aborting archival.")
-        return
+        return 0
 
     logger.info("Starting S3 log archival from eviction queue.")
+    archived_total = 0
 
     try:
         with db_conn.cursor() as cur:
-            # 1. Group eviction logs by server_id, log_type, and source
-            cur.execute("""
-                SELECT server_id, log_type, source, DATE(created_at) as log_date, COUNT(*) as count 
-                FROM logs_eviction_queue 
-                GROUP BY server_id, log_type, source, DATE(created_at)
-            """)
-            
-            batches = cur.fetchall()
-            
-            if not batches:
-                logger.info("No logs in eviction queue to archive.")
-                return
+            raw_cur = getattr(cur, "cursor", cur)
+            is_sqlite = "sqlite" in type(raw_cur).__module__.lower()
+            batch_limit = max(1, int(max_rows_per_batch or 10000))
+            batches_done = 0
 
-            for batch in batches:
-                server_id = batch["server_id"] if isinstance(batch, dict) else batch[0]
-                log_type = batch["log_type"] if isinstance(batch, dict) else batch[1]
-                source = batch["source"] if isinstance(batch, dict) else batch[2]
-                log_date = batch["log_date"] if isinstance(batch, dict) else batch[3]
-                
-                safe_log_type = (log_type or "system").replace("/", "_").replace("\\", "_")
-                
-                # Sanitize source path to act as file_id in S3 key (replace slashes with underscores)
-                file_id = (source or "unknown_file").strip().replace("/", "_").replace("\\", "_")
-                if file_id.startswith("_"):
-                    file_id = file_id[1:]
-                
-                cur.execute("SELECT ip, machine_id, name, hostname FROM servers WHERE id = %s", (server_id,))
-                server_row = cur.fetchone()
-                if server_row and isinstance(server_row, dict):
-                    server_ip = server_row.get("ip") or f"unknown-ip-{server_id}"
-                    raw_name = server_row.get("name") or server_row.get("hostname") or server_row.get("machine_id") or f"server-{server_id}"
-                    machine_id = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', str(raw_name))
-                elif server_row:
-                    server_ip = server_row[0] or f"unknown-ip-{server_id}"
-                    raw_name = server_row[2] if len(server_row) > 2 and server_row[2] else server_row[1] if server_row[1] else f"server-{server_id}"
-                    machine_id = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', str(raw_name))
-                else:
-                    server_ip = f"unknown-ip-{server_id}"
-                    machine_id = f"server-{server_id}"
-
-                # 2. Fetch the actual logs for this specific batch
+            while batches_done < max(1, int(max_batches or 20)):
+                # Inspect oldest 50,000 rows via PK index rather than grouping an entire multi-GB table
                 cur.execute("""
-                    SELECT id, log_type, source, message, created_at 
-                    FROM logs_eviction_queue 
-                    WHERE server_id = %s AND DATE(created_at) = %s AND (log_type = %s OR (log_type IS NULL AND %s IS NULL)) AND (source = %s OR (source IS NULL AND %s IS NULL))
-                """, (server_id, log_date, log_type, log_type, source, source))
-                logs = cur.fetchall()
-                
-                if not logs:
-                    continue
+                    SELECT server_id, log_type, source, DATE(created_at) AS log_date
+                    FROM (
+                        SELECT id, server_id, log_type, source, created_at
+                        FROM logs_eviction_queue
+                        ORDER BY id ASC
+                        LIMIT 50000
+                    ) sub
+                    GROUP BY server_id, log_type, source, DATE(created_at)
+                """)
+                batches = cur.fetchall()
+                if not batches:
+                    if batches_done == 0:
+                        logger.info("No logs in eviction queue to archive.")
+                    break
 
-                log_dicts = []
-                log_ids_to_delete = []
-                for row in logs:
-                    if isinstance(row, dict):
-                        log_dicts.append(dict(row))
-                        log_ids_to_delete.append(row["id"])
+                progressed = False
+                for batch in batches:
+                    if batches_done >= max(1, int(max_batches or 20)):
+                        break
+                    server_id = batch["server_id"] if isinstance(batch, dict) else batch[0]
+                    log_type = batch["log_type"] if isinstance(batch, dict) else batch[1]
+                    source = batch["source"] if isinstance(batch, dict) else batch[2]
+                    log_date = batch["log_date"] if isinstance(batch, dict) else batch[3]
+
+                    safe_log_type = (log_type or "system").replace("/", "_").replace("\\", "_")
+                    file_id = (source or "unknown_file").strip().replace("/", "_").replace("\\", "_")
+                    if file_id.startswith("_"):
+                        file_id = file_id[1:]
+
+                    cur.execute("SELECT ip, machine_id, name, hostname FROM servers WHERE id = %s", (server_id,))
+                    server_row = cur.fetchone()
+                    if server_row and isinstance(server_row, dict):
+                        server_ip = server_row.get("ip") or f"unknown-ip-{server_id}"
+                        raw_name = server_row.get("name") or server_row.get("hostname") or server_row.get("machine_id") or f"server-{server_id}"
+                        machine_id = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', str(raw_name))
+                    elif server_row:
+                        server_ip = server_row[0] or f"unknown-ip-{server_id}"
+                        raw_name = server_row[2] if len(server_row) > 2 and server_row[2] else server_row[1] if server_row[1] else f"server-{server_id}"
+                        machine_id = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', str(raw_name))
                     else:
-                        log_dicts.append({
-                            "id": row[0], "log_type": row[1], "source": row[2], 
-                            "message": row[3], "created_at": str(row[4])
-                        })
-                        log_ids_to_delete.append(row[0])
+                        server_ip = f"unknown-ip-{server_id}"
+                        machine_id = f"server-{server_id}"
 
-                json_data = json.dumps(log_dicts, default=str)
-                compressed_data = gzip.compress(json_data.encode('utf-8'))
+                    cur.execute("""
+                        SELECT id, log_type, source, message, created_at
+                        FROM logs_eviction_queue
+                        WHERE server_id = %s
+                          AND DATE(created_at) = %s
+                          AND (log_type = %s OR (log_type IS NULL AND %s IS NULL))
+                          AND (source = %s OR (source IS NULL AND %s IS NULL))
+                        ORDER BY id ASC
+                        LIMIT %s
+                    """, (server_id, str(log_date), log_type, log_type, source, source, batch_limit))
+                    logs = cur.fetchall()
+                    if not logs:
+                        continue
 
-                dt_obj = log_date if isinstance(log_date, datetime) else datetime.strptime(str(log_date), "%Y-%m-%d")
-                year, month, day = str(dt_obj.year), f"{dt_obj.month:02d}", f"{dt_obj.day:02d}"
-                now = datetime.now()
-                hour = f"{now.hour:02d}"
-                timestamp_str = now.strftime("%H_%M_%S")
-                
-                # S3 Key: strictly for logs
-                s3_key = f"{machine_id}/{server_ip}/logs/{safe_log_type}/{file_id}/{year}/{month}/{day}/{hour}/{timestamp_str}.jsonl.gz"
+                    log_dicts = []
+                    log_ids_to_delete = []
+                    for row in logs:
+                        if isinstance(row, dict):
+                            log_dicts.append(dict(row))
+                            log_ids_to_delete.append(row["id"])
+                        else:
+                            log_dicts.append({
+                                "id": row[0], "log_type": row[1], "source": row[2],
+                                "message": row[3], "created_at": str(row[4])
+                            })
+                            log_ids_to_delete.append(row[0])
 
-                # 5. Upload to S3
-                logger.info(f"Uploading {len(log_dicts)} evicted logs to s3://{S3_BUCKET_NAME}/{s3_key}")
-                s3_client.put_object(
-                    Bucket=S3_BUCKET_NAME,
-                    Key=s3_key,
-                    Body=compressed_data,
-                    ContentType='application/x-gzip'
-                )
+                    json_data = json.dumps(log_dicts, default=str)
+                    compressed_data = gzip.compress(json_data.encode('utf-8'))
 
-                # 6. Delete the uploaded logs from the local eviction queue
-                chunk_size = 1000
-                for i in range(0, len(log_ids_to_delete), chunk_size):
-                    chunk = log_ids_to_delete[i:i + chunk_size]
-                    cur.execute("DELETE FROM logs_eviction_queue WHERE id = ANY(%s)", (chunk,))
-                
-                db_conn.commit()
-                logger.info(f"Successfully archived and deleted {len(log_dicts)} evicted logs for file {file_id}.")
+                    dt_obj = log_date if isinstance(log_date, datetime) else datetime.strptime(str(log_date)[:10], "%Y-%m-%d")
+                    year, month, day = str(dt_obj.year), f"{dt_obj.month:02d}", f"{dt_obj.day:02d}"
+                    now = datetime.now()
+                    hour = f"{now.hour:02d}"
+                    timestamp_str = now.strftime("%H_%M_%S")
+                    batches_done += 1
 
-            # If eviction queue is now completely drained, TRUNCATE to reclaim 100% of table disk space
-            try:
-                cur.execute("SELECT COUNT(*) FROM logs_eviction_queue;")
-                cnt_row = cur.fetchone()
-                rem = cnt_row["count"] if isinstance(cnt_row, dict) else cnt_row[0] if cnt_row else 0
-                if rem == 0:
-                    cur.execute("TRUNCATE TABLE logs_eviction_queue;")
+                    s3_key = f"{machine_id}/{server_ip}/logs/{safe_log_type}/{file_id}/{year}/{month}/{day}/{hour}/{timestamp_str}_{len(log_dicts)}_{batches_done}.jsonl.gz"
+
+                    logger.info(f"Uploading {len(log_dicts)} evicted logs to s3://{S3_BUCKET_NAME}/{s3_key}")
+                    s3_client.put_object(
+                        Bucket=S3_BUCKET_NAME,
+                        Key=s3_key,
+                        Body=compressed_data,
+                        ContentType='application/x-gzip'
+                    )
+
+                    chunk_size = 1000
+                    for i in range(0, len(log_ids_to_delete), chunk_size):
+                        chunk = log_ids_to_delete[i:i + chunk_size]
+                        if is_sqlite:
+                            ph = ",".join(["%s"] * len(chunk))
+                            cur.execute(f"DELETE FROM logs_eviction_queue WHERE id IN ({ph})", tuple(chunk))
+                        else:
+                            cur.execute("DELETE FROM logs_eviction_queue WHERE id = ANY(%s)", (chunk,))
+
                     db_conn.commit()
-                    logger.info("[S3-ARCHIVER] Queue fully drained. Truncated logs_eviction_queue to 0 bytes.")
-            except Exception as tr_e:
-                logger.debug(f"Queue truncate note: {tr_e}")
+                    archived_total += len(log_dicts)
+                    progressed = True
+                    logger.info(f"Successfully archived and deleted {len(log_dicts)} evicted logs for file {file_id}.")
+
+                if not progressed:
+                    break
+
+            # If eviction queue is now completely drained, non-blocking TRUNCATE on PG to reclaim 100% of disk pages
+            if not is_sqlite:
+                try:
+                    cur.execute("SELECT 1 FROM logs_eviction_queue LIMIT 1;")
+                    if cur.fetchone() is None:
+                        cur.execute("SET LOCAL lock_timeout = '500ms';")
+                        cur.execute("TRUNCATE TABLE logs_eviction_queue;")
+                        db_conn.commit()
+                        logger.info("[S3-ARCHIVER] Queue fully drained. Truncated logs_eviction_queue to 0 bytes.")
+                except Exception as tr_e:
+                    logger.debug(f"Queue truncate note: {tr_e}")
+                    try:
+                        db_conn.rollback()
+                    except Exception:
+                        pass
 
     except Exception as e:
         logger.error(f"Error during S3 archival: {e}")
-        db_conn.rollback()
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+    return archived_total
 
 def purge_older_s3_logs(retention_days=90):
     """

@@ -194,24 +194,15 @@ def init_app_siem_schema(conn, schema_snapshot=None):
             except Exception as e_def:
                 logger.debug(f"Partition default creation note: {e_def}")
 
-        # Create rolling daily partitions for 7 days in the past and 30 days ahead
+        # Ensure rolling daily partitions exist ahead of time
         now_dt = datetime.now(timezone.utc)
-        for offset in range(-7, 31):
-            day_start = (now_dt + timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
-            day_end = day_start + timedelta(days=1)
-            part_name = f"app_events_y{day_start.strftime('%Y_m%m_d%d')}"
-            if existing_tables is not None and part_name.lower() in existing_tables:
-                continue
-            try:
-                cur.execute(f"""
-                    CREATE TABLE IF NOT EXISTS {part_name}
-                    PARTITION OF app_events
-                    FOR VALUES FROM ('{day_start.isoformat()}') TO ('{day_end.isoformat()}');
-                """)
-                if existing_tables is not None:
-                    existing_tables.add(part_name.lower())
-            except Exception as e:
-                logger.debug(f"Partition {part_name} creation note: {e}")
+        created_parts = ensure_upcoming_app_events_partitions(
+            conn, days_ahead=30, days_back=7, existing_tables=existing_tables, cur=cur
+        )
+        if created_parts and existing_tables is not None:
+            for offset in range(-7, 31):
+                day_start = (now_dt + timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
+                existing_tables.add(f"app_events_y{day_start.strftime('%Y_m%m_d%d')}".lower())
 
         # Idempotent column check for app_events (MUST RUN BEFORE INDEX CREATION)
         _siem_ensure_cols(conn, cur, "app_events", [
@@ -606,19 +597,92 @@ def start_app_threat_backfill_async():
     threading.Thread(target=_worker, daemon=True, name="app-threat-backfill").start()
 
 
+def ensure_upcoming_app_events_partitions(conn, days_ahead=14, days_back=0, existing_tables=None, cur=None):
+    """Ensure rolling daily app_events partitions exist so events never spill into app_events_default."""
+    if not conn:
+        return 0
+    created = 0
+
+    def _run_with_cur(active_cur):
+        nonlocal created
+        raw = getattr(active_cur, "cursor", active_cur)
+        if "sqlite" in type(raw).__module__.lower():
+            return 0
+        if existing_tables is None:
+            active_cur.execute("SELECT to_regclass('app_events') AS tbl;")
+            reg_row = active_cur.fetchone()
+            reg_val = reg_row.get("tbl") if isinstance(reg_row, dict) else (reg_row[0] if reg_row else None)
+            if not reg_val:
+                return 0
+            active_cur.execute("""
+                SELECT inhrelid::regclass::text AS part_name
+                FROM pg_inherits
+                WHERE inhparent = 'app_events'::regclass;
+            """)
+            existing_set = set()
+            for r in (active_cur.fetchall() or []):
+                pn = (r.get("part_name") if isinstance(r, dict) else r[0] if r else "").replace('"', '').strip().lower()
+                if pn:
+                    existing_set.add(pn)
+        else:
+            existing_set = existing_tables
+
+        now_dt = datetime.now(timezone.utc)
+        for offset in range(-max(0, int(days_back or 0)), max(1, int(days_ahead or 14)) + 1):
+            day_start = (now_dt + timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
+            day_end = day_start + timedelta(days=1)
+            part_name = f"app_events_y{day_start.strftime('%Y_m%m_d%d')}"
+            if part_name.lower() in existing_set:
+                continue
+            try:
+                active_cur.execute(f"""
+                    CREATE TABLE IF NOT EXISTS {part_name}
+                    PARTITION OF app_events
+                    FOR VALUES FROM ('{day_start.isoformat()}') TO ('{day_end.isoformat()}');
+                """)
+                existing_set.add(part_name.lower())
+                created += 1
+            except Exception as e_part:
+                logger.debug(f"Partition {part_name} creation note: {e_part}")
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        if created > 0 and hasattr(conn, "commit"):
+            try:
+                conn.commit()
+            except Exception:
+                pass
+        return created
+
+    try:
+        if cur is not None:
+            return _run_with_cur(cur)
+        with conn.cursor() as local_cur:
+            return _run_with_cur(local_cur)
+    except Exception as e:
+        logger.debug(f"[STORAGE-RETENTION] ensure_upcoming_app_events_partitions note: {e}")
+        return created
+
+
 def purge_expired_app_events_partitions(conn, retention_days=90):
     """
     Automatically drops daily app_events partitions older than retention_days.
-    Instantly reclaims 100% of the disk space without blocking PostgreSQL.
-    Also clears stale temporary eviction queues.
+    Instantly reclaims 100% of the disk space without blocking PostgreSQL,
+    cleans aged spillover in app_events_default, and pre-creates upcoming partitions.
     """
     if not conn:
         return []
     import re
     dropped = []
-    cutoff_date = datetime.now(timezone.utc).date() - timedelta(days=retention_days)
+    ret_days = max(1, int(retention_days or 90))
+    cutoff_date = datetime.now(timezone.utc).date() - timedelta(days=ret_days)
     try:
         with conn.cursor() as cur:
+            raw = getattr(cur, "cursor", cur)
+            if "sqlite" in type(raw).__module__.lower():
+                return []
+
             # Query all inherited partitions of app_events
             cur.execute("""
                 SELECT inhrelid::regclass::text AS part_name
@@ -626,8 +690,12 @@ def purge_expired_app_events_partitions(conn, retention_days=90):
                 WHERE inhparent = 'app_events'::regclass;
             """)
             rows = cur.fetchall()
-            for r in rows:
+            has_default_part = False
+            for r in (rows or []):
                 p_name = (r.get("part_name") if isinstance(r, dict) else r[0] if r else "").replace('"', '').strip()
+                if p_name.lower() == "app_events_default":
+                    has_default_part = True
+                    continue
                 # Format: app_events_yYYYY_mMM_dDD
                 m = re.match(r'^app_events_y(\d{4})_m(\d{2})_d(\d{2})$', p_name)
                 if m:
@@ -637,29 +705,50 @@ def purge_expired_app_events_partitions(conn, retention_days=90):
                         if p_date < cutoff_date:
                             cur.execute(f"DROP TABLE IF EXISTS {p_name};")
                             dropped.append(p_name)
-                            logger.info(f"[STORAGE-RETENTION] Auto-dropped expired partition {p_name} (older than {retention_days} days). Disk space reclaimed.")
+                            logger.info(f"[STORAGE-RETENTION] Auto-dropped expired partition {p_name} (older than {ret_days} days). Disk space reclaimed.")
                     except Exception as parse_e:
                         logger.warning(f"[STORAGE-RETENTION] Error parsing partition {p_name}: {parse_e}")
-            
-            # Also purge old logs_eviction_queue
-            try:
-                cur.execute("TRUNCATE TABLE logs_eviction_queue;")
-                logger.info("[STORAGE-RETENTION] Auto-truncated logs_eviction_queue.")
-            except Exception as ev_e:
-                logger.debug(f"logs_eviction_queue truncate note: {ev_e}")
+
+            # Clean aged rows that ever spilled into app_events_default without wiping current/unexpired rows
+            if has_default_part:
+                for _ in range(10):
+                    try:
+                        cur.execute("""
+                            DELETE FROM app_events_default
+                            WHERE id IN (
+                                SELECT id FROM app_events_default
+                                WHERE event_time < NOW() - make_interval(days => %s)
+                                LIMIT 5000
+                            );
+                        """, (ret_days,))
+                        def_cnt = cur.rowcount if hasattr(cur, "rowcount") and cur.rowcount else 0
+                        conn.commit()
+                        if def_cnt < 5000:
+                            break
+                    except Exception as def_e:
+                        logger.debug(f"app_events_default prune note: {def_e}")
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        break
 
             conn.commit()
+            # Keep upcoming daily partitions populated even across long-running uptime (>30d)
+            ensure_upcoming_app_events_partitions(conn, days_ahead=14, days_back=0, cur=cur)
     except Exception as e:
         logger.error(f"[STORAGE-RETENTION] Error in purge_expired_app_events_partitions: {e}")
-        try: conn.rollback()
-        except: pass
+        try:
+            conn.rollback()
+        except Exception:
+            pass
     return dropped
 
 
-def auto_prune_and_compact_app_events(conn, batch_size=2000, max_batches=8):
+def auto_prune_and_compact_app_events(conn, batch_size=2000, max_batches=8, pushed_retention_days=None):
     """
     Safely purges routine INFO access lines (HTTP 2xx/3xx, DB_LOG)
-    from active app_events partitions in bounded non-blocking batches.
+    from active app_events partitions in bounded non-blocking batches, and trims aged pushed_logs.
     Runs strictly in the background retention leader thread.
     """
     if not conn:
@@ -668,8 +757,13 @@ def auto_prune_and_compact_app_events(conn, batch_size=2000, max_batches=8):
     try:
         import time
         with conn.cursor() as cur:
+            raw = getattr(cur, "cursor", cur)
+            is_sqlite = "sqlite" in type(raw).__module__.lower()
+
             # 1. Bounded batch deletion of routine INFO logs (prevents sustained CPU spikes)
             for _ in range(max_batches):
+                if is_sqlite:
+                    break
                 cur.execute("""
                     DELETE FROM app_events
                     WHERE (id, event_time) IN (
@@ -688,19 +782,31 @@ def auto_prune_and_compact_app_events(conn, batch_size=2000, max_batches=8):
                     break
                 time.sleep(0.25)
 
-            # 2. Keep pushed_logs capped to recent records in bounded chunks (default 14 days)
+            # 2. Keep pushed_logs capped to recent records in bounded chunks (default 7 days)
             try:
-                import os
-                pushed_ret_days = max(1, int(os.getenv("PUSHED_LOGS_RETENTION_DAYS", "14")))
-                for _ in range(10):
-                    cur.execute("""
-                        DELETE FROM pushed_logs
-                        WHERE id IN (
-                            SELECT id FROM pushed_logs
-                            WHERE created_at < NOW() - make_interval(days => %s)
-                            LIMIT 10000
-                        );
-                    """, (pushed_ret_days,))
+                if pushed_retention_days is None:
+                    pushed_ret_days = max(1, int(os.getenv("PUSHED_LOGS_RETENTION_DAYS", "7")))
+                else:
+                    pushed_ret_days = max(1, int(pushed_retention_days))
+                for _ in range(25):
+                    if is_sqlite:
+                        cur.execute("""
+                            DELETE FROM pushed_logs
+                            WHERE id IN (
+                                SELECT id FROM pushed_logs
+                                WHERE created_at < datetime('now', %s)
+                                LIMIT 10000
+                            );
+                        """, (f"-{pushed_ret_days} days",))
+                    else:
+                        cur.execute("""
+                            DELETE FROM pushed_logs
+                            WHERE id IN (
+                                SELECT id FROM pushed_logs
+                                WHERE created_at < NOW() - make_interval(days => %s)
+                                LIMIT 10000
+                            );
+                        """, (pushed_ret_days,))
                     pl_cnt = cur.rowcount if hasattr(cur, 'rowcount') and cur.rowcount else 0
                     conn.commit()
                     if pl_cnt < 10000:
