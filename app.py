@@ -4245,15 +4245,37 @@ def _is_allowed_system_daemon_audit_event(key: str, filename_str: str) -> bool:
 
 def _build_securepulse_audit_rules_snippet() -> str:
     """
-    Shared shell snippet that writes /etc/audit/rules.d/securepulse.rules with cross-distro
-    canonical path resolution and loads into kernel audit without restarting node_push_agent.
-    Used identically by /setup_node.sh and /update_audit_rules.sh (no duplicated rule lists).
+    Shared shell snippet that writes /etc/audit/rules.d/10-securepulse-base.rules
+    and /etc/audit/rules.d/50-securepulse.rules with cross-distro canonical path
+    resolution, never-rules for busy service binaries (java/postgres), human-only
+    directory watches (auid>=1000), backup preservation, and safe rollback.
+    Used identically by /setup_node.sh and /update_audit_rules.sh.
     """
     return """if [ -d /etc/audit/rules.d/ ]; then
-    # Wipe any existing or default OS rules to prevent "Rule exists" compiler crashes during augenrules
-    find /etc/audit/rules.d/ -type f -not -name 'securepulse.rules' -delete 2>/dev/null || true
+    BASE_FILE="/etc/audit/rules.d/10-securepulse-base.rules"
+    RULES_FILE="/etc/audit/rules.d/50-securepulse.rules"
+    LEGACY_RULES_FILE="/etc/audit/rules.d/securepulse.rules"
 
-    RULES_FILE="/etc/audit/rules.d/securepulse.rules"
+    # Remove legacy monolithic file directly (never archive old -f 1 rules into customer backups)
+    rm -f "$LEGACY_RULES_FILE"
+
+    # Preserve any other pre-existing rule files (e.g. CIS hardening) in a timestamped backup
+    BACKUP_DIR="/var/backups/securepulse-audit-$(date +%F-%H%M%S)"
+    BACKED_UP=0
+    for f in /etc/audit/rules.d/*; do
+        [ -f "$f" ] || continue
+        case "$f" in
+            */10-securepulse-base.rules|*/50-securepulse.rules) continue ;;
+        esac
+        if [ "$BACKED_UP" -eq 0 ]; then
+            mkdir -p "$BACKUP_DIR"
+            BACKED_UP=1
+        fi
+        mv -f "$f" "$BACKUP_DIR/"
+    done
+    if [ "$BACKED_UP" -eq 1 ]; then
+        echo "[INFO] Previous audit rule files backed up to $BACKUP_DIR"
+    fi
 
     append_unique_rule() {
         local rule_line="$1"
@@ -4261,8 +4283,6 @@ def _build_securepulse_audit_rules_snippet() -> str:
     }
 
     # Dynamic canonical binary resolution across distros (Ubuntu/Debian vs RHEL/CentOS)
-    # Uses `type -P` so bash builtins (e.g. kill) resolve external binaries when present,
-    # and resolves the real ELF path via readlink -f.
     resolve_canonical_bin() {
         local bin_cmd="$1"
         local resolved_bin=""
@@ -4301,8 +4321,6 @@ def _build_securepulse_audit_rules_snippet() -> str:
         fi
     }
 
-    # Only emit file/directory watches when the path exists on this host so optional paths
-    # (/root/.ssh, /etc/netplan, /application, /data, etc.) never abort auditctl rule loading.
     add_path_watch() {
         local target_path="$1"
         local perms="$2"
@@ -4314,13 +4332,48 @@ def _build_securepulse_audit_rules_snippet() -> str:
         fi
     }
 
-    cat << 'AUDIT_EOF' > "$RULES_FILE"
-# 0. Buffer and Rate Limiting
+    add_user_dir_watch() {
+        local target_dir="$1"
+        local watch_key="$2"
+        if [ -d "$target_dir" ]; then
+            local d_real=""
+            d_real=$(readlink -f "$target_dir" 2>/dev/null || echo "$target_dir")
+            append_unique_rule "-a always,exit -F arch=b64 -F dir=$d_real -F perm=wa -F auid>=1000 -F auid!=-1 -k $watch_key"
+        else
+            echo "[INFO] Skipping missing audit watch path: $target_dir"
+        fi
+    }
+
+    discover_busy_bins() {
+        {
+            for p in /usr/lib/jvm/*/bin/java /usr/lib/jvm/*/jre/bin/java \
+                     /usr/lib/postgresql/*/bin/postgres /usr/pgsql-*/bin/postgres /usr/bin/postgres; do
+                [ -x "$p" ] && echo "$p"
+            done
+            for n in java postgres; do
+                b=$(type -P "$n" 2>/dev/null || true)
+                [ -n "$b" ] && echo "$b"
+            done
+            for pid in $(pgrep -x java 2>/dev/null || true) $(pgrep -x postgres 2>/dev/null || true); do
+                readlink -f "/proc/$pid/exe" 2>/dev/null || true
+            done
+        } | while IFS= read -r p; do [ -n "$p" ] && readlink -f "$p" 2>/dev/null || true; done | sort -u
+    }
+
+    # Base kernel buffer, silent non-blocking overflow, and rate-limiting (sorts first before 50-securepulse.rules)
+    cat << 'BASE_EOF' > "$BASE_FILE"
 -D
 -b 8192
--f 1
+-f 0
+-r 200
 -i
+BASE_EOF
+    if auditctl --help 2>&1 | grep -q backlog_wait_time; then
+        echo "--backlog_wait_time 0" >> "$BASE_FILE"
+    fi
 
+    # Rules file contains rules only (no -D so earlier rules / hardening files are never wiped)
+    cat << 'AUDIT_EOF' > "$RULES_FILE"
 # 4. Kernel Modules (Rootkits)
 -a always,exit -F arch=b64 -S init_module -S finit_module -S delete_module -F auid>=1000 -F auid!=-1 -k modules
 
@@ -4339,10 +4392,7 @@ def _build_securepulse_audit_rules_snippet() -> str:
 # 11. Command Execution Tracking (user attribution for tools attackers/operators abuse)
 # Known shell builtin gaps:
 #   - Interactive bash/sh `kill` without `-9` (e.g. SIGTERM) is a shell builtin and bypasses /bin/kill;
-#     we catch interactive `kill -9` (SIGKILL, a1=9) below via syscall filter while avoiding kill(pid,0) probe floods,
-#     and pkill/killall + external /bin/kill provide full execve coverage.
 #   - `history -c` / `unset HISTFILE` are shell builtins unwatchable via execve;
-#     file watch on /root/.bash_history catches truncation/deletion attempts instead.
 -a always,exit -F arch=b64 -S kill -F a1=9 -F auid>=1000 -F auid!=-1 -k process_kill
 AUDIT_EOF
 
@@ -4399,10 +4449,21 @@ AUDIT_EOF
     add_path_watch /var/log/wtmp wa session
     add_path_watch /var/log/btmp wa session
 
-    # 10. Custom Directory Monitoring
-    add_path_watch /application wa app_mod
-    add_path_watch /data wa data_mod
-    add_path_watch /home wa home_mod
+    # Never-rules FIRST to skip busy java/postgres file writes inside /application and /data
+    # (Placed before dir watches so rename/delete syscall rules above still audit everything)
+    for bin in $(discover_busy_bins); do
+        for d in /application /data; do
+            if [ -d "$d" ]; then
+                d_real=$(readlink -f "$d" 2>/dev/null || echo "$d")
+                append_unique_rule "-a never,exit -F arch=b64 -F exe=$bin -F dir=$d_real"
+            fi
+        done
+    done
+
+    # 10. Custom Directory Monitoring (real logged-in users only: auid>=1000, auid!=-1)
+    add_user_dir_watch /application app_mod
+    add_user_dir_watch /data data_mod
+    add_user_dir_watch /home home_mod
 
     # 11. History Tamper (only when root history exists)
     if [ -e /root/.bash_history ]; then
@@ -4435,15 +4496,26 @@ AUDIT_EOF
 
     if command -v systemctl >/dev/null 2>&1; then
         systemctl is-active --quiet auditd >/dev/null 2>&1 || systemctl start auditd >/dev/null 2>&1 || true
+        # Apply auditd CPUQuota=10% + Nice=5 without restarting auditd or setting MemoryMax
+        mkdir -p /etc/systemd/system/auditd.service.d
+        cat << 'AUDITD_CAP_EOF' > /etc/systemd/system/auditd.service.d/securepulse-limits.conf
+[Service]
+CPUAccounting=yes
+CPUQuota=10%
+Nice=5
+AUDITD_CAP_EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl set-property auditd CPUQuota=10% Nice=5 >/dev/null 2>&1 || true
     fi
 
     if command -v auditctl >/dev/null 2>&1 || command -v augenrules >/dev/null 2>&1; then
         LOAD_OUTPUT=""
         LOAD_RC=0
         if command -v augenrules >/dev/null 2>&1; then
+            augenrules --check >/dev/null 2>&1 || true
             LOAD_OUTPUT=$(augenrules --load 2>&1) || LOAD_RC=$?
         else
-            LOAD_OUTPUT=$(auditctl -R "$RULES_FILE" 2>&1) || LOAD_RC=$?
+            LOAD_OUTPUT=$(auditctl -R "$BASE_FILE" 2>&1 && auditctl -c -R "$RULES_FILE" 2>&1) || LOAD_RC=$?
         fi
         if [ -n "$LOAD_OUTPUT" ]; then
             printf '%s\\n' "$LOAD_OUTPUT" | grep -vE '^(/usr)?/sbin/augenrules: No change$' | sed 's/^/[audit] /' || true
@@ -4457,6 +4529,8 @@ AUDIT_EOF
                 DIRECT_TARGET="$RULES_FILE"
                 if [ -s /etc/audit/audit.rules ]; then
                     DIRECT_TARGET="/etc/audit/audit.rules"
+                else
+                    auditctl -c -R "$BASE_FILE" >/dev/null 2>&1 || true
                 fi
                 DIRECT_RC=0
                 DIRECT_OUT=$(auditctl -c -R "$DIRECT_TARGET" 2>&1) || DIRECT_RC=$?
@@ -4464,6 +4538,7 @@ AUDIT_EOF
                     printf '%s\\n' "$DIRECT_OUT" | sed 's/^/[audit-retry] /'
                 fi
                 if [ "$DIRECT_RC" -ne 0 ] && [ "$DIRECT_TARGET" != "$RULES_FILE" ]; then
+                    auditctl -c -R "$BASE_FILE" >/dev/null 2>&1 || true
                     auditctl -c -R "$RULES_FILE" >/dev/null 2>&1 || true
                 fi
             fi
@@ -4471,6 +4546,18 @@ AUDIT_EOF
             AUDIT_STATUS_NOW=$(auditctl -s 2>/dev/null || true)
             if printf '%s\\n' "$AUDIT_STATUS_NOW" | grep -qE '^enabled 0$'; then
                 auditctl -e 1 >/dev/null 2>&1 || true
+            fi
+
+            echo "$AUDIT_STATUS_NOW" | grep -E 'enabled|rate_limit|backlog_limit|backlog_wait_time' || true
+
+            LOADED_COUNT_FINAL=$(auditctl -l 2>/dev/null | grep -vcE '^(No rules)?$' || true)
+            if [ "${LOADED_COUNT_FINAL:-0}" -lt 5 ] && ! printf '%s\\n' "$AUDIT_STATUS_NOW" | grep -qE '^enabled 2$'; then
+                echo "[ERROR] Audit rules did not load safely (count=${LOADED_COUNT_FINAL:-0}); restoring backup"
+                rm -f "$BASE_FILE" "$RULES_FILE"
+                if [ "$BACKED_UP" -eq 1 ] && [ -d "$BACKUP_DIR" ]; then
+                    mv -f "$BACKUP_DIR"/* /etc/audit/rules.d/ 2>/dev/null || true
+                fi
+                augenrules --load >/dev/null 2>&1 || true
             fi
         fi
     fi
@@ -11434,6 +11521,13 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/usr/bin/python3 -u /opt/securepulse/node_push_agent.py
 Restart=always
 RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+CPUAccounting=yes
+CPUQuota=10%
+MemoryHigh=200M
+MemoryMax=256M
+TasksMax=50
 StandardOutput=append:/var/log/securepulse_agent.log
 StandardError=append:/var/log/securepulse_agent.log
 
@@ -11460,7 +11554,7 @@ echo "[INFO] Manage service: systemctl restart securepulse | systemctl status se
 async def update_audit_rules_script(request: Request):
     """
     Lightweight, standalone audit rules rollout script for existing fleet assets (Option B).
-    Config-only change (/etc/audit/rules.d/securepulse.rules + augenrules --load).
+    Config-only change (/etc/audit/rules.d/10-securepulse-base.rules + 50-securepulse.rules + augenrules --load).
     Requires ZERO agent reinstalls and ZERO agent process restarts.
     """
     rules_snippet = _build_securepulse_audit_rules_snippet()
@@ -11532,17 +11626,17 @@ if [ "$RULES_HEALTH_OK" -eq 1 ]; then
         AFTER_UPTIME=$(ps -o etime= -p "$CURRENT_AGENT_PID" 2>/dev/null | tr -d ' ' || echo "running")
         if [ "$CURRENT_AGENT_PID" = "$AGENT_PID" ]; then
             echo "======================================================================"
-            echo " [VERIFIED] securepulse.rules updated and kernel audit filter active."
+            echo " [VERIFIED] 10-securepulse-base.rules & 50-securepulse.rules updated and kernel audit filter active."
             echo " [VERIFIED] securepulse-agent is UNTOUCHED (PID: $CURRENT_AGENT_PID, Uptime: $BEFORE_UPTIME -> $AFTER_UPTIME)."
             echo "======================================================================"
         else
             echo "======================================================================"
-            echo " [VERIFIED] securepulse.rules loaded into kernel."
+            echo " [VERIFIED] SecurePulse audit rules loaded into kernel."
             echo "======================================================================"
         fi
     else
         echo "======================================================================"
-        echo " [VERIFIED] securepulse.rules updated and kernel audit filter active."
+        echo " [VERIFIED] 10-securepulse-base.rules & 50-securepulse.rules updated and kernel audit filter active."
         echo "======================================================================"
     fi
 else
@@ -11555,6 +11649,65 @@ else
     echo "======================================================================"
     exit 1
 fi
+"""
+    return Response(content=script, media_type="text/x-shellscript")
+
+
+@app.get("/uninstall_agent.sh", response_class=Response)
+@app.head("/uninstall_agent.sh", response_class=Response)
+@app.post("/uninstall_agent.sh", response_class=Response)
+async def uninstall_agent_script(request: Request):
+    """
+    Safe stop/uninstall script: stops & disables SecurePulse units, removes ONLY SecurePulse
+    audit rules (never clears customer rules via auditctl -D), restores backed-up rules if any,
+    reloads augenrules, and removes SecurePulse systemd drop-ins.
+    """
+    script = f"""#!/usr/bin/env bash
+set -e
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "[ERROR] This script must be run as root (sudo)."
+    exit 1
+fi
+
+echo "======================================================================"
+echo " [{APP_BRAND}] Stopping agent & removing SecurePulse audit rules safely"
+echo "======================================================================"
+
+if command -v systemctl >/dev/null 2>&1; then
+    for s in /etc/systemd/system/securepulse*.service /lib/systemd/system/securepulse*.service; do
+        [ -e "$s" ] && systemctl disable --now "$(basename "$s")" 2>/dev/null || true
+    done
+    systemctl stop securepulse securepulse-agent 2>/dev/null || true
+    systemctl disable securepulse securepulse-agent 2>/dev/null || true
+fi
+
+pkill -9 -f "[n]ode_push_agent.py" 2>/dev/null || true
+pkill -9 -f "[/]opt/securepulse-agent/agent.py" 2>/dev/null || true
+pkill -9 -f "[a]pp_collector.py" 2>/dev/null || true
+pkill -9 -f "[/]opt/securepulse/log_forwarder_" 2>/dev/null || true
+
+# Remove ONLY SecurePulse audit rules (never use bare `auditctl -D` which wipes customer rules)
+rm -f /etc/audit/rules.d/10-securepulse-base.rules \
+      /etc/audit/rules.d/50-securepulse.rules \
+      /etc/audit/rules.d/securepulse.rules
+
+latest=$(ls -d /var/backups/securepulse-audit-* 2>/dev/null | tail -1 || true)
+if [ -n "$latest" ] && [ -d "$latest" ]; then
+    cp -a "$latest"/* /etc/audit/rules.d/ 2>/dev/null || true
+    echo "[INFO] Restored prior audit rules from $latest"
+fi
+
+if command -v augenrules >/dev/null 2>&1; then
+    augenrules --load 2>/dev/null || true
+fi
+
+rm -rf /etc/systemd/system/securepulse.service.d /etc/systemd/system/auditd.service.d
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload 2>/dev/null || true
+fi
+
+echo "[SUCCESS] SecurePulse services stopped and audit rule overrides cleanly removed."
 """
     return Response(content=script, media_type="text/x-shellscript")
 
