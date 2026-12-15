@@ -4364,7 +4364,20 @@ def _build_securepulse_audit_rules_snippet() -> str:
             for pid in $(pgrep -f "uvicorn|gunicorn|fastapi" 2>/dev/null || true); do
                 [ "$pid" != "$$" ] && readlink -f "/proc/$pid/exe" 2>/dev/null || true
             done
-        } | while IFS= read -r p; do [ -n "$p" ] && readlink -f "$p" 2>/dev/null || true; done | sort -u
+        } | while IFS= read -r p; do
+            p="${p% (deleted)}"
+            [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ] || continue
+            rp=$(readlink -f "$p" 2>/dev/null || true)
+            [ -n "$rp" ] && [ -f "$rp" ] && [ -x "$rp" ] || continue
+            case "$rp" in
+                /*)
+                    case "$rp" in
+                        *" "*|*"	"*|*"("*|*")"* ) continue ;;
+                    esac
+                    echo "$rp"
+                    ;;
+            esac
+        done | sort -u
     }
 
     # Base kernel buffer, silent non-blocking overflow, and rate-limiting (sorts first before 50-securepulse.rules)
@@ -4459,6 +4472,12 @@ AUDIT_EOF
     # Never-rules FIRST to skip busy java/postgres file writes inside /application and /data
     # (Placed before dir watches so rename/delete syscall rules above still audit everything)
     for bin in $(discover_busy_bins); do
+        case "$bin" in
+            /*)
+                case "$bin" in *" "*|*"("*|*")"* ) continue ;; esac
+                ;;
+            *) continue ;;
+        esac
         for d in /application /data; do
             if [ -d "$d" ]; then
                 d_real=$(readlink -f "$d" 2>/dev/null || echo "$d")

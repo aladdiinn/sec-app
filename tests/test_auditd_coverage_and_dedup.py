@@ -1266,6 +1266,7 @@ exit 0
                 self.assertIn("/bin/postgres -F dir=", busy_rules)
                 self.assertIn("/bin/node -F dir=", busy_rules)
                 self.assertIn("/bin/redis-server -F dir=", busy_rules)
+                self.assertNotIn("(deleted)", busy_rules)
                 self.assertIn("-F auid>=1000 -F auid!=-1 -k app_mod", busy_rules)
                 self.assertIn("-F auid>=1000 -F auid!=-1 -k data_mod", busy_rules)
                 self.assertIn("-F auid>=1000 -F auid!=-1 -k home_mod", busy_rules)
