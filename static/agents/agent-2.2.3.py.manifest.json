@@ -1,0 +1,9 @@
+{
+  "version": "2.2.3",
+  "target_version": "2.2.3",
+  "min_supported_version": "1.6.0",
+  "sha256": "2a6cbe014f3ff2ffd31ae1583ad0b9a3dd6beda598e0efeb809faa2137cd3bf4",
+  "signature": "DQuVpN/NjTxw7rzVL69TiABcypuhN3g8tOvB6wGXrg8DUF6gUodLnNsRhFRFetHH25WftVgj6qHF5D/j/99cAw==",
+  "size": 150622,
+  "public_key": "60183709e8f276193b4ed817e3a8223a2b2bd589f0ebd1899839aa303ee342f0"
+}
