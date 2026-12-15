@@ -4347,15 +4347,22 @@ def _build_securepulse_audit_rules_snippet() -> str:
     discover_busy_bins() {
         {
             for p in /usr/lib/jvm/*/bin/java /usr/lib/jvm/*/jre/bin/java \
-                     /usr/lib/postgresql/*/bin/postgres /usr/pgsql-*/bin/postgres /usr/bin/postgres; do
+                     /usr/lib/postgresql/*/bin/postgres /usr/pgsql-*/bin/postgres /usr/bin/postgres \
+                     /usr/sbin/mysqld /usr/sbin/mariadbd /usr/bin/redis-server /usr/bin/mongod \
+                     /usr/bin/node /usr/local/bin/node /opt/gitlab/embedded/bin/ruby; do
                 [ -x "$p" ] && echo "$p"
             done
-            for n in java postgres; do
+            for n in java postgres mysqld mariadbd redis-server mongod node ruby uvicorn gunicorn; do
                 b=$(type -P "$n" 2>/dev/null || true)
                 [ -n "$b" ] && echo "$b"
             done
-            for pid in $(pgrep -x java 2>/dev/null || true) $(pgrep -x postgres 2>/dev/null || true); do
-                readlink -f "/proc/$pid/exe" 2>/dev/null || true
+            for pname in java postgres mysqld mariadbd redis-server mongod node ruby uvicorn gunicorn; do
+                for pid in $(pgrep -x "$pname" 2>/dev/null || true); do
+                    readlink -f "/proc/$pid/exe" 2>/dev/null || true
+                done
+            done
+            for pid in $(pgrep -f "uvicorn|gunicorn|fastapi" 2>/dev/null || true); do
+                [ "$pid" != "$$" ] && readlink -f "/proc/$pid/exe" 2>/dev/null || true
             done
         } | while IFS= read -r p; do [ -n "$p" ] && readlink -f "$p" 2>/dev/null || true; done | sort -u
     }
@@ -15542,7 +15549,7 @@ def api_app_heartbeat(request: Request, payload: dict = Body(...)):
                 """, (comp["application_id"], comp["application_id"]))
 
             conn.commit()
-            latest_col_ver = "1.9.0"
+            latest_col_ver = "1.9.1"
             try:
                 _col_file = os.path.join(os.path.dirname(__file__), "app_collector", "app_collector.py")
                 with open(_col_file, "r", encoding="utf-8") as _cf:

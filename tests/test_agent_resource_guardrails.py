@@ -295,6 +295,8 @@ class TestAgentResourceGuardrails(unittest.TestCase):
         self.assertEqual(sent[0][0], "/api/agent/heartbeat")
         self.assertTrue(sent[0][1]["cpu_backoff"])
         self.assertIn("cpu_backoff", sent[0][1]["degraded_collectors"])
+        self.assertEqual(app_collector.COLLECTOR_VERSION, "1.9.1")
+        self.assertGreater(app_collector._parse_ver_tuple("1.9.10"), app_collector._parse_ver_tuple("1.9.1"))
 
 
 if __name__ == "__main__":

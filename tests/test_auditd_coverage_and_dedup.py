@@ -1217,11 +1217,16 @@ exit 0
                     with open(os.path.join(etc_dir, fn), "w", encoding="utf-8") as fh:
                         fh.write("x\n")
                 _make_mock_bin(fake_bin, posix_td)
-                for busy_name in ("java", "postgres"):
+                for busy_name in ("java", "postgres", "node", "redis-server"):
                     bp = os.path.join(fake_bin, busy_name)
                     with open(bp, "w", encoding="utf-8", newline="\n") as fh:
                         fh.write("#!/usr/bin/env bash\nexit 0\n")
                     os.chmod(bp, 0o755)
+                for noisy_exec in ("tar", "zip", "base64", "curl"):
+                    np_bin = os.path.join(fake_bin, noisy_exec)
+                    with open(np_bin, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write("#!/usr/bin/env bash\nexit 0\n")
+                    os.chmod(np_bin, 0o755)
                 # Pre-existing hardening rule + legacy monolithic securepulse.rules
                 with open(os.path.join(rules_d, "99-cis.rules"), "w", encoding="utf-8") as fh:
                     fh.write("-w /etc/cis-sentinel -p wa -k cis_sentinel\n")
@@ -1256,9 +1261,11 @@ exit 0
                 with open(os.path.join(rules_d, "50-securepulse.rules"), "r", encoding="utf-8") as fh:
                     busy_rules = fh.read()
 
-                # Busy java/postgres never-rules exist and precede auid>=1000 dir watches
+                # Busy runtime/DB never-rules exist and precede auid>=1000 dir watches
                 self.assertIn("/bin/java -F dir=", busy_rules)
                 self.assertIn("/bin/postgres -F dir=", busy_rules)
+                self.assertIn("/bin/node -F dir=", busy_rules)
+                self.assertIn("/bin/redis-server -F dir=", busy_rules)
                 self.assertIn("-F auid>=1000 -F auid!=-1 -k app_mod", busy_rules)
                 self.assertIn("-F auid>=1000 -F auid!=-1 -k data_mod", busy_rules)
                 self.assertIn("-F auid>=1000 -F auid!=-1 -k home_mod", busy_rules)

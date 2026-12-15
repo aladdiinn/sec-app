@@ -30,7 +30,7 @@ import subprocess
 from collections import Counter, deque
 from datetime import datetime, timezone
 
-COLLECTOR_VERSION = "1.9.0"
+COLLECTOR_VERSION = "1.9.1"
 
 # Configuration defaults (overridden by /etc/securepulse-app/collector.env)
 CONFIG = {
@@ -1157,8 +1157,17 @@ class JournaldTailer:
 
 # ── AUTO-UPDATE ENGINE ────────────────────────────────────────────────────────
 
+def _parse_ver_tuple(ver_str):
+    """Parse dotted numeric collector version for safe semver comparisons."""
+    try:
+        parts = tuple(int(p) for p in re.findall(r'\d+', str(ver_str or ""))[:4])
+        return parts or (0,)
+    except Exception:
+        return (0,)
+
+
 def check_and_apply_auto_update():
-    """Checks for collector script updates from SOC and applies cleanly."""
+    """Checks for collector script updates from SOC, validates syntax, and applies cleanly."""
     soc_url = CONFIG["SOC_URL"].rstrip("/")
     update_url = f"{soc_url}/api/app/collector.py"
     try:
@@ -1169,11 +1178,14 @@ def check_and_apply_auto_update():
             if resp.status == 200:
                 new_code = resp.read().decode("utf-8")
                 m_ver = re.search(r'COLLECTOR_VERSION\s*=\s*["\']([^"\']+)["\']', new_code)
-                if m_ver and m_ver.group(1) > COLLECTOR_VERSION:
+                if m_ver and _parse_ver_tuple(m_ver.group(1)) > _parse_ver_tuple(COLLECTOR_VERSION):
+                    import py_compile
                     script_path = os.path.realpath(__file__)
-                    with open(script_path + ".tmp", "w", encoding="utf-8") as tf:
+                    tmp_path = script_path + ".tmp"
+                    with open(tmp_path, "w", encoding="utf-8") as tf:
                         tf.write(new_code)
-                    os.replace(script_path + ".tmp", script_path)
+                    py_compile.compile(tmp_path, doraise=True)
+                    os.replace(tmp_path, script_path)
                     print(f"[UPDATE] Applied upgrade to {m_ver.group(1)}. Restarting collector...")
                     os.execv(sys.executable, [sys.executable] + sys.argv)
     except Exception:
@@ -1209,7 +1221,7 @@ class HeartbeatWorker(threading.Thread):
                 res = self.session.post("/api/app/heartbeat", hb_payload, CONFIG["ENROLLMENT_TOKEN"])
                 if res.get("code") == 200:
                     print(f"[{datetime.now().strftime('%H:%M:%S')}] [HB] Heartbeat acknowledged by SOC. Monitored files: {len(monitored)}")
-                    if res.get("latest_version") and res.get("latest_version") > COLLECTOR_VERSION:
+                    if res.get("latest_version") and _parse_ver_tuple(res.get("latest_version")) > _parse_ver_tuple(COLLECTOR_VERSION):
                         check_and_apply_auto_update()
                 elif res.get("code") == 401:
                     print(f"[{datetime.now().strftime('%H:%M:%S')}] [WARN] Heartbeat unauthorized (401). Pausing heartbeat for 300s.")

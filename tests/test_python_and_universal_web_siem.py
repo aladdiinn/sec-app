@@ -265,7 +265,7 @@ class TestPythonAndUniversalWebSiem(unittest.TestCase):
             res = app_module.api_app_heartbeat(req, {"token": "tok-py", "version": "1.8.0", "monitored_files": []})
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["latest_version"], app_collector.COLLECTOR_VERSION)
-        self.assertEqual(res["latest_version"], "1.9.0")
+        self.assertEqual(res["latest_version"], "1.9.1")
 
 
 if __name__ == "__main__":

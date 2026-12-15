@@ -2,7 +2,7 @@ import os, sys, time, json, socket, subprocess, glob, re, hashlib, gzip, threadi
 import urllib.request, urllib.error
 from datetime import datetime, timezone
 
-AGENT_VERSION = "2.2.2"
+AGENT_VERSION = "2.2.3"
 APP_BRAND = "BSMART SOC"
 SOC_URL = "https://soc.bsmartone.com:3443".rstrip("/")
 TARGET_IP = "$NODE_IP"
@@ -1855,6 +1855,28 @@ LOCAL_THREAT_INTEL = {
     "131804f87cf57d55eb904f4340d87fa05a413d80b6aaeb44485ebde532392764": "Linux/Mirai.Botnet.Sample"
 }
 
+_SCAN_SKIP_PREFIXES = (
+    "/proc", "/sys", "/dev", "/run", "/var/run", "/media", "/mnt", "/lost+found",
+    "/var/lib/postgresql", "/var/lib/pgsql", "/var/lib/mysql", "/var/lib/mongodb",
+    "/var/lib/docker/overlay2", "/var/lib/containerd", "/var/log/audit",
+    "/data/pgsql", "/data/mysql", "/data/mongodb",
+    "/application/soc/soc-db", "/application/postgres", "/application/containerd", "/application/docker",
+)
+
+def _is_heavy_db_or_virtual_dir(path_str):
+    """Return True for virtual mounts, container layers, audit logs, and DB storage dirs."""
+    if not path_str:
+        return False
+    norm = os.path.normpath(str(path_str)).replace("\\", "/").lower().rstrip("/")
+    if not norm:
+        return False
+    for pfx in _SCAN_SKIP_PREFIXES:
+        if norm == pfx or norm.startswith(pfx + "/"):
+            return True
+    if norm.startswith("/data/pg") or norm.startswith("/data/postgres"):
+        return True
+    return False
+
 def discover_ordered_path_segments(custom_paths=None, exclusions=None):
     """
     Returns whole filesystem walked as an ordered list of path segments:
@@ -1875,10 +1897,7 @@ def discover_ordered_path_segments(custom_paths=None, exclusions=None):
         "/usr/local",
         "/application"
     ]
-    VIRTUAL_OR_PSEUDO_DIRS = {
-        "/proc", "/sys", "/dev", "/run", "/var/run", "/media", "/mnt", "/lost+found",
-        "/var/lib/postgresql", "/var/lib/mysql", "/var/lib/docker/overlay2", "/var/lib/containerd"
-    }
+    VIRTUAL_OR_PSEUDO_DIRS = set(_SCAN_SKIP_PREFIXES)
 
     ordered = []
     seen = set()
@@ -1901,11 +1920,11 @@ def discover_ordered_path_segments(custom_paths=None, exclusions=None):
     try:
         for entry in os.listdir("/"):
             top_p = os.path.join("/", entry)
-            if top_p in VIRTUAL_OR_PSEUDO_DIRS or entry in ("proc", "sys", "dev", "run", "media", "mnt", "lost+found"):
+            if top_p in VIRTUAL_OR_PSEUDO_DIRS or _is_heavy_db_or_virtual_dir(top_p) or entry in ("proc", "sys", "dev", "run", "media", "mnt", "lost+found"):
                 continue
             if os.path.isdir(top_p) and not os.path.islink(top_p):
                 rtp = os.path.realpath(top_p)
-                if rtp not in seen and rtp != "/" and not is_path_excluded(rtp, exclusions):
+                if rtp not in seen and rtp != "/" and not is_path_excluded(rtp, exclusions) and not _is_heavy_db_or_virtual_dir(rtp):
                     seen.add(rtp)
                     ordered.append(rtp)
     except Exception:
@@ -2119,8 +2138,11 @@ def hash_file_stream(fpath, st=None, max_size_cap=200*1024*1024, cache=None):
 
     return h_sha256.hexdigest(), h_md5.hexdigest(), has_eicar_sig, None
 
+_last_iowait_stat = None
+
 def adaptive_throttle_pause(max_wait=1.0):
-    """Adaptive throttle: samples load average and iowait; pauses when host exceeds thresholds."""
+    """Adaptive throttle: samples load average, host CPU >= 85%, and live delta iowait; pauses cleanly."""
+    global _last_iowait_stat
     paused = False
     try:
         if hasattr(os, "getloadavg"):
@@ -2132,6 +2154,12 @@ def adaptive_throttle_pause(max_wait=1.0):
     except Exception:
         pass
     try:
+        if get_cpu_percent() >= CPU_BACKOFF_HIGH_PCT:
+            time.sleep(min(1.0, max_wait))
+            paused = True
+    except Exception:
+        pass
+    try:
         if os.path.exists("/proc/stat"):
             with open("/proc/stat", "r") as pf:
                 line = pf.readline()
@@ -2139,7 +2167,14 @@ def adaptive_throttle_pause(max_wait=1.0):
                 if len(parts) >= 6:
                     iowait = float(parts[5])
                     total = sum(float(x) for x in parts[1:8])
-                    if total > 0 and (iowait / total) > 0.20:
+                    io_pct = 0.0
+                    if _last_iowait_stat is not None:
+                        prev_io, prev_tot = _last_iowait_stat
+                        dt = total - prev_tot
+                        if dt > 0:
+                            io_pct = (iowait - prev_io) / dt
+                    _last_iowait_stat = (iowait, total)
+                    if io_pct > 0.20:
                         time.sleep(min(0.5, max_wait))
                         paused = True
     except Exception:
@@ -2220,8 +2255,10 @@ def _execute_full_scan(trigger_type="scheduled", custom_paths=None, exclusions=N
         print(f"[{APP_BRAND} Agent] Resuming scan from checkpoint at segment {start_segment_idx}.", flush=True)
 
     EXCLUDE_DIR_NAMES = {
-        ".git", "node_modules", "proc", "sys", ".venv", "venv", "__pycache__"
+        ".git", "node_modules", "proc", "sys", ".venv", "venv", "__pycache__",
+        "pg_wal", "pg_xlog", "pg_tblspc", "pg_stat_tmp", "pg_subtrans", "lost+found"
     }
+    explicit_custom_roots = {os.path.realpath(c) for c in (custom_paths or []) if c}
 
     try:
         for seg_idx, dir_path in enumerate(target_paths):
@@ -2259,6 +2296,8 @@ def _execute_full_scan(trigger_type="scheduled", custom_paths=None, exclusions=N
                     if os.path.islink(d_path) or d.lower() in EXCLUDE_DIR_NAMES:
                         continue
                     if is_path_excluded(d_path, exclusions):
+                        continue
+                    if _is_heavy_db_or_virtual_dir(d_path) and os.path.realpath(d_path) not in explicit_custom_roots:
                         continue
                     try:
                         d_st = os.stat(d_path)
