@@ -4368,7 +4368,7 @@ def _build_securepulse_audit_rules_snippet() -> str:
 -r 200
 -i
 BASE_EOF
-    if auditctl --help 2>&1 | grep -q backlog_wait_time; then
+    if auditctl --backlog_wait_time 0 >/dev/null 2>&1 || auditctl --help 2>&1 | grep -q backlog_wait_time; then
         echo "--backlog_wait_time 0" >> "$BASE_FILE"
     fi
 
@@ -4504,8 +4504,30 @@ CPUAccounting=yes
 CPUQuota=10%
 Nice=5
 AUDITD_CAP_EOF
+        # Apply agent CPU/Memory/Nice caps to existing units without restarting the running agent
+        for sp_unit in securepulse securepulse-agent; do
+            if [ -e "/etc/systemd/system/${sp_unit}.service" ] || [ -e "/lib/systemd/system/${sp_unit}.service" ]; then
+                mkdir -p "/etc/systemd/system/${sp_unit}.service.d"
+                cat << 'SP_CAP_EOF' > "/etc/systemd/system/${sp_unit}.service.d/securepulse-limits.conf"
+[Service]
+Nice=10
+IOSchedulingClass=idle
+CPUAccounting=yes
+CPUQuota=10%
+MemoryHigh=200M
+MemoryMax=256M
+TasksMax=50
+SP_CAP_EOF
+            fi
+        done
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl set-property auditd CPUQuota=10% Nice=5 >/dev/null 2>&1 || true
+        for sp_unit in securepulse securepulse-agent; do
+            if systemctl is-active --quiet "$sp_unit" >/dev/null 2>&1; then
+                systemctl set-property "$sp_unit" CPUAccounting=yes CPUQuota=10% MemoryHigh=200M MemoryMax=256M TasksMax=50 >/dev/null 2>&1 || true
+                systemctl set-property "$sp_unit" Nice=10 >/dev/null 2>&1 || true
+            fi
+        done
     fi
 
     if command -v auditctl >/dev/null 2>&1 || command -v augenrules >/dev/null 2>&1; then
@@ -11702,7 +11724,7 @@ if command -v augenrules >/dev/null 2>&1; then
     augenrules --load 2>/dev/null || true
 fi
 
-rm -rf /etc/systemd/system/securepulse.service.d /etc/systemd/system/auditd.service.d
+rm -rf /etc/systemd/system/securepulse.service.d /etc/systemd/system/securepulse-agent.service.d /etc/systemd/system/auditd.service.d
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload 2>/dev/null || true
 fi

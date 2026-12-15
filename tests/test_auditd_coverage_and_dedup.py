@@ -1106,7 +1106,10 @@ class TestAuditdCoverageAndDedup(unittest.TestCase):
                     "augenrules": "#!/usr/bin/env bash\necho '/usr/sbin/augenrules: No change'\nexit 0\n",
                     "auditctl": f"""#!/usr/bin/env bash
 if [ "$1" = "--help" ]; then
-    echo "usage: auditctl ... --backlog_wait_time ..."
+    echo "usage: auditctl [options]"
+    exit 0
+fi
+if [ "$1" = "--backlog_wait_time" ]; then
     exit 0
 fi
 if [ "$1" = "-c" ] && [ "$2" = "-R" ]; then
@@ -1326,6 +1329,9 @@ exit 0
         self.assertIn("Nice=5", auditd_cap_block)
         self.assertNotIn("MemoryMax", auditd_cap_block, "Must NEVER set MemoryMax on auditd daemon")
         self.assertIn("systemctl set-property auditd CPUQuota=10% Nice=5", snippet)
+        self.assertIn("SP_CAP_EOF", snippet)
+        self.assertIn("CPUQuota=10% MemoryHigh=200M MemoryMax=256M TasksMax=50", snippet)
+        self.assertIn("for sp_unit in securepulse securepulse-agent; do", snippet)
 
         # 3. Verify /uninstall_agent.sh removes only SecurePulse files and never calls bare auditctl -D
         coro_un = app_module.uninstall_agent_script(MockRequest())
@@ -1349,6 +1355,7 @@ exit 0
             "/var/backups/securepulse-audit-*",
             "augenrules --load",
             "/etc/systemd/system/securepulse.service.d",
+            "/etc/systemd/system/securepulse-agent.service.d",
             "/etc/systemd/system/auditd.service.d",
             "systemctl daemon-reload",
         ):
