@@ -6160,6 +6160,23 @@ def _analyze_application_and_db_logs(server_id, data):
                     f'Application Log Alert — {inst_label}' if inst_label else 'Application Log Alert',
                     f'Detection Rule [Tomcat Application Error]{src_suffix}: {line[:220]}'
                 )
+            elif re.search(r'(?:sms\s+send\s+skipped\s+for\s+ip|exceeded\s+\d+\s+sms\s+per\s+hour)', line, re.IGNORECASE):
+                _set_pending_alert_context(server_id, "OTP_SMS_FLOOD", {
+                    "event_ts": time.time(),
+                    "tomcat_instance": inst_label,
+                    "log_source": clean_src,
+                    "evidence_data": {
+                        "source": "tomcat_log",
+                        "rule_id": "APP-OTP-FLOOD",
+                        "tomcat_instance": inst_label,
+                        "log_source": clean_src,
+                    },
+                })
+                _create_alert_dedup(
+                    server_id, 'OTP_SMS_FLOOD', 'high',
+                    f'OTP SMS Flooding Blocked — {inst_label}' if inst_label else 'OTP SMS Flooding Blocked',
+                    f'Detection Rule [OTP SMS Flood]{src_suffix}: {line[:220]}'
+                )
 
 def _check_threat_intel(server_id, data):
     """Detection: Check commands, events, and logins against known Threat Intel IOCs."""
@@ -15763,13 +15780,29 @@ def is_approved_db_grant_all_context(db_user: Optional[str], app_id: Optional[in
     return True
 
 RECORD_PARAM_RE = re.compile(
-    r'(?:\?|&)(?:[a-zA-Z0-9_-]*(?:id|no|num|key|code|record|account|meter|user|consumer|entity|kno|cno))[=]([0-9a-zA-Z_-]+)',
+    r'(?:\?|&)(?:[a-zA-Z0-9_-]*(?:id|no|num|key|code|record|account|meter|user|consumer|entity|kno|cno))[=]([0-9a-zA-Z_%.-]+)',
     re.I
 )
 
 # In-memory sliding tracker for mass parameter enumeration (IDOR / Scraping detection)
 _scraping_tracker = {}
 _scraping_lock = threading.Lock()
+
+# In-memory sliding tracker for per-IP HTTP request floods (W16) & LoginController KNo bursts
+_http_flood_tracker = {}
+_http_flood_lock = threading.Lock()
+_kno_enum_tracker = {}
+_kno_enum_lock = threading.Lock()
+_OTP_SMS_FLOOD_SERVER_RE = re.compile(
+    r'(?:sms\s+send\s+skipped\s+for\s+ip\s*\[?([0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)\]?.*exceeded\s+\d+\s+sms|'
+    r'exceeded\s+\d+\s+sms\s+per\s+hour.*?(?:ip[:=\s\[]+([0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]+))|'
+    r'otp.*?(?:rate.?limit|exceeded|skipped).*?(?:ip[:=\s\[]+([0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)))',
+    re.IGNORECASE,
+)
+_CATALINA_LOGIN_IP_SERVER_RE = re.compile(
+    r'LoginController\s*:\s*IP\s+([0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)',
+    re.IGNORECASE,
+)
 
 # In-memory sliding tracker for SQL injection velocity / multi-signal escalation
 _sqli_tracker = {}
@@ -16333,6 +16366,29 @@ def evaluate_web_security_event(method: str, path: str, status: int, user: str, 
             sig = [f"Measured bytes_sent: {mb_size} MB >= 15 MB threshold", f"HTTP {status}", f"Network zone: {network_zone}"]
             return "DATA_EXFILTRATION", sev, f"Massive Data Exfiltration Confirmed ({mb_size}MB Payload HTTP 200)", "T1005 - Data from Local System", make_evidence("W14", "Massive Data Exfiltration", conf, why, sig, "Scheduled monthly business report export.", "Verify if user was authorized to perform bulk export.")
 
+    # 12. External Per-IP HTTP Request Flood (W16: >= 120 non-static requests in 60s)
+    if not is_internal and ip and ip not in ("-", "unknown") and not STATIC_EXT_RE.search(clean_p):
+        now_t = time.time()
+        fkey = (app_id or 0, ip)
+        fire_flood = False
+        req_cnt = 0
+        with _http_flood_lock:
+            st_f = _http_flood_tracker.setdefault(fkey, {"hits": [], "last_alert": 0.0})
+            st_f["hits"] = [h for h in st_f["hits"] if now_t - h[0] < 60.0]
+            st_f["hits"].append((now_t, clean_p[:60]))
+            req_cnt = len(st_f["hits"])
+            if req_cnt >= 120 and (now_t - st_f["last_alert"] >= 120.0):
+                st_f["last_alert"] = now_t
+                fire_flood = True
+            if len(_http_flood_tracker) > 4096:
+                for dk in [k for k, v in _http_flood_tracker.items() if not v["hits"]]:
+                    _http_flood_tracker.pop(dk, None)
+        if fire_flood:
+            sev = "high"
+            why = f"External IP {ip} sent {req_cnt} non-static HTTP requests in 60 seconds targeting '{clean_p}'."
+            sig = [f"Request velocity: {req_cnt}/60s >= 120 threshold", f"Network zone: {network_zone}", f"Endpoint: {method_upper} {clean_p}"]
+            return "HTTP_FLOOD", sev, f"HTTP Request Flood Detected ({req_cnt} reqs/min from {ip})", "T1499 - Endpoint Denial of Service", make_evidence("W16", "HTTP Request Flood", "HIGH", why, sig, "Bursty legitimate mobile NAT/proxy gateway or authorized load test.", "Inspect request paths & User-Agents; rate-limit IP at WAF/Nginx if abusive.", matched_val=f"{req_cnt} reqs/60s", thresh_val="120 reqs / 60s")
+
     return "HTTP_ACCESS", "info", None, None, {}
 
 PG_LOG_PATTERNS = [
@@ -16670,6 +16726,62 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 highest_severity = "high"
             continue
 
+        edge_ev_type = str(ev.get("event_type") or "").upper() if isinstance(ev, dict) else ""
+        if edge_ev_type in ("HTTP_FLOOD", "API_KNO_ENUMERATION", "OTP_SMS_FLOOD"):
+            edge_ip = (ev.get("client_ip") or "").strip() or None
+            edge_msg = redact_sensitive_params(raw_line)
+            if edge_ev_type == "HTTP_FLOOD":
+                req_c = int(ev.get("request_count") or 0)
+                top_p = str(ev.get("top_paths") or "/")
+                rule_t = f"HTTP Request Flood Detected ({req_c} reqs/min from {edge_ip or 'unknown'})"
+                mitre_t = "T1499 - Endpoint Denial of Service"
+                why_t = f"External IP {edge_ip or 'unknown'} triggered collector-side HTTP flood threshold ({req_c} requests in 60s across {top_p})."
+                edge_path = top_p[:500]
+            elif edge_ev_type == "API_KNO_ENUMERATION":
+                req_c = int(ev.get("request_count") or 0)
+                uniq_ids = int(ev.get("distinct_ids") or 0)
+                rule_t = f"Consumer KNo / Account Enumeration Burst ({edge_ip or 'unknown'})"
+                mitre_t = "T1087 - Account Discovery / API Harvesting"
+                why_t = f"External IP {edge_ip or 'unknown'} ran {req_c} rapid consumer/KNo lookups ({uniq_ids or req_c} hits) in short succession."
+                edge_path = str(ev.get("file") or "/getPaymentDetailsByKno")[:500]
+            else:
+                rule_t = f"OTP SMS Flooding Blocked ({edge_ip or 'unknown'})"
+                mitre_t = "T1499 - Endpoint Denial of Service"
+                why_t = f"Application rate limiter blocked repeated OTP SMS triggers from IP {edge_ip or 'unknown'}."
+                edge_path = str(ev.get("file") or "/otp")[:500]
+
+            ev_safe = dict(ev, line=edge_msg)
+            bulk_events.append((
+                now_dt, actual_app_id, comp_id, node_name, source_type, edge_ev_type,
+                edge_ip, None, None, edge_path, None, 0, "high", psycopg2.extras.Json(ev_safe),
+                None, None, edge_msg[:500]
+            ))
+            security_incidents_to_process.append({
+                "type": "web",
+                "sev": "high",
+                "rule_title": rule_t,
+                "mitre_tag": mitre_t,
+                "attacker_key": f"ip:{edge_ip or 'unknown'}",
+                "user": None,
+                "ip": edge_ip,
+                "raw_path": edge_path,
+                "summary": why_t[:240],
+                "raw_line": edge_msg,
+                "event_type": edge_ev_type,
+                "evidence": {
+                    "rule_id": edge_ev_type,
+                    "rule_name": rule_t,
+                    "confidence": "HIGH",
+                    "why_it_fired": why_t,
+                    "matched_fields": {"source_ip": edge_ip, "path": edge_path},
+                    "raw_log_redacted": edge_msg,
+                },
+                "confidence": "HIGH",
+            })
+            if highest_severity != "critical":
+                highest_severity = "high"
+            continue
+
         # 1. PostgreSQL log evaluation
         if source_type in ("postgres", "database") or role == "database":
             proj_id = comp.get("project_id") if isinstance(comp, dict) else None
@@ -16822,8 +16934,45 @@ def api_app_events(request: Request, payload: dict = Body(...)):
         cat_excerpt = None
         cat_ctx = None
 
-        # High-fidelity fatal JVM/Tomcat & Python runtime error detection evaluated BEFORE startup/framework exclusions
-        if "OUTOFMEMORYERROR" in cat_upper or "STACKOVERFLOWERROR" in cat_upper:
+        # Evaluate OTP SMS flood & LoginController KNo bursts directly from raw app logs as well
+        else_block_otp = _OTP_SMS_FLOOD_SERVER_RE.search(raw_line)
+        else_block_kno = _CATALINA_LOGIN_IP_SERVER_RE.search(raw_line) if not else_block_otp else None
+        if else_block_otp:
+            cat_ip = next((g for g in else_block_otp.groups() if g), None)
+            ev_type = "OTP_SMS_FLOOD"
+            sev = "high"
+            rule_title = f"OTP SMS Flooding Blocked ({cat_ip or 'unknown'})"
+            mitre_tag = "T1499 - Endpoint Denial of Service"
+            url_path = "/otp"
+            cat_excerpt = redact_sensitive_params(raw_line)[:500]
+        elif else_block_kno:
+            cat_ip = else_block_kno.group(1).strip()
+            if not is_ip_internal(cat_ip, project_id=comp.get("project_id") if isinstance(comp, dict) else None):
+                now_k = time.time()
+                fire_kno = False
+                hit_cnt = 0
+                kkey = (actual_app_id, cat_ip)
+                with _kno_enum_lock:
+                    ks = _kno_enum_tracker.setdefault(kkey, {"hits": [], "last_alert": 0.0})
+                    ks["hits"] = [ts for ts in ks["hits"] if now_k - ts < 60.0]
+                    ks["hits"].append(now_k)
+                    in_10s = sum(1 for ts in ks["hits"] if now_k - ts <= 10.0)
+                    hit_cnt = in_10s if in_10s >= 10 else len(ks["hits"])
+                    if (in_10s >= 10 or len(ks["hits"]) >= 25) and (now_k - ks["last_alert"] >= 120.0):
+                        ks["last_alert"] = now_k
+                        fire_kno = True
+                if fire_kno:
+                    ev_type = "API_KNO_ENUMERATION"
+                    sev = "high"
+                    rule_title = f"Consumer KNo / Account Enumeration Burst ({hit_cnt} hits from {cat_ip})"
+                    mitre_tag = "T1087 - Account Discovery / API Harvesting"
+                    url_path = "/getPaymentDetailsByKno"
+                    cat_excerpt = redact_sensitive_params(raw_line)[:500]
+                else:
+                    continue
+            else:
+                continue
+        elif "OUTOFMEMORYERROR" in cat_upper or "STACKOVERFLOWERROR" in cat_upper:
             ev_type = "TOMCAT_CRITICAL_ERROR"
             sev = "critical"
             ev_raw_src = ev.get("file") or ev.get("log_path") or ev.get("path") or ev.get("log_source") or ev.get("source") or ""
@@ -16960,7 +17109,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
         elif sev == "high" and highest_severity != "critical":
             highest_severity = "high"
 
-        if sev in ("medium", "high", "critical") and (cat_ip or cat_user or ev_type in ("TOMCAT_CRITICAL_ERROR", "APP_CRITICAL_ERROR")):
+        if sev in ("medium", "high", "critical") and (cat_ip or cat_user or ev_type in ("TOMCAT_CRITICAL_ERROR", "APP_CRITICAL_ERROR", "OTP_SMS_FLOOD", "API_KNO_ENUMERATION")):
             app_oom_src_note = ""
             app_oom_inst_key = ""
             if ev_type in ("TOMCAT_CRITICAL_ERROR", "APP_CRITICAL_ERROR"):
@@ -17311,6 +17460,18 @@ def explainItem(item_type: str, item: dict) -> dict:
             why = "Flagged because PostgreSQL reported connection slot exhaustion ('too many connections' / reserved for SUPERUSER) (MITRE ATT&CK T1499)."
             impact = "High: Application queries may fail due to connection pool exhaustion."
             recommendation = "Inspect active pg_stat_activity connections, pool sizing, and idle-in-transaction sessions."
+        elif ev_type == "HTTP_FLOOD":
+            why = "Flagged because a single external IP exceeded 120 non-static HTTP requests within 60 seconds (MITRE ATT&CK T1499 - Endpoint Denial of Service)."
+            impact = "High: Sustained automated HTTP flood can exhaust Tomcat worker threads, DB connections, or trigger OutOfMemoryError."
+            recommendation = "Verify whether this IP is an authorized gateway/NAT proxy; if abusive, rate-limit or block at the edge reverse proxy/WAF."
+        elif ev_type == "API_KNO_ENUMERATION":
+            why = "Flagged because an external IP rapidly queried multiple consumer/KNo billing accounts (getPaymentDetailsByKno / downloadBill) in a short burst (MITRE ATT&CK T1087)."
+            impact = "High: Automated consumer account harvesting / bill scraping or partner bot flood."
+            recommendation = "Verify IP ownership against authorized biller/e-Mitra partners and enforce per-IP rate limits and CAPTCHA/token throttling."
+        elif ev_type == "OTP_SMS_FLOOD":
+            why = "Flagged because the application rate limiter blocked excessive OTP SMS requests from this IP (MITRE ATT&CK T1499)."
+            impact = "High: SMS pumping / OTP toll fraud or automated account enumeration attempt."
+            recommendation = "Rate-limit or block offending IP at the edge gateway and enforce CAPTCHA before OTP generation."
         else:
             why = f"Monitored application telemetry event ({ev_type})."
             impact = f"{severity.capitalize()}: Standard operational request tracking."

@@ -23,10 +23,11 @@ import re
 import glob
 import random
 import http.client
+import ipaddress
 import urllib.parse
 import threading
 import subprocess
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timezone
 
 COLLECTOR_VERSION = "1.9.0"
@@ -681,6 +682,211 @@ def is_routine_access_line(raw_line: str) -> bool:
         return False
     return True
 
+HTTP_FLOOD_THRESHOLD_60S = 120
+KNO_ENUM_THRESHOLD_10S = 10
+KNO_ENUM_THRESHOLD_60S = 25
+EDGE_ALERT_COOLDOWN_SEC = 120.0
+
+_OTP_SMS_FLOOD_RE = re.compile(
+    r'(?:sms\s+send\s+skipped\s+for\s+ip\s*\[?([0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)\]?.*exceeded\s+\d+\s+sms|'
+    r'exceeded\s+\d+\s+sms\s+per\s+hour.*?(?:ip[:=\s\[]+([0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]+))|'
+    r'otp.*?(?:rate.?limit|exceeded|skipped).*?(?:ip[:=\s\[]+([0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)))',
+    re.IGNORECASE,
+)
+_CATALINA_LOGIN_IP_RE = re.compile(
+    r'LoginController\s*:\s*IP\s+([0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)',
+    re.IGNORECASE,
+)
+_ACCESS_KNO_PARAM_RE = re.compile(
+    r'(?:\?|&)(?:kno|accountNo|account|consumerId|consumerNo|rrNo)=([^&\s]+)',
+    re.IGNORECASE,
+)
+
+
+def _is_external_public_ip(ip_str: str) -> bool:
+    """Return True strictly for valid globally routable public IPs (excludes proxy/LAN IPs)."""
+    if not ip_str:
+        return False
+    raw = ip_str.split(",")[0].strip().strip("[]")
+    try:
+        addr = ipaddress.ip_address(raw)
+        return not (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        )
+    except Exception:
+        return False
+
+
+class EdgeSecurityTracker:
+    """
+    Bounded in-memory sliding-window detector for per-IP HTTP floods, KNo API enumeration,
+    and OTP SMS flooding while routine 2xx access logs remain aggregated.
+    """
+
+    def __init__(self, max_ips: int = 4096):
+        self.max_ips = max_ips
+        self.http_hits = {}    # ip -> deque of (ts, clean_path)
+        self.kno_hits = {}     # ip -> deque of (ts, id_token)
+        self.cooldowns = {}    # (rule_name, ip) -> last_alert_ts
+
+    def _prune_ip_map(self, mapping: dict, now: float, window_sec: float):
+        if len(mapping) <= self.max_ips:
+            return
+        cutoff = now - window_sec
+        stale = [k for k, dq in mapping.items() if not dq or dq[-1][0] < cutoff]
+        for k in stale:
+            mapping.pop(k, None)
+        while len(mapping) > self.max_ips:
+            oldest_key = next(iter(mapping))
+            mapping.pop(oldest_key, None)
+
+    def _in_cooldown(self, rule_name: str, ip: str, now: float, cooldown_sec: float = EDGE_ALERT_COOLDOWN_SEC) -> bool:
+        key = (rule_name, ip)
+        last_ts = self.cooldowns.get(key, 0.0)
+        if now - last_ts < cooldown_sec:
+            return True
+        self.cooldowns[key] = now
+        if len(self.cooldowns) > self.max_ips:
+            cutoff = now - cooldown_sec
+            for k in [ck for ck, ts in self.cooldowns.items() if ts < cutoff]:
+                self.cooldowns.pop(k, None)
+        return False
+
+    def observe_http_access(self, raw_line: str, method: str, raw_path: str, status_code: str, source_type: str, filepath: str, now: float = None) -> list:
+        """Inspect parsed HTTP access line and emit HTTP_FLOOD / API_KNO_ENUMERATION alerts if thresholds trip."""
+        now = time.time() if now is None else now
+        client_ip = (raw_line or "").split(None, 1)[0].split(",")[0].strip().strip("[]")
+        if not _is_external_public_ip(client_ip):
+            return []
+
+        clean_path = (raw_path or "/").split("?")[0]
+        if STATIC_EXT_RE.search(clean_path) and str(status_code) in ("200", "304"):
+            return []
+
+        alerts = []
+        dq = self.http_hits.setdefault(client_ip, deque())
+        dq.append((now, clean_path[:80]))
+        cutoff_60 = now - 60.0
+        while dq and dq[0][0] < cutoff_60:
+            dq.popleft()
+        self._prune_ip_map(self.http_hits, now, 60.0)
+
+        if len(dq) >= HTTP_FLOOD_THRESHOLD_60S and not self._in_cooldown("HTTP_FLOOD", client_ip, now):
+            top = ", ".join(f"{p}({c})" for p, c in Counter(p for _, p in dq).most_common(3))
+            alerts.append({
+                "source": source_type,
+                "file": filepath,
+                "event_type": "HTTP_FLOOD",
+                "client_ip": client_ip,
+                "request_count": len(dq),
+                "top_paths": top,
+                "line": f"[SOC-EDGE] HTTP_FLOOD ip={client_ip} count={len(dq)}/60s method={method} top_paths={top}",
+                "captured_at": datetime.now(timezone.utc).isoformat(),
+            })
+
+        m_kno = _ACCESS_KNO_PARAM_RE.search(raw_path or "")
+        if m_kno:
+            kno_alert = self._record_kno_hit(client_ip, m_kno.group(1)[:64], clean_path, source_type, filepath, now)
+            if kno_alert:
+                alerts.append(kno_alert)
+        return alerts
+
+    def _record_kno_hit(self, client_ip: str, token_val: str, endpoint: str, source_type: str, filepath: str, now: float):
+        dq = self.kno_hits.setdefault(client_ip, deque())
+        dq.append((now, token_val))
+        cutoff_60 = now - 60.0
+        while dq and dq[0][0] < cutoff_60:
+            dq.popleft()
+        self._prune_ip_map(self.kno_hits, now, 60.0)
+
+        recent_10 = [val for ts, val in dq if now - ts <= 10.0]
+        distinct_10 = len(set(recent_10))
+        distinct_60 = len(set(val for _, val in dq))
+        burst_hit = len(recent_10) >= KNO_ENUM_THRESHOLD_10S and distinct_10 >= 5
+        sustained_hit = len(dq) >= KNO_ENUM_THRESHOLD_60S and distinct_60 >= 15
+        if (burst_hit or sustained_hit) and not self._in_cooldown("API_KNO_ENUMERATION", client_ip, now):
+            win = "10s" if burst_hit else "60s"
+            cnt = len(recent_10) if burst_hit else len(dq)
+            uniq_cnt = distinct_10 if burst_hit else distinct_60
+            return {
+                "source": source_type,
+                "file": filepath,
+                "event_type": "API_KNO_ENUMERATION",
+                "client_ip": client_ip,
+                "request_count": cnt,
+                "distinct_ids": uniq_cnt,
+                "line": f"[SOC-EDGE] API_KNO_ENUMERATION ip={client_ip} hits={cnt}/{win} distinct_ids={uniq_cnt} endpoint={endpoint}",
+                "captured_at": datetime.now(timezone.utc).isoformat(),
+            }
+        return None
+
+    def observe_app_log(self, line: str, source_type: str, filepath: str, now: float = None) -> list:
+        """Detect OTP SMS floods and rapid LoginController IP enumeration in catalina/app stdout logs."""
+        if not line:
+            return []
+        now = time.time() if now is None else now
+        alerts = []
+
+        m_otp = _OTP_SMS_FLOOD_RE.search(line)
+        if m_otp:
+            ip = next((g for g in m_otp.groups() if g), None) or "unknown"
+            if not self._in_cooldown("OTP_SMS_FLOOD", ip, now, cooldown_sec=60.0):
+                alerts.append({
+                    "source": source_type,
+                    "file": filepath,
+                    "event_type": "OTP_SMS_FLOOD",
+                    "client_ip": ip if ip != "unknown" else None,
+                    "line": redact_edge_secrets(line),
+                    "captured_at": datetime.now(timezone.utc).isoformat(),
+                })
+            return alerts
+
+        m_login_ip = _CATALINA_LOGIN_IP_RE.search(line)
+        if m_login_ip:
+            ip = m_login_ip.group(1).strip()
+            if _is_external_public_ip(ip):
+                seq_tok = f"{now:.4f}:{len(self.kno_hits.get(ip, ()))}"
+                dq = self.kno_hits.setdefault(ip, deque())
+                dq.append((now, seq_tok))
+                cutoff_60 = now - 60.0
+                while dq and dq[0][0] < cutoff_60:
+                    dq.popleft()
+                self._prune_ip_map(self.kno_hits, now, 60.0)
+                recent_10 = sum(1 for ts, _ in dq if now - ts <= 10.0)
+                if (recent_10 >= KNO_ENUM_THRESHOLD_10S or len(dq) >= KNO_ENUM_THRESHOLD_60S) and not self._in_cooldown("API_KNO_ENUMERATION", ip, now):
+                    win = "10s" if recent_10 >= KNO_ENUM_THRESHOLD_10S else "60s"
+                    cnt = recent_10 if recent_10 >= KNO_ENUM_THRESHOLD_10S else len(dq)
+                    alerts.append({
+                        "source": source_type,
+                        "file": filepath,
+                        "event_type": "API_KNO_ENUMERATION",
+                        "client_ip": ip,
+                        "request_count": cnt,
+                        "line": f"[SOC-EDGE] API_KNO_ENUMERATION ip={ip} hits={cnt}/{win} endpoint=LoginController",
+                        "captured_at": datetime.now(timezone.utc).isoformat(),
+                    })
+        return alerts
+
+
+def _emit_edge_app_alerts(edge_tracker, line: str, source_type: str, fpath: str, buffered_events: list, now: float) -> bool:
+    """Run edge app-log detectors; return True if caller should skip forwarding the raw INFO line."""
+    alerts = edge_tracker.observe_app_log(line, source_type, fpath, now=now)
+    if alerts:
+        buffered_events.extend(alerts)
+        if alerts[0].get("event_type") == "OTP_SMS_FLOOD":
+            return True
+    if _CATALINA_LOGIN_IP_RE.search(line or ""):
+        low = line.lower()
+        if not any(err in low for err in ("error", "exception", "failed", "denied", "unauthorized", " 401 ", " 403 ", " 500 ")):
+            return True
+    return False
+
+
 # ── LOG TAILER & RESOURCE GUARDRAILS ──────────────────────────────────────────
 
 LOG_READ_CHUNK_BYTES = 524288       # 512 KB chunk per poll
@@ -994,6 +1200,7 @@ def run_collector():
 
     buffered_events = []
     routine_aggregates = {}  # key: (source, path, status) -> count
+    edge_tracker = EdgeSecurityTracker()
     last_flush = time.time()
     last_discover = 0.0
 
@@ -1070,12 +1277,16 @@ def run_collector():
 
                     # Tomcat Access Log Filtering & Aggregation
                     if tailer.source_type == "tomcat_access":
+                        m_p = HTTP_ACCESS_CHECK_RE.search(line)
+                        if m_p:
+                            buffered_events.extend(
+                                edge_tracker.observe_http_access(line, m_p.group(1), m_p.group(2), m_p.group(3), tailer.source_type, fpath, now=now)
+                            )
                         if is_noise_tomcat_access_log(line):
                             continue
                         
                         # Requirement 2: Aggregate routine 2xx/3xx HTTP access lines
                         if CONFIG["AGGREGATE_ROUTINE_ACCESS"] and is_routine_access_line(line):
-                            m_p = HTTP_ACCESS_CHECK_RE.search(line)
                             if m_p:
                                 p_clean = m_p.group(2).split("?")[0][:60]
                                 s_code = m_p.group(3)
@@ -1087,19 +1298,22 @@ def run_collector():
                     elif tailer.source_type == "web_app":
                         m_http = HTTP_ACCESS_CHECK_RE.search(line) or TORNADO_ACCESS_CHECK_RE.search(line)
                         if m_http:
+                            if HTTP_ACCESS_CHECK_RE.search(line):
+                                m_meth, m_path, m_st = m_http.group(1), m_http.group(2), m_http.group(3)
+                            else:
+                                m_st, m_meth, m_path = m_http.group(1), m_http.group(2), m_http.group(3)
+                            buffered_events.extend(
+                                edge_tracker.observe_http_access(line, m_meth, m_path, m_st, tailer.source_type, fpath, now=now)
+                            )
                             if is_noise_tomcat_access_log(line):
                                 continue
                             if CONFIG["AGGREGATE_ROUTINE_ACCESS"] and is_routine_access_line(line):
-                                if HTTP_ACCESS_CHECK_RE.search(line):
-                                    p_clean = m_http.group(2).split("?")[0][:60]
-                                    s_code = m_http.group(3)
-                                else:
-                                    p_clean = m_http.group(3).split("?")[0][:60]
-                                    s_code = m_http.group(1)
-                                agg_key = (tailer.source_type, p_clean, s_code)
+                                agg_key = (tailer.source_type, m_path.split("?")[0][:60], m_st)
                                 routine_aggregates[agg_key] = routine_aggregates.get(agg_key, 0) + 1
                                 continue
                         else:
+                            if _emit_edge_app_alerts(edge_tracker, line, tailer.source_type, fpath, buffered_events, now):
+                                continue
                             line_l = line.lower()
                             if any(k in line_l for k in (
                                 "started server process", "waiting for application startup",
@@ -1123,6 +1337,8 @@ def run_collector():
 
                     # Tomcat Catalina Log Filtering
                     if tailer.source_type == "tomcat_catalina":
+                        if _emit_edge_app_alerts(edge_tracker, line, tailer.source_type, fpath, buffered_events, now):
+                            continue
                         line_l = line.lower()
                         if any(k in line_l for k in [
                             "info [main]", "info [catalina", "server startup in", 
