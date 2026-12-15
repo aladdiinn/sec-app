@@ -681,10 +681,53 @@ def is_routine_access_line(raw_line: str) -> bool:
         return False
     return True
 
-# ── LOG TAILER ENGINE ─────────────────────────────────────────────────────────
+# ── LOG TAILER & RESOURCE GUARDRAILS ──────────────────────────────────────────
+
+LOG_READ_CHUNK_BYTES = 524288       # 512 KB chunk per poll
+LOG_BACKLOG_SKIP_BYTES = 52428800   # 50 MB backlog hard cap before tail skip + gap alert
+CPU_BACKOFF_HIGH_PCT = 85.0
+CPU_BACKOFF_LOW_PCT = 70.0
+_cpu_stat_prev = None
+_cpu_backoff_active = False
+
+
+def _read_proc_stat_cpu_percent():
+    """Zero-sleep /proc/stat delta reader for CPU backoff hysteresis."""
+    global _cpu_stat_prev
+    try:
+        with open("/proc/stat", "r") as f:
+            parts = f.readline().split()
+        idle = int(parts[4]) + int(parts[5])
+        total = sum(int(x) for x in parts[1:])
+        pct = 0.0
+        if _cpu_stat_prev is not None:
+            prev_idle, prev_total = _cpu_stat_prev
+            dt = float(total - prev_total)
+            di = float(idle - prev_idle)
+            if dt > 0:
+                pct = round((1.0 - di / dt) * 100.0, 1)
+        _cpu_stat_prev = (idle, total)
+        return pct
+    except Exception:
+        return 0.0
+
+
+def _update_cpu_backoff(cpu_pct):
+    """Apply hysteresis to host CPU protection: enter >= 85%, resume <= 70%."""
+    global _cpu_backoff_active
+    try:
+        val = float(cpu_pct or 0.0)
+    except Exception:
+        val = 0.0
+    if not _cpu_backoff_active and val >= CPU_BACKOFF_HIGH_PCT:
+        _cpu_backoff_active = True
+    elif _cpu_backoff_active and val <= CPU_BACKOFF_LOW_PCT:
+        _cpu_backoff_active = False
+    return _cpu_backoff_active
+
 
 class LogFileTailer:
-    """Tails a single log file with rotation tracking and offset persistence."""
+    """Tails a single log file in bounded chunks cut on newlines with gap tracking."""
 
     def __init__(self, filepath: str, source_type: str):
         self.filepath = filepath
@@ -692,6 +735,7 @@ class LogFileTailer:
         self.file_obj = None
         self.inode = None
         self.last_pos = 0
+        self.last_gap_bytes = 0
         self._open()
 
     def _open(self):
@@ -700,14 +744,18 @@ class LogFileTailer:
                 return
             stat = os.stat(self.filepath)
             self.inode = stat.st_ino
-            self.file_obj = open(self.filepath, "r", encoding="utf-8", errors="replace")
+            self.file_obj = open(self.filepath, "rb")
             # Seek to end on startup to avoid replaying historic logs
             self.file_obj.seek(0, os.SEEK_END)
             self.last_pos = self.file_obj.tell()
         except Exception as e:
             print(f"[WARN] Error opening {self.filepath}: {e}")
 
-    def read_new_lines(self) -> list:
+    def read_new_lines(self, chunk_bytes: int = None, skip_limit: int = None) -> list:
+        if chunk_bytes is None:
+            chunk_bytes = LOG_READ_CHUNK_BYTES
+        if skip_limit is None:
+            skip_limit = LOG_BACKLOG_SKIP_BYTES
         if not self.file_obj or self.file_obj.closed:
             self._open()
             return []
@@ -723,16 +771,40 @@ class LogFileTailer:
                 self._open()
                 return []
 
-            lines = []
-            while True:
-                line = self.file_obj.readline()
-                if not line:
-                    break
-                line = line.strip()
-                if line:
-                    lines.append(line)
-            self.last_pos = self.file_obj.tell()
-            return lines
+            backlog = current_stat.st_size - self.last_pos
+            if backlog <= 0:
+                return []
+
+            read_start = self.last_pos
+            self.last_gap_bytes = 0
+            if backlog > skip_limit:
+                jump_target = max(0, current_stat.st_size - chunk_bytes)
+                self.file_obj.seek(jump_target)
+                if jump_target > 0:
+                    self.file_obj.readline()  # align cleanly past partial line
+                read_start = self.file_obj.tell()
+                self.last_gap_bytes = max(0, read_start - self.last_pos)
+            else:
+                self.file_obj.seek(read_start)
+
+            raw = self.file_obj.read(chunk_bytes)
+            if not raw:
+                return []
+
+            last_nl = raw.rfind(b"\n")
+            if last_nl >= 0:
+                self.last_pos = read_start + last_nl + 1
+                payload = raw[:last_nl]
+            elif len(raw) < chunk_bytes:
+                # Incomplete trailing line; wait for newline
+                self.file_obj.seek(read_start)
+                return []
+            else:
+                self.last_pos = read_start + len(raw)
+                payload = raw
+
+            self.file_obj.seek(self.last_pos)
+            return [ln.strip() for ln in payload.decode("utf-8", errors="replace").splitlines() if ln.strip()]
         except Exception as e:
             print(f"[WARN] Error reading {self.filepath}: {e}")
             try: self.file_obj.close()
@@ -932,6 +1004,17 @@ def run_collector():
         while not stop_event.is_set():
             now = time.time()
 
+            # Host CPU protection with hysteresis (back off >= 85%, resume <= 70%); HeartbeatWorker keeps running
+            cpu_now = _read_proc_stat_cpu_percent()
+            prev_backoff = _cpu_backoff_active
+            if _update_cpu_backoff(cpu_now):
+                if not prev_backoff:
+                    print(f"[{datetime.now().strftime('%H:%M:%S')}] [CPU-BACKOFF] Host CPU {cpu_now}% >= {CPU_BACKOFF_HIGH_PCT}% — pausing log collection until <= {CPU_BACKOFF_LOW_PCT}% (heartbeat active).")
+                time.sleep(max(float(CONFIG["POLL_INTERVAL_SEC"]), 10.0))
+                continue
+            elif prev_backoff:
+                print(f"[{datetime.now().strftime('%H:%M:%S')}] [CPU-BACKOFF] Host CPU {cpu_now}% <= {CPU_BACKOFF_LOW_PCT}% — resuming log collection.")
+
             # 1. Periodic Log Discovery (every 60s or on startup)
             if not tailers or (now - last_discover >= 60.0):
                 last_discover = now
@@ -953,6 +1036,17 @@ def run_collector():
             # 2. Read new lines from all log tailers
             for fpath, tailer in list(tailers.items()):
                 new_lines = tailer.read_new_lines()
+                if getattr(tailer, "last_gap_bytes", 0) > 0:
+                    gap_b = tailer.last_gap_bytes
+                    tailer.last_gap_bytes = 0
+                    buffered_events.append({
+                        "source": tailer.source_type,
+                        "file": fpath,
+                        "event_type": "LOG_BACKLOG_GAP",
+                        "gap_skipped_bytes": gap_b,
+                        "line": f"[SOC-COLLECTOR] gap skipped {gap_b} bytes in {fpath} (backlog exceeded 50 MB limit)",
+                        "captured_at": datetime.now(timezone.utc).isoformat()
+                    })
                 for line in new_lines:
                     # Database filtering (flexible prefix & security signal matching)
                     if CONFIG["COMPONENT_ROLE"] == "database" and CONFIG["TARGET_DB_NAME"]:

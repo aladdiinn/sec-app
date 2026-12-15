@@ -304,6 +304,12 @@ class HeartbeatThread(threading.Thread):
             tok = str(AGENT_TOKEN) if (AGENT_TOKEN and not str(AGENT_TOKEN).startswith("$")) else ""
             sid = ASSIGNED_SERVER_ID
 
+            deg_map = dict(error_collapser.get_failing_collectors() or {})
+            if _cpu_backoff_active:
+                deg_map["cpu_backoff"] = {
+                    "status": "backoff",
+                    "message": f"Host CPU {cpu}% >= {CPU_BACKOFF_HIGH_PCT}% (resumes <= {CPU_BACKOFF_LOW_PCT}%)",
+                }
             hb_payload = {
                 "server_id": sid,
                 "agent_token": tok,
@@ -317,7 +323,8 @@ class HeartbeatThread(threading.Thread):
                 "cpu_percent": cpu,
                 "memory_percent": mem,
                 "disk_percent": disk,
-                "degraded_collectors": error_collapser.get_failing_collectors(),
+                "degraded_collectors": deg_map,
+                "cpu_backoff": _cpu_backoff_active,
                 "timestamp": time.time()
             }
             data = json.dumps(hb_payload).encode("utf-8")
@@ -1362,6 +1369,24 @@ def get_cpu_percent():
             return _last_cpu_percent
         except Exception:
             return _last_cpu_percent
+
+
+CPU_BACKOFF_HIGH_PCT = 85.0
+CPU_BACKOFF_LOW_PCT = 70.0
+_cpu_backoff_active = False
+
+def _update_cpu_backoff(cpu_pct):
+    """Apply hysteresis to host CPU protection: back off >= 85%, resume <= 70%."""
+    global _cpu_backoff_active
+    try:
+        val = float(cpu_pct or 0.0)
+    except Exception:
+        val = 0.0
+    if not _cpu_backoff_active and val >= CPU_BACKOFF_HIGH_PCT:
+        _cpu_backoff_active = True
+    elif _cpu_backoff_active and val <= CPU_BACKOFF_LOW_PCT:
+        _cpu_backoff_active = False
+    return _cpu_backoff_active
 
 def get_memory_percent():
     try:
@@ -2587,6 +2612,144 @@ def commit_audit_checkpoint():
 _key_rate_counters = {}
 _key_rate_window_start = time.time()
 
+LOG_READ_CHUNK_BYTES = 524288       # 512 KB chunk per cycle
+LOG_BACKLOG_SKIP_BYTES = 52428800   # 50 MB backlog hard cap before tail skip + gap alert
+_AUDIT_REC_RE_BYTES = re.compile(rb'msg=audit\(([\d\.]+:\d+)\)')
+_pending_log_gaps = []
+
+def _record_log_gap(path, skipped_bytes):
+    if skipped_bytes <= 0:
+        return
+    for g in _pending_log_gaps:
+        if g.get("source") == path:
+            if skipped_bytes > g.get("skipped_bytes", 0):
+                g["skipped_bytes"] = int(skipped_bytes)
+                g["message"] = f"gap skipped {int(skipped_bytes)} bytes in {path}"
+            return
+    _pending_log_gaps.append({
+        "source": path,
+        "skipped_bytes": int(skipped_bytes),
+        "message": f"gap skipped {int(skipped_bytes)} bytes in {path}",
+    })
+
+def _align_tail_offset(f, start_pos):
+    if start_pos <= 0:
+        return 0
+    f.seek(start_pos)
+    f.readline()  # advance past partial line to next newline boundary
+    return f.tell()
+
+def _read_bounded_lines(path, pos, chunk_bytes=None, skip_limit=None):
+    """Read up to chunk_bytes from pos on a newline boundary; skip + alert if backlog > skip_limit."""
+    if chunk_bytes is None:
+        chunk_bytes = LOG_READ_CHUNK_BYTES
+    if skip_limit is None:
+        skip_limit = LOG_BACKLOG_SKIP_BYTES
+    if not os.path.exists(path):
+        return [], pos, 0
+    size = os.path.getsize(path)
+    if size == 0:
+        return [], 0, 0
+    if pos is None:
+        return [], size, 0
+    if pos > size:
+        pos = 0
+    backlog = size - pos
+    if backlog <= 0:
+        return [], pos, 0
+
+    skipped_bytes = 0
+    with open(path, "rb") as f:
+        read_start = pos
+        if backlog > skip_limit:
+            jump_target = max(0, size - chunk_bytes)
+            read_start = _align_tail_offset(f, jump_target)
+            skipped_bytes = max(0, read_start - pos)
+        else:
+            f.seek(read_start)
+
+        raw = f.read(chunk_bytes)
+        if not raw:
+            return [], read_start, skipped_bytes
+
+        last_nl = raw.rfind(b"\n")
+        if last_nl >= 0:
+            new_pos = read_start + last_nl + 1
+            payload = raw[:last_nl]
+        elif len(raw) < chunk_bytes:
+            return [], read_start, skipped_bytes
+        else:
+            new_pos = read_start + len(raw)
+            payload = raw
+
+    lines = payload.decode("utf-8", errors="ignore").splitlines()
+    return lines, new_pos, skipped_bytes
+
+def _read_auditd_chunk(fpath, seek_pos, fsize, chunk_bytes=None, skip_limit=None):
+    """
+    Read one chunk (<= chunk_bytes) of auditd records cut strictly at newline boundaries
+    and (when mid-backlog) backed up before any trailing incomplete multi-line audit event.
+    Returns (lines, new_pos, skipped_bytes).
+    """
+    if chunk_bytes is None:
+        chunk_bytes = LOG_READ_CHUNK_BYTES
+    if skip_limit is None:
+        skip_limit = LOG_BACKLOG_SKIP_BYTES
+    backlog = max(0, fsize - seek_pos)
+    if backlog <= 0:
+        return [], seek_pos, 0
+
+    skipped = 0
+    with open(fpath, "rb") as f:
+        read_start = seek_pos
+        if backlog > skip_limit:
+            jump_target = max(0, fsize - chunk_bytes)
+            read_start = _align_tail_offset(f, jump_target)
+            skipped = max(0, read_start - seek_pos)
+        else:
+            f.seek(read_start)
+
+        raw = f.read(chunk_bytes)
+        if not raw:
+            return [], read_start, skipped
+
+        last_nl = raw.rfind(b"\n")
+        if last_nl >= 0:
+            cut_len = last_nl + 1
+        elif len(raw) < chunk_bytes:
+            return [], read_start, skipped
+        else:
+            cut_len = len(raw)
+
+        raw_complete = raw[:cut_len]
+        final_pos = read_start + cut_len
+
+        if final_pos < fsize:
+            byte_off = 0
+            distinct_ids = []
+            last_id_start = 0
+            cur_tail_id = None
+            has_eoe = False
+            for bline in raw_complete.splitlines(keepends=True):
+                bm = _AUDIT_REC_RE_BYTES.search(bline)
+                if bm:
+                    bid = bm.group(1)
+                    if bid != cur_tail_id:
+                        if bid not in distinct_ids:
+                            distinct_ids.append(bid)
+                        cur_tail_id = bid
+                        last_id_start = byte_off
+                        has_eoe = b"type=EOE" in bline
+                    elif b"type=EOE" in bline:
+                        has_eoe = True
+                byte_off += len(bline)
+            if len(distinct_ids) >= 2 and not has_eoe and last_id_start > 0:
+                raw_complete = raw_complete[:last_id_start]
+                final_pos = read_start + last_id_start
+
+    lines = raw_complete.decode("utf-8", errors="ignore").splitlines()
+    return lines, final_pos, skipped
+
 def get_auditd_events():
     global _last_audit_events_sent, _key_rate_window_start, _key_rate_counters
     events = []
@@ -2605,110 +2768,123 @@ def get_auditd_events():
         saved_ino = _checkpoint_state.get("inode", 0)
         saved_pos = _checkpoint_state.get("offset", 0)
 
-        # Check for rotation (inode change)
+        # Read at most one bounded chunk per cycle: finish rotated .log.1 first if still pending
         rotated_path = "/var/log/audit/audit.log.1"
-        files_to_read = []
+        reading_rotated = False
+        target_path, seek_pos, fsize, fdev, fino = path, 0, cur_size, cur_dev, cur_ino
+
         if saved_ino and saved_ino != cur_ino and os.path.exists(rotated_path):
             try:
                 rot_st = os.stat(rotated_path)
-                if rot_st.st_ino == saved_ino:
-                    files_to_read.append((rotated_path, saved_pos, rot_st.st_size, rot_st.st_dev, rot_st.st_ino))
-                    saved_pos = 0
-            except:
+                if rot_st.st_ino == saved_ino and saved_pos < rot_st.st_size:
+                    reading_rotated = True
+                    target_path = rotated_path
+                    seek_pos = saved_pos
+                    fsize = rot_st.st_size
+                    fdev = rot_st.st_dev
+                    fino = rot_st.st_ino
+            except Exception:
                 pass
-        
-        pos = saved_pos if (saved_ino == cur_ino and saved_pos <= cur_size) else max(0, cur_size - 16000)
-        files_to_read.append((path, pos, cur_size, cur_dev, cur_ino))
+
+        if not reading_rotated:
+            if saved_ino == cur_ino and saved_pos <= cur_size:
+                seek_pos = saved_pos
+            else:
+                tail_start = max(0, cur_size - 16000)
+                if tail_start > 0:
+                    with open(path, "rb") as tf:
+                        seek_pos = _align_tail_offset(tf, tail_start)
+                else:
+                    seek_pos = 0
+
+        chunk_lines, chunk_end_pos, skipped_bytes = _read_auditd_chunk(target_path, seek_pos, fsize)
+        if skipped_bytes:
+            _record_log_gap(target_path, skipped_bytes)
 
         records_by_id = {}
-        final_dev = cur_dev
-        final_ino = cur_ino
-        final_pos = cur_size
+        if reading_rotated and chunk_end_pos >= fsize:
+            # Completed rotated file; next poll continues from start of current audit.log
+            final_dev, final_ino, final_pos = cur_dev, cur_ino, 0
+        else:
+            final_dev, final_ino, final_pos = fdev, fino, chunk_end_pos
 
-        for fpath, seek_pos, fsize, fdev, fino in files_to_read:
-            with open(fpath, 'r', errors='ignore') as f:
-                f.seek(seek_pos)
-                for line in f:
-                    msg_m = re.search(r'msg=audit\(([\d\.]+):(\d+)\)', line)
-                    if not msg_m:
-                        continue
-                    epoch_str = msg_m.group(1)
-                    serial_str = msg_m.group(2)
-                    msg_id = f"{epoch_str}:{serial_str}"
-                    
-                    if msg_id not in records_by_id:
-                        records_by_id[msg_id] = {
-                            "epoch": float(epoch_str),
-                            "serial": int(serial_str),
-                            "lines": [],
-                            "syscall": {},
-                            "user_sess": {},
-                            "paths": [],
-                            "cwd": ""
-                        }
-                    records_by_id[msg_id]["lines"].append(line.strip())
+        for line in chunk_lines:
+            msg_m = re.search(r'msg=audit\(([\d\.]+):(\d+)\)', line)
+            if not msg_m:
+                continue
+            epoch_str = msg_m.group(1)
+            serial_str = msg_m.group(2)
+            msg_id = f"{epoch_str}:{serial_str}"
 
-                    if any(ut in line for ut in ("type=USER_LOGIN", "type=USER_START", "type=USER_END", "type=USER_LOGOUT")):
-                        ut_m = re.search(r'\btype=([A-Z_]+)', line)
-                        auid_m = re.search(r'\bauid=(\S+)', line)
-                        acct_m = re.search(r'\bacct="?([^"\s]+)"?', line)
-                        exe_m = re.search(r'\bexe="?([^"\s]+)"?', line)
-                        term_m = re.search(r'\bterminal=([^\s\'"]+)', line)
-                        ses_m = re.search(r'\bses=(\d+)', line)
-                        pid_m = re.search(r'\bpid=(\d+)', line)
-                        addr_m = re.search(r'\baddr=([^\s\'"]+)', line)
-                        records_by_id[msg_id]["user_sess"] = {
-                            "record_type": ut_m.group(1) if ut_m else "",
-                            "auid": auid_m.group(1) if auid_m else None,
-                            "acct": acct_m.group(1) if acct_m else "",
-                            "exe": exe_m.group(1) if exe_m else "",
-                            "terminal": term_m.group(1) if term_m else "",
-                            "ses": ses_m.group(1) if ses_m else None,
-                            "pid": pid_m.group(1) if pid_m else None,
-                            "addr": addr_m.group(1) if addr_m else "",
-                            "line": line.strip()[:1200],
-                        }
-                    elif "type=SYSCALL" in line:
-                        auid_m = re.search(r'\bauid=(\d+)', line)
-                        uid_m  = re.search(r'\buid=(\d+)', line)
-                        euid_m = re.search(r'\beuid=(\d+)', line)
-                        key_m  = re.search(r'key="?([^"\s]+)"?', line)
-                        comm_m = re.search(r'comm="?([^"\s]+)"?', line)
-                        exe_m  = re.search(r'exe="?([^"\s]+)"?', line)
-                        ses_m  = re.search(r'\bses=(\d+)', line)
-                        pid_m  = re.search(r'\bpid=(\d+)', line)
-                        ppid_m = re.search(r'\bppid=(\d+)', line)
+            if msg_id not in records_by_id:
+                records_by_id[msg_id] = {
+                    "epoch": float(epoch_str),
+                    "serial": int(serial_str),
+                    "lines": [],
+                    "syscall": {},
+                    "user_sess": {},
+                    "paths": [],
+                    "cwd": ""
+                }
+            records_by_id[msg_id]["lines"].append(line.strip())
 
-                        key_val = key_m.group(1) if key_m else None
-                        if key_val in ("(null)", "null", ""):
-                            key_val = None
+            if any(ut in line for ut in ("type=USER_LOGIN", "type=USER_START", "type=USER_END", "type=USER_LOGOUT")):
+                ut_m = re.search(r'\btype=([A-Z_]+)', line)
+                auid_m = re.search(r'\bauid=(\S+)', line)
+                acct_m = re.search(r'\bacct="?([^"\s]+)"?', line)
+                exe_m = re.search(r'\bexe="?([^"\s]+)"?', line)
+                term_m = re.search(r'\bterminal=([^\s\'"]+)', line)
+                ses_m = re.search(r'\bses=(\d+)', line)
+                pid_m = re.search(r'\bpid=(\d+)', line)
+                addr_m = re.search(r'\baddr=([^\s\'"]+)', line)
+                records_by_id[msg_id]["user_sess"] = {
+                    "record_type": ut_m.group(1) if ut_m else "",
+                    "auid": auid_m.group(1) if auid_m else None,
+                    "acct": acct_m.group(1) if acct_m else "",
+                    "exe": exe_m.group(1) if exe_m else "",
+                    "terminal": term_m.group(1) if term_m else "",
+                    "ses": ses_m.group(1) if ses_m else None,
+                    "pid": pid_m.group(1) if pid_m else None,
+                    "addr": addr_m.group(1) if addr_m else "",
+                    "line": line.strip()[:1200],
+                }
+            elif "type=SYSCALL" in line:
+                auid_m = re.search(r'\bauid=(\d+)', line)
+                uid_m  = re.search(r'\buid=(\d+)', line)
+                euid_m = re.search(r'\beuid=(\d+)', line)
+                key_m  = re.search(r'key="?([^"\s]+)"?', line)
+                comm_m = re.search(r'comm="?([^"\s]+)"?', line)
+                exe_m  = re.search(r'exe="?([^"\s]+)"?', line)
+                ses_m  = re.search(r'\bses=(\d+)', line)
+                pid_m  = re.search(r'\bpid=(\d+)', line)
+                ppid_m = re.search(r'\bppid=(\d+)', line)
 
-                        records_by_id[msg_id]["syscall"] = {
-                            "auid": auid_m.group(1) if auid_m else None,
-                            "uid": uid_m.group(1) if uid_m else None,
-                            "euid": euid_m.group(1) if euid_m else None,
-                            "key": key_val,
-                            "comm": comm_m.group(1) if comm_m else "",
-                            "exe": exe_m.group(1) if exe_m else "",
-                            "ses": ses_m.group(1) if ses_m else None,
-                            "pid": pid_m.group(1) if pid_m else None,
-                            "ppid": ppid_m.group(1) if ppid_m else None,
-                            "line": line.strip()[:1000]
-                        }
-                    elif "type=PATH" in line:
-                        name_m = re.search(r'name="?([^"\s]+)"?', line)
-                        if name_m:
-                            p_name = name_m.group(1)
-                            if p_name not in ("(null)", "null"):
-                                records_by_id[msg_id]["paths"].append(p_name)
-                    elif "type=CWD" in line:
-                        cwd_m = re.search(r'cwd="?([^"\s]+)"?', line)
-                        if cwd_m:
-                            records_by_id[msg_id]["cwd"] = cwd_m.group(1)
+                key_val = key_m.group(1) if key_m else None
+                if key_val in ("(null)", "null", ""):
+                    key_val = None
 
-                final_pos = f.tell()
-                final_dev = fdev
-                final_ino = fino
+                records_by_id[msg_id]["syscall"] = {
+                    "auid": auid_m.group(1) if auid_m else None,
+                    "uid": uid_m.group(1) if uid_m else None,
+                    "euid": euid_m.group(1) if euid_m else None,
+                    "key": key_val,
+                    "comm": comm_m.group(1) if comm_m else "",
+                    "exe": exe_m.group(1) if exe_m else "",
+                    "ses": ses_m.group(1) if ses_m else None,
+                    "pid": pid_m.group(1) if pid_m else None,
+                    "ppid": ppid_m.group(1) if ppid_m else None,
+                    "line": line.strip()[:1000]
+                }
+            elif "type=PATH" in line:
+                name_m = re.search(r'name="?([^"\s]+)"?', line)
+                if name_m:
+                    p_name = name_m.group(1)
+                    if p_name not in ("(null)", "null"):
+                        records_by_id[msg_id]["paths"].append(p_name)
+            elif "type=CWD" in line:
+                cwd_m = re.search(r'cwd="?([^"\s]+)"?', line)
+                if cwd_m:
+                    records_by_id[msg_id]["cwd"] = cwd_m.group(1)
 
         # Rate window reset
         now_time = time.time()
@@ -2821,20 +2997,22 @@ def get_auth_failures():
         try:
             size = os.path.getsize(path)
             pos = auth_log_positions.get(path)
-            if pos is None: pos = size # Start at end of file on first run to avoid historical alerts
-            if size < pos: pos = 0
-            with open(path, 'r', errors='ignore') as f:
-                f.seek(pos)
-                for line in f:
-                    if auth_pattern.search(line):
-                        ip_m = ip_pattern.search(line)
-                        usr_m = user_pattern.search(line)
-                        failures.append({
-                            "ip": ip_m.group(1) if ip_m else "unknown",
-                            "user": usr_m.group(1) if usr_m else "unknown",
-                            "line": line.strip()[:2000]
-                        })
-                auth_log_positions[path] = f.tell()
+            if pos is None:
+                auth_log_positions[path] = size  # Start at end of file on first run to avoid historical alerts
+                continue
+            lines, new_pos, skipped = _read_bounded_lines(path, pos)
+            auth_log_positions[path] = new_pos
+            if skipped:
+                _record_log_gap(path, skipped)
+            for line in lines:
+                if auth_pattern.search(line):
+                    ip_m = ip_pattern.search(line)
+                    usr_m = user_pattern.search(line)
+                    failures.append({
+                        "ip": ip_m.group(1) if ip_m else "unknown",
+                        "user": usr_m.group(1) if usr_m else "unknown",
+                        "line": line.strip()[:2000]
+                    })
         except: pass
     return failures[-50:] if len(failures) > 50 else failures
 
@@ -2850,14 +3028,16 @@ def get_sudo_events():
             try:
                 size = os.path.getsize(path)
                 pos = sudo_log_positions.get(path)
-                if pos is None: pos = size
-                if size < pos: pos = 0
-                with open(path, 'r', errors='ignore') as f:
-                    f.seek(pos)
-                    for line in f:
-                        if sudo_pattern.search(line):
-                            events.append({"line": line.strip()[:2000], "path": path})
-                    sudo_log_positions[path] = f.tell()
+                if pos is None:
+                    sudo_log_positions[path] = size
+                    continue
+                lines, new_pos, skipped = _read_bounded_lines(path, pos)
+                sudo_log_positions[path] = new_pos
+                if skipped:
+                    _record_log_gap(path, skipped)
+                for line in lines:
+                    if sudo_pattern.search(line):
+                        events.append({"line": line.strip()[:2000], "path": path})
             except Exception: pass
     except Exception as e:
         error_collapser.record_error("sudo_events", e)
@@ -2876,16 +3056,16 @@ def get_bash_commands():
             if pos is None:
                 bash_positions[hp] = size
                 continue
-            if size < pos: pos = 0
             if size == pos: continue
-            with open(hp, "r", errors="ignore") as f:
-                f.seek(pos)
-                for line in f:
-                    c = line.strip()
-                    if c and not c.startswith("#"):
-                        u = "root" if "root" in hp else hp.split("/")[2]
-                        cmds.append({"user": u, "command": c})
-                bash_positions[hp] = f.tell()
+            lines, new_pos, skipped = _read_bounded_lines(hp, pos)
+            bash_positions[hp] = new_pos
+            if skipped:
+                _record_log_gap(hp, skipped)
+            u = "root" if "root" in hp else hp.split("/")[2]
+            for line in lines:
+                c = line.strip()
+                if c and not c.startswith("#"):
+                    cmds.append({"user": u, "command": c})
         except: pass
     return cmds[-30:]
 
@@ -2941,47 +3121,44 @@ def get_new_log_lines(max_lines_per_file=100):
                 # First start: seek to END of file — only push new real-time lines, not old history
                 log_positions[path] = size
                 continue
-            elif pos > size:
-                # File was rotated / truncated — restart from end of new file
-                pos = size
 
-            with open(path, 'r', errors='ignore') as f:
-                f.seek(pos)
-                raw_lines = f.readlines()
-                log_positions[path] = f.tell()  # always save position, even if no new lines
+            raw_lines, new_pos, skipped = _read_bounded_lines(path, pos)
+            log_positions[path] = new_pos  # save position after each chunk
+            if skipped:
+                _record_log_gap(path, skipped)
 
-                # No new lines since last check — wait for next poll cycle
-                if not raw_lines:
-                    continue
+            # No new lines since last check — wait for next poll cycle
+            if not raw_lines:
+                continue
 
-                clean_src = path
-                if re.search(r'(catalina|localhost|manager|host-manager)\.\d{4}-\d{2}-\d{2}\.log$', clean_src, re.I):
-                    clean_src = re.sub(r'(catalina|localhost|manager|host-manager)\.\d{4}-\d{2}-\d{2}\.log$', 'catalina.out', clean_src, flags=re.I)
-                elif re.search(r'postgresql-[A-Za-z0-9_-]+\.log$', clean_src, re.I):
-                    clean_src = re.sub(r'postgresql-[A-Za-z0-9_-]+\.log$', 'postgresql.log', clean_src, flags=re.I)
+            clean_src = path
+            if re.search(r'(catalina|localhost|manager|host-manager)\.\d{4}-\d{2}-\d{2}\.log$', clean_src, re.I):
+                clean_src = re.sub(r'(catalina|localhost|manager|host-manager)\.\d{4}-\d{2}-\d{2}\.log$', 'catalina.out', clean_src, flags=re.I)
+            elif re.search(r'postgresql-[A-Za-z0-9_-]+\.log$', clean_src, re.I):
+                clean_src = re.sub(r'postgresql-[A-Za-z0-9_-]+\.log$', 'postgresql.log', clean_src, flags=re.I)
 
-                seen_batch = set()
-                for line in raw_lines[-max_lines_per_file:]:
-                    line = line.strip()
-                    if not line: continue
-                    batch_k = (clean_src, line)
-                    if batch_k in seen_batch: continue
-                    seen_batch.add(batch_k)
-                    lt = ltype
-                    if lt not in ('tomcat', 'postgres', 'os'):
-                        lower_l = line.lower()
-                        if any(k in lower_l for k in ['postgres', 'pgsql', 'fatal:  password authentication', 'no pg_hba.conf', 'drop database', 'drop table', 'alter user', 'alter role', 'grant all', 'drop schema']):
-                            lt = 'postgres'
-                        elif any(k in lower_l for k in ['tomcat', 'catalina', 'nohup', 'org.apache.catalina', 'spring', 'hibernate', 'mdm', 'unified_hes', 'meter_job']):
-                            lt = 'tomcat'
+            seen_batch = set()
+            for line in raw_lines[-max_lines_per_file:]:
+                line = line.strip()
+                if not line: continue
+                batch_k = (clean_src, line)
+                if batch_k in seen_batch: continue
+                seen_batch.add(batch_k)
+                lt = ltype
+                if lt not in ('tomcat', 'postgres', 'os'):
+                    lower_l = line.lower()
+                    if any(k in lower_l for k in ['postgres', 'pgsql', 'fatal:  password authentication', 'no pg_hba.conf', 'drop database', 'drop table', 'alter user', 'alter role', 'grant all', 'drop schema']):
+                        lt = 'postgres'
+                    elif any(k in lower_l for k in ['tomcat', 'catalina', 'nohup', 'org.apache.catalina', 'spring', 'hibernate', 'mdm', 'unified_hes', 'meter_job']):
+                        lt = 'tomcat'
 
-                    item = {"line": line, "source": clean_src, "log_type": lt}
-                    if ("/auth.log" in clean_src or "/secure" in clean_src or any(tok in line for tok in ("type=USER_LOGIN", "type=USER_START", "type=USER_END", "type=USER_LOGOUT", "op=PAM:session_open", "op=PAM:session_close"))):
-                        cat_lines["auth"].append(item)
-                    elif lt in cat_lines:
-                        cat_lines[lt].append(item)
-                    else:
-                        cat_lines["other"].append(item)
+                item = {"line": line, "source": clean_src, "log_type": lt}
+                if ("/auth.log" in clean_src or "/secure" in clean_src or any(tok in line for tok in ("type=USER_LOGIN", "type=USER_START", "type=USER_END", "type=USER_LOGOUT", "op=PAM:session_open", "op=PAM:session_close"))):
+                    cat_lines["auth"].append(item)
+                elif lt in cat_lines:
+                    cat_lines[lt].append(item)
+                else:
+                    cat_lines["other"].append(item)
         except: pass
 
     # If systemd/journal registered or no OS lines yet, collect from journalctl
@@ -3066,6 +3243,27 @@ def main():
         try:
             global _last_main_loop_tick
             _last_main_loop_tick = time.time()
+
+            def _safe_run(collector_name, fn, default_val):
+                try:
+                    res = fn()
+                    error_collapser.clear_error(collector_name)
+                    return res
+                except Exception as exc:
+                    error_collapser.record_error(collector_name, exc)
+                    return default_val
+
+            cpu = _safe_run("cpu", get_cpu_percent, 0.0)
+            prev_backoff = _cpu_backoff_active
+            if _update_cpu_backoff(cpu):
+                if not prev_backoff:
+                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{APP_BRAND} Agent] Host CPU {cpu}% >= {CPU_BACKOFF_HIGH_PCT}% — entering telemetry backoff (resumes <= {CPU_BACKOFF_LOW_PCT}%, heartbeat active).", flush=True)
+                hb_thread.send_heartbeat_once()
+                time.sleep(max(PUSH_INTERVAL, 30))
+                continue
+            elif prev_backoff:
+                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{APP_BRAND} Agent] Host CPU {cpu}% <= {CPU_BACKOFF_LOW_PCT}% — resuming full telemetry.", flush=True)
+
             # Daily scheduled inventory collection (default 02:30 with random jitter)
             now_dt = datetime.now()
             today_str = now_dt.strftime("%Y-%m-%d")
@@ -3087,16 +3285,6 @@ def main():
             cur_host = get_node_name()
             tok = str(AGENT_TOKEN) if (AGENT_TOKEN and not str(AGENT_TOKEN).startswith("$")) else ""
 
-            def _safe_run(collector_name, fn, default_val):
-                try:
-                    res = fn()
-                    error_collapser.clear_error(collector_name)
-                    return res
-                except Exception as exc:
-                    error_collapser.record_error(collector_name, exc)
-                    return default_val
-
-            cpu = _safe_run("cpu", get_cpu_percent, 0.0)
             mem = _safe_run("memory", get_memory_percent, 0.0)
             disk = _safe_run("disk", get_disk_percent, 0.0)
             procs = _safe_run("processes", get_processes, [])
@@ -3153,6 +3341,7 @@ def main():
                 "sudo_events": sudo_events,
                 "file_changes": file_changes,
                 "audit_events": audit_events,
+                "log_gaps": list(_pending_log_gaps),
                 "discovered_log_paths": list(discovered_paths.keys()),
                 "detected_services": det_services,
                 "scan_progress": scan_prog,
@@ -3171,9 +3360,10 @@ def main():
             error_collapser.clear_error("main_telemetry_loop")
             if push_count % 4 == 0:
                 print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{APP_BRAND} Agent] Telemetry push active (Server ID: {ASSIGNED_SERVER_ID}, CPU: {cpu}%, RAM: {mem}%)", flush=True)
-            # Commit audit checkpoint ONLY on successful HTTP 200 response
+            # Commit audit checkpoint and clear delivered log gap notices ONLY on HTTP 200 ACK
             try:
                 commit_audit_checkpoint()
+                _pending_log_gaps.clear()
             except:
                 pass
             # On-demand malware scan trigger from SOC console ("SCAN NOW" button)

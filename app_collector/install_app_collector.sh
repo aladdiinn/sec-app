@@ -153,6 +153,9 @@ Restart=always
 RestartSec=5s
 
 # Hard Resource Limits (Zero impact on business applications)
+Nice=10
+IOSchedulingClass=idle
+CPUAccounting=yes
 CPUQuota=10%
 MemoryMax=200M
 TasksMax=50
