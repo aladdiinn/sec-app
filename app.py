@@ -16936,17 +16936,6 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 })
                 if sev == "critical": highest_severity = "critical"
                 elif sev == "high" and highest_severity != "critical": highest_severity = "high"
-                if ev_type == "HTTP_FLOOD" and c_ip:
-                    m_cnt = re.search(r'(\d+)', str((evidence_dict or {}).get("matched_value") or "120"))
-                    batch_flood_alerts[(actual_app_id or 0, c_ip)] = {
-                        "bulk_idx": len(bulk_events) - 1,
-                        "inc_idx": len(security_incidents_to_process) - 1,
-                        "req_cnt": int(m_cnt.group(1)) if m_cnt else 120,
-                        "clean_p": clean_path,
-                        "method": method,
-                        "raw_line": redact_sensitive_params(raw_line),
-                        "ev_safe": ev_safe if isinstance(ev_safe, dict) else {"line": redact_sensitive_params(raw_line)},
-                    }
             continue
 
         # 2. HTTP Access Log (Tomcat, Nginx, Apache, Gunicorn, Uvicorn, Flask/Werkzeug, Tornado, Django)
