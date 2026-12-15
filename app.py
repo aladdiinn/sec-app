@@ -16645,6 +16645,97 @@ def is_noise_tomcat_access_log(raw_line: str) -> bool:
 
     return False
 
+def _format_kno_enum_title(hit_cnt: int, win: str, ip: Optional[str], distinct_ids: int = 0) -> str:
+    """Format an API_KNO_ENUMERATION incident title with exact measured burst counts."""
+    win_s = win or "10s"
+    if distinct_ids > 0 and hit_cnt > 0:
+        return f"Consumer KNo / Account Enumeration Burst ({hit_cnt} hits/{win_s}, {distinct_ids} IDs from {ip or 'unknown'})"
+    if hit_cnt > 0:
+        return f"Consumer KNo / Account Enumeration Burst ({hit_cnt} hits/{win_s} from {ip or 'unknown'})"
+    return f"Consumer KNo / Account Enumeration Burst ({ip or 'unknown'})"
+
+
+def _extract_burst_count_from_title(title: str) -> int:
+    """Extract numeric burst hit or request count from an enumeration/flood incident title."""
+    m = re.search(r'\((\d+)\s+(?:hits|reqs)\b', title or "")
+    return int(m.group(1)) if m else 0
+
+
+def _finalize_batch_burst_counts(bulk_events: list, security_incidents_to_process: list, batch_kno_alerts: dict, batch_flood_alerts: dict):
+    """Update burst counts on alerts triggered inside the current ingestion batch to reflect full-batch totals."""
+    for (b_app_id, b_ip), meta in batch_kno_alerts.items():
+        with _kno_enum_lock:
+            ks = _kno_enum_tracker.get((b_app_id, b_ip))
+            if not ks:
+                continue
+            now_k2 = time.time()
+            hits_60 = [ts for ts in ks["hits"] if now_k2 - ts < 60.0]
+            in_10s = sum(1 for ts in hits_60 if now_k2 - ts <= 10.0)
+            in_60s = len(hits_60)
+            win_lbl = "10s" if in_10s >= 10 else "60s"
+            final_cnt = max(in_10s if win_lbl == "10s" else in_60s, int(meta.get("hit_cnt") or 0))
+        if final_cnt <= int(meta.get("hit_cnt") or 0):
+            continue
+
+        new_title = _format_kno_enum_title(final_cnt, win_lbl, b_ip)
+        new_summary = f"[{final_cnt} hits/{win_lbl}] {meta['raw_line']}"[:240]
+        new_excerpt = f"[SOC-BURST: {final_cnt} hits/{win_lbl}] {meta['raw_line']}"[:500]
+        inc_obj = security_incidents_to_process[meta["inc_idx"]]
+        inc_obj["rule_title"] = new_title
+        inc_obj["summary"] = new_summary
+        inc_obj["raw_line"] = meta["raw_line"]
+        inc_obj["evidence"] = {
+            "rule_id": "W17",
+            "rule_name": "Consumer KNo / Account Enumeration Burst",
+            "confidence": "HIGH",
+            "why_it_fired": f"External IP {b_ip} triggered {final_cnt} rapid LoginController lookups within {win_lbl}.",
+            "matched_value": f"{final_cnt} hits / {win_lbl}",
+            "threshold_value": "10 hits / 10s (or 25 hits / 60s)",
+        }
+
+        row = list(bulk_events[meta["bulk_idx"]])
+        ev_raw = dict(meta["ev_safe"]) if isinstance(meta.get("ev_safe"), dict) else {"line": meta["raw_line"]}
+        ev_raw["request_count"] = final_cnt
+        ev_raw["window"] = win_lbl
+        ev_raw["burst_summary"] = f"{final_cnt} hits/{win_lbl}"
+        row[13] = psycopg2.extras.Json(ev_raw)
+        row[16] = new_excerpt
+        bulk_events[meta["bulk_idx"]] = tuple(row)
+
+    for (b_app_id, b_ip), meta in batch_flood_alerts.items():
+        with _http_flood_lock:
+            st_f = _http_flood_tracker.get((b_app_id, b_ip))
+            if not st_f:
+                continue
+            now_f = time.time()
+            hits_60 = [h for h in st_f["hits"] if now_f - h[0] < 60.0]
+            final_reqs = max(len(hits_60), int(meta.get("req_cnt") or 0))
+        if final_reqs <= int(meta.get("req_cnt") or 0):
+            continue
+
+        clean_p = meta.get("clean_p") or "/"
+        method_u = (meta.get("method") or "GET").upper()
+        new_title = f"HTTP Request Flood Detected ({final_reqs} reqs/min from {b_ip})"
+        why_f = f"External IP {b_ip} sent {final_reqs} non-static HTTP requests in 60 seconds targeting '{clean_p}'."
+        inc_obj = security_incidents_to_process[meta["inc_idx"]]
+        inc_obj["rule_title"] = new_title
+        inc_obj["summary"] = why_f
+        evd = dict(inc_obj.get("evidence") or {})
+        evd["rule_name"] = "HTTP Request Flood"
+        evd["why_it_fired"] = why_f
+        evd["matched_value"] = f"{final_reqs} reqs/60s"
+        evd["signals"] = [f"Request velocity: {final_reqs}/60s >= 120 threshold", f"Endpoint: {method_u} {clean_p}"]
+        inc_obj["evidence"] = evd
+
+        row = list(bulk_events[meta["bulk_idx"]])
+        ev_raw = dict(meta["ev_safe"]) if isinstance(meta.get("ev_safe"), dict) else {"line": meta["raw_line"]}
+        ev_raw["request_count"] = final_reqs
+        ev_raw["window"] = "60s"
+        row[13] = psycopg2.extras.Json(ev_raw)
+        row[16] = f"[SOC-FLOOD: {final_reqs} reqs/60s] {meta['raw_line']}"[:500]
+        bulk_events[meta["bulk_idx"]] = tuple(row)
+
+
 @app.post("/api/app/events")
 def api_app_events(request: Request, payload: dict = Body(...)):
     """Ingests, parses, normalizes and correlates telemetry events in high-performance batches (Requirements 9 & 10)."""
@@ -16692,6 +16783,8 @@ def api_app_events(request: Request, payload: dict = Body(...)):
     # In-memory batch parsing & grouping (Requirement 9 & 10)
     bulk_events = []
     security_incidents_to_process = []
+    batch_kno_alerts = {}
+    batch_flood_alerts = {}
 
     for ev in events:
         raw_line = ev.get("line", "").strip()
@@ -16740,10 +16833,24 @@ def api_app_events(request: Request, payload: dict = Body(...)):
             elif edge_ev_type == "API_KNO_ENUMERATION":
                 req_c = int(ev.get("request_count") or 0)
                 uniq_ids = int(ev.get("distinct_ids") or 0)
-                rule_t = f"Consumer KNo / Account Enumeration Burst ({edge_ip or 'unknown'})"
+                win_lbl = str(ev.get("window") or "").strip()
+                if not win_lbl and raw_line:
+                    m_w = re.search(r'\bhits=\d+/(\d+[sm])\b', raw_line)
+                    if m_w:
+                        win_lbl = m_w.group(1)
+                win_lbl = win_lbl or "10s"
+                rule_t = _format_kno_enum_title(req_c, win_lbl, edge_ip, distinct_ids=uniq_ids)
                 mitre_t = "T1087 - Account Discovery / API Harvesting"
-                why_t = f"External IP {edge_ip or 'unknown'} ran {req_c} rapid consumer/KNo lookups ({uniq_ids or req_c} hits) in short succession."
-                edge_path = str(ev.get("file") or "/getPaymentDetailsByKno")[:500]
+                why_t = f"External IP {edge_ip or 'unknown'} ran {req_c} rapid consumer/KNo lookups ({uniq_ids or req_c} hits/{win_lbl}) in short succession."
+                ep = str(ev.get("endpoint") or "").strip()
+                if not ep and "endpoint=" in (raw_line or ""):
+                    ep = raw_line.split("endpoint=", 1)[1].split(None, 1)[0]
+                if ep == "LoginController":
+                    edge_path = "/getPaymentDetailsByKno"
+                elif ep:
+                    edge_path = ep[:500]
+                else:
+                    edge_path = str(ev.get("file") or "/getPaymentDetailsByKno")[:500]
             else:
                 rule_t = f"OTP SMS Flooding Blocked ({edge_ip or 'unknown'})"
                 mitre_t = "T1499 - Endpoint Denial of Service"
@@ -16829,6 +16936,17 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 })
                 if sev == "critical": highest_severity = "critical"
                 elif sev == "high" and highest_severity != "critical": highest_severity = "high"
+                if ev_type == "HTTP_FLOOD" and c_ip:
+                    m_cnt = re.search(r'(\d+)', str((evidence_dict or {}).get("matched_value") or "120"))
+                    batch_flood_alerts[(actual_app_id or 0, c_ip)] = {
+                        "bulk_idx": len(bulk_events) - 1,
+                        "inc_idx": len(security_incidents_to_process) - 1,
+                        "req_cnt": int(m_cnt.group(1)) if m_cnt else 120,
+                        "clean_p": clean_path,
+                        "method": method,
+                        "raw_line": redact_sensitive_params(raw_line),
+                        "ev_safe": ev_safe if isinstance(ev_safe, dict) else {"line": redact_sensitive_params(raw_line)},
+                    }
             continue
 
         # 2. HTTP Access Log (Tomcat, Nginx, Apache, Gunicorn, Uvicorn, Flask/Werkzeug, Tornado, Django)
@@ -16917,6 +17035,17 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 })
                 if sev == "critical": highest_severity = "critical"
                 elif sev == "high" and highest_severity != "critical": highest_severity = "high"
+                if ev_type == "HTTP_FLOOD" and c_ip:
+                    m_cnt = re.search(r'(\d+)', str((evidence_dict or {}).get("matched_value") or "120"))
+                    batch_flood_alerts[(actual_app_id or 0, c_ip)] = {
+                        "bulk_idx": len(bulk_events) - 1,
+                        "inc_idx": len(security_incidents_to_process) - 1,
+                        "req_cnt": int(m_cnt.group(1)) if m_cnt else 120,
+                        "clean_p": clean_path,
+                        "method": method,
+                        "raw_line": redact_sensitive_params(raw_line),
+                        "ev_safe": ev_safe if isinstance(ev_safe, dict) else {"line": redact_sensitive_params(raw_line)},
+                    }
             continue
 
         # 3. Application stdout / catalina.out / Python runtime logs
@@ -16951,23 +17080,25 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 now_k = time.time()
                 fire_kno = False
                 hit_cnt = 0
+                win_k = "10s"
                 kkey = (actual_app_id, cat_ip)
                 with _kno_enum_lock:
                     ks = _kno_enum_tracker.setdefault(kkey, {"hits": [], "last_alert": 0.0})
                     ks["hits"] = [ts for ts in ks["hits"] if now_k - ts < 60.0]
                     ks["hits"].append(now_k)
                     in_10s = sum(1 for ts in ks["hits"] if now_k - ts <= 10.0)
-                    hit_cnt = in_10s if in_10s >= 10 else len(ks["hits"])
+                    win_k = "10s" if in_10s >= 10 else "60s"
+                    hit_cnt = in_10s if win_k == "10s" else len(ks["hits"])
                     if (in_10s >= 10 or len(ks["hits"]) >= 25) and (now_k - ks["last_alert"] >= 120.0):
                         ks["last_alert"] = now_k
                         fire_kno = True
                 if fire_kno:
                     ev_type = "API_KNO_ENUMERATION"
                     sev = "high"
-                    rule_title = f"Consumer KNo / Account Enumeration Burst ({hit_cnt} hits from {cat_ip})"
+                    rule_title = _format_kno_enum_title(hit_cnt, win_k, cat_ip)
                     mitre_tag = "T1087 - Account Discovery / API Harvesting"
                     url_path = "/getPaymentDetailsByKno"
-                    cat_excerpt = redact_sensitive_params(raw_line)[:500]
+                    cat_excerpt = f"[SOC-BURST: {hit_cnt} hits/{win_k}] {redact_sensitive_params(raw_line)}"[:500]
                 else:
                     continue
             else:
@@ -17138,6 +17269,17 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 "raw_line": redact_sensitive_params(raw_line),
                 "event_type": ev_type
             })
+            if ev_type == "API_KNO_ENUMERATION" and cat_ip:
+                batch_kno_alerts[(actual_app_id, cat_ip)] = {
+                    "bulk_idx": len(bulk_events) - 1,
+                    "inc_idx": len(security_incidents_to_process) - 1,
+                    "hit_cnt": hit_cnt,
+                    "win": win_k,
+                    "raw_line": redact_sensitive_params(raw_line),
+                    "ev_safe": ev_safe if isinstance(ev_safe, dict) else {"line": redact_sensitive_params(raw_line)},
+                }
+
+    _finalize_batch_burst_counts(bulk_events, security_incidents_to_process, batch_kno_alerts, batch_flood_alerts)
 
     try:
         with conn.cursor() as cur:
@@ -17180,7 +17322,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                             tactics_set.add(x["mitre_tag"])
 
                     cur.execute("""
-                        SELECT id, events_count, severity, mitre_tactics, alert_dispatched
+                        SELECT id, title, events_count, severity, mitre_tactics, alert_dispatched
                         FROM app_incidents
                         WHERE application_id = %s AND attacker_key = %s AND status = 'Open'
                           AND last_event_at >= NOW() - INTERVAL '30 minutes'
@@ -17205,13 +17347,23 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                         if calc_sev == "critical" and not already_dispatched:
                             should_send_email = True
 
+                        existing_title = existing_inc.get("title") or ""
+                        new_title_candidate = sample.get("rule_title") or ""
+                        upgraded_title = ""
+                        if (
+                            sample.get("event_type") in ("API_KNO_ENUMERATION", "HTTP_FLOOD")
+                            and _extract_burst_count_from_title(new_title_candidate) > _extract_burst_count_from_title(existing_title)
+                        ):
+                            upgraded_title = new_title_candidate
+
                         cur.execute("""
                             UPDATE app_incidents
                             SET events_count = %s, last_event_at = NOW(), severity = %s,
                                 mitre_tactics = %s, updated_at = NOW(),
-                                alert_dispatched = (alert_dispatched OR %s)
+                                alert_dispatched = (alert_dispatched OR %s),
+                                title = CASE WHEN %s <> '' THEN %s ELSE title END
                             WHERE id = %s;
-                        """, (new_count, calc_sev, psycopg2.extras.Json(all_tactics), should_send_email, inc_id))
+                        """, (new_count, calc_sev, psycopg2.extras.Json(all_tactics), should_send_email, upgraded_title, upgraded_title, inc_id))
                     else:
                         inc_title = sample.get("rule_title") or f"Security incident from {attacker_key}"
                         should_send_email = (inc_sev == "critical")

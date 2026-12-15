@@ -783,6 +783,8 @@ class EdgeSecurityTracker:
                 "file": filepath,
                 "event_type": "HTTP_FLOOD",
                 "client_ip": client_ip,
+                "method": method,
+                "window": "60s",
                 "request_count": len(dq),
                 "top_paths": top,
                 "line": f"[SOC-EDGE] HTTP_FLOOD ip={client_ip} count={len(dq)}/60s method={method} top_paths={top}",
@@ -818,6 +820,8 @@ class EdgeSecurityTracker:
                 "file": filepath,
                 "event_type": "API_KNO_ENUMERATION",
                 "client_ip": client_ip,
+                "endpoint": endpoint,
+                "window": win,
                 "request_count": cnt,
                 "distinct_ids": uniq_cnt,
                 "line": f"[SOC-EDGE] API_KNO_ENUMERATION ip={client_ip} hits={cnt}/{win} distinct_ids={uniq_cnt} endpoint={endpoint}",
@@ -866,11 +870,79 @@ class EdgeSecurityTracker:
                         "file": filepath,
                         "event_type": "API_KNO_ENUMERATION",
                         "client_ip": ip,
+                        "endpoint": "LoginController",
+                        "window": win,
                         "request_count": cnt,
                         "line": f"[SOC-EDGE] API_KNO_ENUMERATION ip={ip} hits={cnt}/{win} endpoint=LoginController",
                         "captured_at": datetime.now(timezone.utc).isoformat(),
                     })
         return alerts
+
+    def finalize_batch_alerts(self, buffered_events: list, start_idx: int = 0, now: float = None):
+        """
+        Update pending HTTP_FLOOD and API_KNO_ENUMERATION alerts in buffered_events
+        so their counts reflect all matching hits seen across the full batch/window
+        rather than stopping at the exact threshold line (e.g. 10 hits or 120 reqs).
+        """
+        if not buffered_events or start_idx >= len(buffered_events):
+            return
+        for ev in buffered_events[start_idx:]:
+            if not isinstance(ev, dict):
+                continue
+            ev_type = str(ev.get("event_type") or "").upper()
+            ip = (ev.get("client_ip") or "").strip()
+            if not ip:
+                continue
+
+            if ev_type == "HTTP_FLOOD":
+                dq = self.http_hits.get(ip)
+                if not dq:
+                    continue
+                base_now = dq[-1][0] if now is None else max(float(now), dq[-1][0])
+                hits_60 = [p for ts, p in dq if base_now - ts <= 60.0]
+                new_cnt = len(hits_60)
+                old_cnt = int(ev.get("request_count") or 0)
+                if new_cnt > old_cnt:
+                    top = ", ".join(f"{p}({c})" for p, c in Counter(hits_60).most_common(3))
+                    method_lbl = ev.get("method") or "HTTP"
+                    ev["request_count"] = new_cnt
+                    ev["top_paths"] = top
+                    ev["line"] = f"[SOC-EDGE] HTTP_FLOOD ip={ip} count={new_cnt}/60s method={method_lbl} top_paths={top}"
+
+            elif ev_type == "API_KNO_ENUMERATION":
+                dq = self.kno_hits.get(ip)
+                if not dq:
+                    continue
+                base_now = dq[-1][0] if now is None else max(float(now), dq[-1][0])
+                recent_10 = [val for ts, val in dq if base_now - ts <= 10.0]
+                recent_60 = [val for ts, val in dq if base_now - ts <= 60.0]
+                raw_ln = ev.get("line") or ""
+                endpoint = ev.get("endpoint") or ""
+                if not endpoint and "endpoint=" in raw_ln:
+                    endpoint = raw_ln.split("endpoint=", 1)[1].split(None, 1)[0]
+
+                if endpoint == "LoginController" or ev.get("source") == "tomcat_catalina":
+                    cnt_10, cnt_60 = len(recent_10), len(recent_60)
+                    win = "10s" if cnt_10 >= KNO_ENUM_THRESHOLD_10S else "60s"
+                    new_cnt = cnt_10 if win == "10s" else cnt_60
+                    old_cnt = int(ev.get("request_count") or 0)
+                    if new_cnt > old_cnt:
+                        ev["request_count"] = new_cnt
+                        ev["window"] = win
+                        ev["line"] = f"[SOC-EDGE] API_KNO_ENUMERATION ip={ip} hits={new_cnt}/{win} endpoint=LoginController"
+                else:
+                    uniq_10, uniq_60 = len(set(recent_10)), len(set(recent_60))
+                    if len(recent_10) >= KNO_ENUM_THRESHOLD_10S and uniq_10 >= 5:
+                        win, new_cnt, new_uniq = "10s", len(recent_10), uniq_10
+                    else:
+                        win, new_cnt, new_uniq = "60s", len(recent_60), uniq_60
+                    old_cnt = int(ev.get("request_count") or 0)
+                    old_uniq = int(ev.get("distinct_ids") or 0)
+                    if new_cnt > old_cnt or new_uniq > old_uniq:
+                        ev["request_count"] = max(new_cnt, old_cnt)
+                        ev["distinct_ids"] = max(new_uniq, old_uniq)
+                        ev["window"] = win
+                        ev["line"] = f"[SOC-EDGE] API_KNO_ENUMERATION ip={ip} hits={ev['request_count']}/{win} distinct_ids={ev['distinct_ids']} endpoint={endpoint or '/'}"
 
 
 def _emit_edge_app_alerts(edge_tracker, line: str, source_type: str, fpath: str, buffered_events: list, now: float) -> bool:
@@ -1373,6 +1445,9 @@ def run_collector():
                         "captured_at": datetime.now(timezone.utc).isoformat()
                     })
                 routine_aggregates.clear()
+
+            # Finalize full-batch burst counts on buffered edge alerts before flush
+            edge_tracker.finalize_batch_alerts(buffered_events, start_idx=0, now=now)
 
             # 3. Requirement 3: Bounded local queue (max 10,000 events)
             max_q = int(CONFIG["MAX_QUEUE_SIZE"])

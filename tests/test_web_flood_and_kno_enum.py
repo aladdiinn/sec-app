@@ -16,9 +16,10 @@ from app_collector import app_collector
 
 
 class _MockCursor:
-    def __init__(self):
+    def __init__(self, fetchone_val=None):
         self.executed = []
         self.rowcount = 1
+        self._fetchone_val = fetchone_val
 
     def __enter__(self):
         return self
@@ -30,7 +31,7 @@ class _MockCursor:
         self.executed.append((str(sql), params))
 
     def fetchone(self):
-        return None
+        return self._fetchone_val
 
     def fetchall(self):
         return []
@@ -210,6 +211,122 @@ class TestWebFloodKnoEnumAndOtpDetection(unittest.TestCase):
             )
             mock_alert.assert_called_once()
             self.assertEqual(mock_alert.call_args[0][1], "OTP_SMS_FLOOD")
+
+    def test_batch_aggregation_reports_full_burst_counts_not_threshold_10_or_120(self):
+        """Both app_collector.finalize_batch_alerts and app.api_app_events report true cumulative batch counts."""
+        # 1. Edge tracker finalize_batch_alerts upgrades 10->47 KNo hits and 120->185 HTTP hits
+        tracker = app_collector.EdgeSecurityTracker()
+        t0 = 1700001000.0
+        buf = []
+        for i in range(47):
+            line = f"2026-12-15 13:18:41.{100+i}  INFO 2936690 --- [io-3030-exec-{i}] com.pgrs.controller.LoginController      : IP 59.89.254.114"
+            app_collector._emit_edge_app_alerts(tracker, line, "tomcat_catalina", "/logs/catalina.out", buf, t0 + i * 0.05)
+        for i in range(185):
+            buf.extend(
+                tracker.observe_http_access(
+                    '117.245.59.127 - - [15/Dec/2026:13:18:45 +0530] "POST /getPaymentDetailsByKno HTTP/1.1" 200 512',
+                    "POST", "/getPaymentDetailsByKno", "200", "tomcat_access", "/logs/access.log", now=t0 + 1.0 + i * 0.03
+                )
+            )
+        tracker.finalize_batch_alerts(buf, start_idx=0, now=t0 + 7.0)
+        # Re-finalizing slightly later as window slides must never shrink recorded peak counts
+        tracker.finalize_batch_alerts(buf, start_idx=0, now=t0 + 20.0)
+        kno_ev = next(e for e in buf if e["event_type"] == "API_KNO_ENUMERATION")
+        flood_ev = next(e for e in buf if e["event_type"] == "HTTP_FLOOD")
+        self.assertEqual(kno_ev["request_count"], 47)
+        self.assertIn("hits=47/10s", kno_ev["line"])
+        self.assertEqual(flood_ev["request_count"], 185)
+        self.assertIn("count=185/60s", flood_ev["line"])
+
+        # 2. Server api_app_events with 45 raw LoginController hits emits "(45 hits/10s from ...)"
+        req = MagicMock()
+        req.headers = {"X-Enrollment-Token": "tok-bijli"}
+        cur = _MockCursor()
+        conn = _MockConn(cur)
+        raw_kno_batch = [
+            {
+                "source": "tomcat_catalina",
+                "file": "/application/Bijlimitra/apache-tomcat-9.0.98/logs/catalina.out",
+                "line": f"2026-12-15 13:18:41.{100+i}  INFO 2936690 --- [io-3030-exec-{i}] com.pgrs.controller.LoginController      : IP 59.89.254.114",
+            }
+            for i in range(45)
+        ]
+        payload_kno = {"token": "tok-bijli", "app_id": 10, "node_name": "JVVNL-NCMS-1", "role": "web", "events": raw_kno_batch}
+        with patch.object(app_module, "get_client_ip", return_value="192.168.150.15"), \
+             patch.object(app_module, "get_cached_component_by_token", return_value=({"id": 10, "application_id": 10, "status": "RECEIVING"}, None)), \
+             patch.object(app_module.db, "get_db_connection", return_value=conn), \
+             patch.object(app_module.psycopg2.extras, "execute_values") as mock_bulk, \
+             patch.object(app_siem_db, "increment_application_threat_counts"):
+            res = app_module.api_app_events(req, payload_kno)
+
+        self.assertEqual(res["status"], "success")
+        rows = mock_bulk.call_args[0][2]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("45 hits/10s", rows[0][16])
+        self.assertEqual(rows[0][13].adapted["request_count"], 45)
+        inc_insert = next(p for sql, p in cur.executed if "INSERT INTO app_incidents" in sql)
+        self.assertIn("45 hits/10s from 59.89.254.114", inc_insert[1])
+
+        # 3. Server api_app_events with 165 raw HTTP requests updates HTTP_FLOOD to "165 reqs/min"
+        cur2 = _MockCursor()
+        conn2 = _MockConn(cur2)
+        raw_http_batch = [
+            {
+                "source": "tomcat_access",
+                "file": "/application/Bijlimitra/apache-tomcat-9.0.98/logs/localhost_access_log.txt",
+                "line": f'122.176.42.163 - - [15/Dec/2026:13:18:45 +0530] "POST /getPaymentDetailsByKno HTTP/1.1" 200 512',
+            }
+            for _ in range(165)
+        ]
+        payload_http = {"token": "tok-bijli", "app_id": 10, "node_name": "JVVNL-NCMS-1", "role": "web", "events": raw_http_batch}
+        with patch.object(app_module, "get_client_ip", return_value="192.168.150.15"), \
+             patch.object(app_module, "get_cached_component_by_token", return_value=({"id": 10, "application_id": 10, "status": "RECEIVING"}, None)), \
+             patch.object(app_module.db, "get_db_connection", return_value=conn2), \
+             patch.object(app_module.psycopg2.extras, "execute_values") as mock_bulk2, \
+             patch.object(app_siem_db, "increment_application_threat_counts"):
+            res2 = app_module.api_app_events(req, payload_http)
+
+        self.assertEqual(res2["status"], "success")
+        flood_rows = [r for r in mock_bulk2.call_args[0][2] if r[5] == "HTTP_FLOOD"]
+        self.assertEqual(len(flood_rows), 1)
+        inc_insert2 = next(p for sql, p in cur2.executed if "INSERT INTO app_incidents" in sql)
+        self.assertIn("165 reqs/min from 122.176.42.163", inc_insert2[1])
+
+        # 4. Edge API_KNO_ENUMERATION upgrades an existing lower incident title (12 hits -> 84 hits)
+        cur3 = _MockCursor(fetchone_val={
+            "id": 77,
+            "title": "Consumer KNo / Account Enumeration Burst (12 hits/10s from 117.245.59.127)",
+            "events_count": 1,
+            "severity": "high",
+            "mitre_tactics": ["T1087 - Account Discovery / API Harvesting"],
+            "alert_dispatched": False,
+        })
+        conn3 = _MockConn(cur3)
+        edge_payload = {
+            "token": "tok-bijli", "app_id": 10, "node_name": "JVVNL-NCMS-1", "role": "web",
+            "events": [{
+                "source": "tomcat_catalina",
+                "file": "/application/Bijlimitra/apache-tomcat-9.0.98/logs/catalina.out",
+                "event_type": "API_KNO_ENUMERATION",
+                "client_ip": "117.245.59.127",
+                "endpoint": "LoginController",
+                "window": "10s",
+                "request_count": 84,
+                "line": "[SOC-EDGE] API_KNO_ENUMERATION ip=117.245.59.127 hits=84/10s endpoint=LoginController",
+            }],
+        }
+        with patch.object(app_module, "get_client_ip", return_value="192.168.150.15"), \
+             patch.object(app_module, "get_cached_component_by_token", return_value=({"id": 10, "application_id": 10, "status": "RECEIVING"}, None)), \
+             patch.object(app_module.db, "get_db_connection", return_value=conn3), \
+             patch.object(app_module.psycopg2.extras, "execute_values"), \
+             patch.object(app_siem_db, "increment_application_threat_counts"):
+            res3 = app_module.api_app_events(req, edge_payload)
+
+        self.assertEqual(res3["status"], "success")
+        upd_calls = [p for sql, p in cur3.executed if "UPDATE app_incidents" in sql]
+        self.assertEqual(len(upd_calls), 1)
+        upd_params = upd_calls[0]
+        self.assertIn("84 hits/10s from 117.245.59.127", upd_params[4])
 
 
 if __name__ == "__main__":
