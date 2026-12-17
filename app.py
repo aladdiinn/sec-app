@@ -3102,6 +3102,28 @@ async def api_get_server_details(server_id: int):
     return details
 
 
+@app.get("/api/servers/{server_id}/db-instances")
+async def api_get_server_db_instances(server_id: int):
+    """Return normalized universal read-only DB SIEM inventory and audit readiness for a server."""
+    from fastapi.concurrency import run_in_threadpool
+    srv = await run_in_threadpool(db.get_server_by_id, server_id)
+    if not srv:
+        raise HTTPException(status_code=404, detail="Server not found")
+    instances = await run_in_threadpool(db.get_db_instances, server_id)
+    return {"server_id": server_id, "instances": instances}
+
+
+@app.get("/api/servers/{server_id}/db-sessions")
+async def api_get_server_db_sessions(server_id: int, limit: int = 100):
+    """Return Group C database login/disconnection audit sessions isolated from OS User Audit."""
+    from fastapi.concurrency import run_in_threadpool
+    srv = await run_in_threadpool(db.get_server_by_id, server_id)
+    if not srv:
+        raise HTTPException(status_code=404, detail="Server not found")
+    sessions = await run_in_threadpool(db.get_db_audit_sessions, server_id, limit)
+    return {"server_id": server_id, "sessions": sessions}
+
+
 @app.get("/api/servers/{server_id}/incidents")
 async def api_get_server_incidents(
     server_id: int,
@@ -4723,11 +4745,30 @@ def _get_suppressions():
             logger.error(f"Error fetching suppressions: {e}")
     return _alert_suppressions_cache
 
-def _is_suppressed(server_id, alert_type, message):
+def _match_suppression_val(candidate: str, mval: str, mtype: str) -> bool:
+    c = str(candidate or "").strip().lower()
+    v = str(mval or "").strip().lower()
+    if not c or not v:
+        return False
+    if mtype == "prefix":
+        return c.startswith(v)
+    if mtype == "contains":
+        return v in c
+    return c == v
+
+
+def _is_suppressed(server_id, alert_type, message, extra_ctx=None):
     supps = _get_suppressions()
     if not supps:
         return False
-        
+
+    ctx = extra_ctx if isinstance(extra_ctx, dict) else {}
+    if not ctx:
+        ctx_map = getattr(_alert_ctx_local, "ctx_map", None)
+        if ctx_map:
+            ctx = ctx_map.get((int(server_id) if server_id else 0, str(alert_type or "")), {}) or {}
+    ev = ctx.get("evidence_data") if isinstance(ctx.get("evidence_data"), dict) else {}
+
     for supp in supps:
         rule_match = supp.get("rule_or_generator")
         if rule_match and rule_match.strip() not in ["*", "ALL", "ANY"]:
@@ -4735,28 +4776,34 @@ def _is_suppressed(server_id, alert_type, message):
             rules = [r.strip() for r in rule_match.split(",")]
             if not any(r in alert_type or r in message for r in rules):
                 continue
-                
+
         supp_server = supp.get("server_id")
         if supp_server and supp_server != server_id:
             continue
-            
-        mfield = supp.get("match_field")
+
+        mfield = (supp.get("match_field") or "").strip().lower()
         mval = supp.get("match_value", "")
         mtype = supp.get("match_type", "exact")
-        
+
         if mfield == "path" and mval:
             import re as _re
             paths = _re.findall(r'(/[a-zA-Z0-9_./-]+)', message)
-            matched = False
             for p in paths:
-                if mtype == "exact" and p == mval:
-                    matched = True
-                    break
-                elif mtype == "prefix" and p.startswith(mval):
-                    matched = True
-                    break
-            if matched:
-                db.log_audit('System', 'ALERT_SUPPRESSED', 'alert', server_id or 0, f"Suppressed {alert_type} for path {mval} ({mtype})")
+                if _match_suppression_val(p, mval, mtype):
+                    db.log_audit('System', 'ALERT_SUPPRESSED', 'alert', server_id or 0, f"Suppressed {alert_type} for path {mval} ({mtype})")
+                    return True
+        elif mfield in ("db_user", "db_name", "client_ip", "ip", "instance_id") and mval:
+            candidates = []
+            if mfield == "db_user":
+                candidates.append(ev.get("db_user"))
+            elif mfield == "db_name":
+                candidates.append(ev.get("db_name"))
+            elif mfield == "instance_id":
+                candidates.append(ev.get("instance_id") or ctx.get("instance_id"))
+            else:
+                candidates.extend([ev.get("source_ip"), ev.get("public_ip"), ev.get("private_ip")])
+            if any(_match_suppression_val(c, mval, mtype) for c in candidates if c):
+                db.log_audit('System', 'ALERT_SUPPRESSED', 'alert', server_id or 0, f"Suppressed {alert_type} for {mfield}={mval} ({mtype})")
                 return True
     return False
 
@@ -4807,15 +4854,10 @@ def _create_alert_dedup(server_id, alert_type, severity, title, message):
         pass
         
     if _is_suppressed(server_id, alert_type, message):
+        _pop_pending_alert_context(server_id, alert_type)
         return  # Silently suppress based on allowlist rules
 
-    is_cmd_audit_type = at_up in {f"AUDIT_{k.upper()}" for k in _COMMAND_TRACKING_KEYS}
-    is_session_or_temp = (
-        "session" in str(alert_type).lower() or 
-        "session" in str(title or "").lower() or 
-        (not is_cmd_audit_type and any(tp in str(message or "").lower() for tp in ["/tmp", "/temp", "\\tmp", "\\temp", " utmp", "/utmp", "/wtmp", "/btmp", "session"]))
-    )
-    if is_session_or_temp:
+    if db.should_downgrade_session_or_temp(alert_type, title, message):
         severity = "warning"
 
     # Enforce elimination of 'attribution unverified'
@@ -4834,10 +4876,12 @@ def _create_alert_dedup(server_id, alert_type, severity, title, message):
         cmd_sub = (pending_ctx.get("cmdline") or pending_ctx.get("comm") or "").strip()[:80].lower()
     elif at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR"):
         cmd_sub = (pending_ctx.get("log_source") or pending_ctx.get("tomcat_instance") or "").strip()[:120].lower()
+    elif at_up.startswith(("PG_", "DB_")):
+        cmd_sub = (pending_ctx.get("dedup_key_sub") or pending_ctx.get("instance_id") or "").strip()[:120].lower()
     cache_key = (int(server_id) if server_id else 0, str(alert_type), cmd_sub) if cmd_sub else (int(server_id) if server_id else 0, str(alert_type))
     now = time.time()
     last_time = _dedup_alerts_cache.get(cache_key, 0)
-    dedup_window = 86400 if ('DANGEROUS_PORT' in alert_type or at_up == 'STORAGE_PRESSURE') else (300 if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR") else 15)
+    dedup_window = 86400 if ('DANGEROUS_PORT' in alert_type or at_up in ('STORAGE_PRESSURE', 'PG_HBA_INSECURE')) else (300 if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR", "DB_LOG_THROTTLED", "DB_LOG_GAP") else 15)
     if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR") and not cmd_sub:
         sid_int = int(server_id) if server_id else 0
         recent_sourced = max(
@@ -6204,6 +6248,499 @@ def _analyze_application_and_db_logs(server_id, data):
                     f'Detection Rule [OTP SMS Flood]{src_suffix}: {line[:220]}'
                 )
 
+
+# ══════════════════════════════════════════════════════════════════════════════
+# MODULE 2 PHASE 2: UNIVERSAL DB SIEM DETECTION ENGINE (Server Asset Logs)
+# ══════════════════════════════════════════════════════════════════════════════
+_PG_AUTH_WINDOW_SEC = 120
+_PG_AUTH_FAIL_THRESHOLD = 5
+_PG_BRUTE_SUCCESS_WINDOW_SEC = 300
+_pg_auth_fail_windows = {}  # {(server_id, instance_id, key): [(ts, target_user), ...]}
+
+_DB_PG_USER_QUOTED_RE = re.compile(r'(?:for user|role)\s+["\']?([^"\'\s,]+)["\']?', re.IGNORECASE)
+_DB_PG_CONN_USER_RE = re.compile(r'\bconnection\s+(?:authorized|received):\s*user=([^\s,]+)(?:\s+database=([^\s,]+))?', re.IGNORECASE)
+_DB_PG_HOST_RE = re.compile(r'\b(?:host|remote|client)[=:\s]+([0-9]{1,3}(?:\.[0-9]{1,3}){3})\b', re.IGNORECASE)
+_DB_PG_COPY_PROG_OR_EXFIL_RE = re.compile(
+    r'\b(?:copy\b[^\n]*\bprogram\b|copy\b[^\n]*\bto\s+\'/(?:tmp|var/tmp|dev/shm)/|'
+    r'create\s+(?:or\s+replace\s+)?function\b[^\n]*\blanguage\s+(?:c|plpython\w*|plperl\w*|plsh)\b|'
+    r'create\s+extension\b[^\n]*(?:plpython\w*|dblink|adminpack|file_fdw)\b|'
+    r'pg_read_file|pg_read_binary_file|pg_ls_dir|lo_import|lo_export)\b',
+    re.IGNORECASE,
+)
+_DB_PG_CFG_TAMPER_RE = re.compile(r'\balter\s+system\s+(?:set|reset)\b', re.IGNORECASE)
+_DB_PG_PRIV_CRIT_RE = re.compile(
+    r'\b(?:(?:create|alter)\s+(?:user|role)\b[^\n]*\b(?:superuser|createdb|createrole|bypassrls|with\s+(?:encrypted\s+)?password)\b|'
+    r'grant\s+(?:pg_execute_server_program|pg_read_server_files|pg_write_server_files|postgres|rdsadmin)\b|'
+    r'grant\s+all(?:\s+privileges)?\s+on\s+database\b)',
+    re.IGNORECASE,
+)
+_DB_PG_PRIV_HIGH_RE = re.compile(
+    r'\b(?:grant\s+all(?:\s+privileges)?\s+on\b|(?:create|alter)\s+(?:user|role)\b|revoke\b)',
+    re.IGNORECASE,
+)
+_DB_PG_DDL_DROP_RE = re.compile(r'\b(?:drop\s+(?:database|schema|table|role|user)|truncate(?:\s+table)?)\b', re.IGNORECASE)
+_DB_PG_SQLI_CRIT_RE = re.compile(r'\b(?:pg_shadow|pg_authid|pg_sleep\s*\(|into\s+(?:out|dump)file)\b', re.IGNORECASE)
+_DB_PG_SQLI_PROBE_RE = re.compile(
+    r'(?:\bunion\s+(?:all\s+)?select\b|\binformation_schema\b|\bor\s+1\s*=\s*1\b|;\s*(?:drop|alter|create|copy)\b|'
+    r'union query must have the same number of columns)',
+    re.IGNORECASE,
+)
+_DB_PG_AUTH_FAIL_RE = re.compile(
+    r'(?:password authentication failed|no pg_hba\.conf entry|pam authentication failed|'
+    r'authentication failed for user|role\s+"[^"]+"\s+does not exist)',
+    re.IGNORECASE,
+)
+_DB_PG_ACCESS_DENIED_RE = re.compile(
+    r'\b(?:permission denied for|must be superuser|must be owner of|insufficient privilege)\b',
+    re.IGNORECASE,
+)
+_DB_PG_CONN_EXHAUST_RE = re.compile(
+    r'(?:remaining connection slots are reserved|too many clients already)',
+    re.IGNORECASE,
+)
+_DB_PG_DEADLOCK_RE = re.compile(r'\bdeadlock detected\b', re.IGNORECASE)
+_DB_PG_CRASH_OOM_RE = re.compile(
+    r'\b(?:out of memory|database system was interrupted|terminating connection due to administrator command|'
+    r'server process\b[^\n]*\bwas terminated by signal)\b',
+    re.IGNORECASE,
+)
+_DB_PG_CFG_RELOAD_RE = re.compile(r'\breceived SIGHUP,\s+reloading configuration files\b', re.IGNORECASE)
+_DB_PG_DURATION_VAL_RE = re.compile(r'\bduration:\s*([0-9]+(?:\.[0-9]+)?)\s*ms\b', re.IGNORECASE)
+
+
+def _is_db_siem_enabled() -> bool:
+    """Global env feature flag / kill switch for instant rollback of DB SIEM processing."""
+    raw = os.getenv("DB_SIEM_ENABLED", os.getenv("PG_SIEM_ENABLED", "1"))
+    return str(raw).strip().lower() not in ("0", "false", "no", "off", "disabled")
+
+
+def _is_db_rule_enabled(rule_keys, default=True):
+    """Check whether any mapped UI rule key or alert_type is enabled in detection_rules."""
+    cache = _get_rule_cache()
+    for rk in rule_keys:
+        if rk in cache:
+            return bool(cache[rk].get("enabled", True))
+    return default
+
+
+def _evict_stale_pg_auth_windows(now_ts: float):
+    """Keep sliding brute-force window strictly bounded in memory."""
+    if len(_pg_auth_fail_windows) > 2000:
+        cutoff = now_ts - max(_PG_AUTH_WINDOW_SEC, _PG_BRUTE_SUCCESS_WINDOW_SEC)
+        stale_keys = [k for k, v in _pg_auth_fail_windows.items() if not v or v[-1][0] < cutoff]
+        for k in stale_keys:
+            _pg_auth_fail_windows.pop(k, None)
+        if len(_pg_auth_fail_windows) > 2000:
+            for k in list(_pg_auth_fail_windows.keys())[:len(_pg_auth_fail_windows) - 1500]:
+                _pg_auth_fail_windows.pop(k, None)
+
+
+def _extract_pg_excerpt_meta(dbev: dict) -> dict:
+    """Reuse parse_postgres_raw_log cleanly and enrich with DB user, DB name, and source IP."""
+    excerpt = str(dbev.get("excerpt") or "")
+    lines = [ln for ln in excerpt.splitlines() if ln.strip()]
+    first_line = lines[0] if lines else excerpt
+    parsed = parse_postgres_raw_log(first_line)
+
+    db_user = parsed.get("user") or ""
+    db_name = parsed.get("db_name") or ""
+    client_ip = parsed.get("client_ip") or ""
+
+    m_conn = _DB_PG_CONN_USER_RE.search(excerpt)
+    if m_conn:
+        db_user = db_user or (m_conn.group(1) or "")
+        db_name = db_name or (m_conn.group(2) or "")
+
+    m_u = _DB_PG_USER_QUOTED_RE.search(excerpt)
+    if m_u and not db_user:
+        db_user = m_u.group(1).strip()
+
+    m_h = _DB_PG_HOST_RE.search(excerpt)
+    if m_h and not client_ip:
+        client_ip = m_h.group(1).strip()
+
+    return {
+        "db_user": db_user or "unknown",
+        "db_name": db_name or "",
+        "client_ip": client_ip,
+        "level": str(dbev.get("level") or parsed.get("level") or "LOG").upper(),
+        "pid": dbev.get("pid") or parsed.get("pid"),
+        "timestamp": str(dbev.get("timestamp") or parsed.get("time") or ""),
+        "excerpt": excerpt,
+    }
+
+
+def _emit_db_alert(server_id: int, data: dict, alert_type: str, severity: str, title: str,
+                   message: str, dbev: dict, meta: dict, rule_id: str, mitre: str,
+                   why: str, sub_key: str = ""):
+    """Attach DB SIEM evidence_data + origin IP context and emit deduplicated alert."""
+    inst_id = str(dbev.get("instance_id") or "")
+    port = dbev.get("port")
+    db_user = meta.get("db_user") or "unknown"
+    raw_ip = meta.get("client_ip") or ""
+    ip_ctx = _resolve_asset_alert_ip_context(server_id, data, actor=db_user if db_user != "unknown" else None, raw_ip=raw_ip)
+
+    dedup_sub_parts = [p for p in (inst_id or (f"port_{port}" if port else ""), sub_key) if p]
+    dedup_sub = ":".join(dedup_sub_parts)[:120]
+
+    clean_excerpt = db.sanitize_sensitive_text(str(meta.get("excerpt") or ""))[:400]
+    ev_data = {
+        "source": "db_siem",
+        "db_engine": str(dbev.get("db_engine") or "postgresql"),
+        "instance_id": inst_id,
+        "port": port,
+        "db_user": db_user,
+        "db_name": meta.get("db_name") or "",
+        "log_source": str(dbev.get("source") or ""),
+        "rule_id": rule_id,
+        "mitre": mitre,
+        "why_it_fired": why,
+        "matched_value": clean_excerpt[:160],
+        "raw_log_redacted": clean_excerpt,
+        "sub_key": sub_key,
+        "source_ip": ip_ctx.get("source_ip") or "",
+        "public_ip": ip_ctx.get("public_ip") or "",
+        "private_ip": ip_ctx.get("private_ip") or "",
+        "server_public_ip": ip_ctx.get("server_public_ip") or "",
+        "ip_resolution_source": ip_ctx.get("ip_resolution_source") or "",
+        "network_zone": ip_ctx.get("network_zone") or "",
+    }
+    _set_pending_alert_context(server_id, alert_type, {
+        "event_ts": time.time(),
+        "instance_id": inst_id,
+        "dedup_key_sub": dedup_sub,
+        "evidence_data": ev_data,
+    })
+    _create_alert_dedup(server_id, alert_type, severity, title, db.sanitize_sensitive_text(message))
+
+
+def _evaluate_pg_db_event(server_id: int, data: dict, dbev: dict, now_ts: float):
+    """Evaluate a normalized PostgreSQL db_logs event against Asset DB SIEM rules."""
+    meta = _extract_pg_excerpt_meta(dbev)
+    excerpt = meta["excerpt"]
+    if not excerpt:
+        return
+    excerpt_low = excerpt.lower()
+    cat = str(dbev.get("category") or "").upper()
+    inst_id = str(dbev.get("instance_id") or "")
+    port = dbev.get("port")
+    port_tag = f"Port {port}" if port else inst_id or "PostgreSQL"
+    db_user = meta["db_user"]
+
+    # Operational telemetry events emitted by bounded tailer
+    if cat == "DB_LOG_GAP":
+        if _is_db_rule_enabled(("DB_LOG_GAP", "db_log_gap"), default=True):
+            _emit_db_alert(
+                server_id, data, "DB_LOG_GAP", "warning",
+                f"PostgreSQL Log Backlog Skipped — {port_tag}",
+                f"Detection Rule [DB Log Backlog Cap]: Tailer skipped unread backlog above 50 MB on {inst_id}: {excerpt[:220]}",
+                dbev, meta, "DB-LOG-GAP", "T1562 - Impair Defenses",
+                "DB log growth exceeded 50 MB per cycle hard safety limit; tailer skipped ahead to protect host CPU/I/O.",
+                sub_key="gap",
+            )
+        return
+
+    if cat == "DB_LOG_THROTTLED":
+        if _is_db_rule_enabled(("DB_LOG_THROTTLED",), default=True):
+            _emit_db_alert(
+                server_id, data, "DB_LOG_THROTTLED", "warning",
+                f"PostgreSQL Event Flood Throttled — {port_tag}",
+                f"Detection Rule [DB Flood Limiter]: {excerpt[:220]}",
+                dbev, meta, "DB-LOG-THROTTLED", "T1499 - Endpoint Denial of Service",
+                "DB log event rate exceeded 100 events/minute; non-critical flood suppressed to protect server stability.",
+                sub_key="throttled",
+            )
+        return
+
+    # Self/monitoring exclusion ONLY for routine non-destructive noise; critical execution/tamper ALWAYS inspected!
+    is_critical_op = bool(
+        _DB_PG_COPY_PROG_OR_EXFIL_RE.search(excerpt)
+        or _DB_PG_CFG_TAMPER_RE.search(excerpt)
+        or _DB_PG_DDL_DROP_RE.search(excerpt)
+        or _DB_PG_PRIV_CRIT_RE.search(excerpt)
+    )
+    if db_user in ("socadmin", "bsmart_soc") and not is_critical_op:
+        return
+
+    # D1: COPY ... PROGRAM RCE / Unsafe Procedural Language / Server File Exfil
+    if _DB_PG_COPY_PROG_OR_EXFIL_RE.search(excerpt):
+        if _is_db_rule_enabled(("PG_COPY_PROGRAM", "pg_copy_program"), default=True):
+            _emit_db_alert(
+                server_id, data, "PG_COPY_PROGRAM", "critical",
+                f"PostgreSQL Command Execution / Exfiltration Attempt — {port_tag}",
+                f"Detection Rule [PG OS Exec / File Access] by '{db_user}' on {port_tag}: {excerpt[:260]}",
+                dbev, meta, "DB-PG-EXEC", "T1059 - Command and Scripting Interpreter",
+                "Detected COPY PROGRAM, unsafe procedural language (PL/Python/C), server file read/write, or export to /tmp.",
+                sub_key="copy_prog",
+            )
+        return
+
+    # D2: ALTER SYSTEM Configuration Tampering
+    if _DB_PG_CFG_TAMPER_RE.search(excerpt):
+        if _is_db_rule_enabled(("PG_CONFIG_TAMPER", "pg_config_tamper"), default=True):
+            _emit_db_alert(
+                server_id, data, "PG_CONFIG_TAMPER", "critical",
+                f"PostgreSQL Security Configuration Tampered — {port_tag}",
+                f"Detection Rule [PG Config Tamper] by '{db_user}' on {port_tag}: {excerpt[:260]}",
+                dbev, meta, "DB-PG-CONFIG", "T1562.001 - Impair Defenses: Disable or Modify Tools",
+                "ALTER SYSTEM statement modified persistent PostgreSQL server configuration (potential audit disabling or library preload).",
+                sub_key="cfg_tamper",
+            )
+        return
+
+    # D3: Destructive DDL (DROP DATABASE/SCHEMA/TABLE/ROLE, TRUNCATE)
+    if _DB_PG_DDL_DROP_RE.search(excerpt) and meta["level"] != "ERROR":
+        if _is_db_rule_enabled(("PG_DB_DELETED", "pg_destructive", "PostgreSQL Database Deletion (DROP/TRUNCATE)"), default=True):
+            _emit_db_alert(
+                server_id, data, "PG_DB_DELETED", "critical",
+                f"PostgreSQL Destructive DDL (DROP/TRUNCATE) — {port_tag}",
+                f"Detection Rule [PG Destructive DDL] by '{db_user}' on {port_tag}: {excerpt[:260]}",
+                dbev, meta, "DB-PG-DROP", "T1485 - Data Destruction",
+                "Destructive DROP DATABASE/SCHEMA/TABLE/ROLE or TRUNCATE statement executed in PostgreSQL.",
+                sub_key="ddl_drop",
+            )
+        return
+
+    # D4: Privilege Escalation / User & Role Creation or Grant
+    if _DB_PG_PRIV_CRIT_RE.search(excerpt) and meta["level"] != "ERROR":
+        if _is_db_rule_enabled(("PG_PRIVILEGE_CHANGE", "pg_priv_change", "PostgreSQL Privilege Escalation"), default=True):
+            _emit_db_alert(
+                server_id, data, "PG_PRIVILEGE_CHANGE", "critical",
+                f"PostgreSQL Privilege Escalation — {port_tag}",
+                f"Detection Rule [PG Critical Privilege Change] by '{db_user}' on {port_tag}: {excerpt[:260]}",
+                dbev, meta, "DB-PG-PRIV-CRIT", "T1098 - Account Manipulation",
+                "Detected SUPERUSER/admin role modification or dangerous server role grant in PostgreSQL.",
+                sub_key=f"priv_{db_user}",
+            )
+        return
+
+    if _DB_PG_PRIV_HIGH_RE.search(excerpt) and meta["level"] != "ERROR":
+        if _is_db_rule_enabled(("PG_PRIVILEGE_CHANGE", "pg_priv_change", "PostgreSQL Privilege Escalation"), default=True):
+            _emit_db_alert(
+                server_id, data, "PG_PRIVILEGE_CHANGE", "high",
+                f"PostgreSQL Role / Grant Modification — {port_tag}",
+                f"Detection Rule [PG Privilege Change] by '{db_user}' on {port_tag}: {excerpt[:260]}",
+                dbev, meta, "DB-PG-PRIV", "T1098 - Account Manipulation",
+                "Detected CREATE/ALTER USER/ROLE, GRANT ALL, or REVOKE in PostgreSQL.",
+                sub_key=f"priv_{db_user}",
+            )
+        return
+
+    # D5: Authentication Failure + Sliding-Window Brute Force & Compromise Correlation
+    if meta["level"] in ("FATAL", "ERROR", "WARNING") and _DB_PG_AUTH_FAIL_RE.search(excerpt):
+        _evict_stale_pg_auth_windows(now_ts)
+        src_key = meta["client_ip"] or db_user
+        win_key = (int(server_id), inst_id, src_key)
+        cutoff = now_ts - _PG_AUTH_WINDOW_SEC
+        recent = [(t, u) for (t, u) in _pg_auth_fail_windows.get(win_key, []) if t >= cutoff]
+        recent.append((now_ts, db_user))
+        _pg_auth_fail_windows[win_key] = recent[-200:]
+        distinct_users = {u for (_, u) in recent if u and u != "unknown"}
+
+        if len(recent) >= _PG_AUTH_FAIL_THRESHOLD or len(distinct_users) >= 3:
+            if _is_db_rule_enabled(("PG_BRUTE_FORCE", "PG_AUTH_FAILURE", "pg_auth_fail", "PostgreSQL Auth Failure"), default=True):
+                _emit_db_alert(
+                    server_id, data, "PG_BRUTE_FORCE", "critical",
+                    f"PostgreSQL Brute Force / Credential Spraying — {port_tag}",
+                    f"Detection Rule [PG Brute Force]: {len(recent)} auth failures in 120s ({len(distinct_users) or 1} role(s)) from {src_key} on {port_tag}: {excerpt[:220]}",
+                    dbev, meta, "DB-PG-BRUTE", "T1110 - Brute Force",
+                    f"Detected {len(recent)} failed DB logins across {len(distinct_users) or 1} role(s) within 120s.",
+                    sub_key=f"bf_{src_key}",
+                )
+        else:
+            if _is_db_rule_enabled(("PG_AUTH_FAILURE", "PG_AUTH_FAIL", "pg_auth_fail", "PostgreSQL Auth Failure"), default=True):
+                is_admin = db_user.lower() in ("postgres", "root", "superuser", "rdsadmin", "administrator")
+                ext_ip = bool(meta["client_ip"] and _is_public_ip_literal(meta["client_ip"]))
+                sev = "high" if (is_admin and ext_ip) else "warning"
+                _emit_db_alert(
+                    server_id, data, "PG_AUTH_FAILURE", sev,
+                    f"PostgreSQL Auth Failure ({db_user}) — {port_tag}",
+                    f"Detection Rule [PG Auth Failure] for '{db_user}' on {port_tag}: {excerpt[:240]}",
+                    dbev, meta, "DB-PG-AUTH-FAIL", "T1110 - Brute Force",
+                    "PostgreSQL reported authentication failure or missing pg_hba.conf entry.",
+                    sub_key=f"auth_{db_user}",
+                )
+        return
+
+    # D5b: Post-Brute-Force Successful Connection Compromise Indicator
+    if "connection authorized" in excerpt_low:
+        src_key = meta["client_ip"] or db_user
+        for candidate_key in ((int(server_id), inst_id, src_key), (int(server_id), inst_id, db_user)):
+            recent_fails = [
+                (t, u) for (t, u) in _pg_auth_fail_windows.get(candidate_key, [])
+                if t >= (now_ts - _PG_BRUTE_SUCCESS_WINDOW_SEC)
+            ]
+            if len(recent_fails) >= 3:
+                _pg_auth_fail_windows.pop(candidate_key, None)
+                if _is_db_rule_enabled(("PG_BRUTE_FORCE_SUCCESS", "PG_AUTH_FAILURE", "pg_auth_fail"), default=True):
+                    _emit_db_alert(
+                        server_id, data, "PG_BRUTE_FORCE_SUCCESS", "critical",
+                        f"PostgreSQL Compromise Indicator: Login Success After Failures — {port_tag}",
+                        f"Detection Rule [PG Auth Compromise]: '{db_user}' successfully authenticated after {len(recent_fails)} failed attempts on {port_tag}: {excerpt[:220]}",
+                        dbev, meta, "DB-PG-COMPROMISE", "T1078 - Valid Accounts",
+                        "Successful connection authorization occurred shortly after multiple failed DB logins.",
+                        sub_key=f"comp_{db_user}",
+                    )
+                return
+
+    # D6: SQL Injection Probes (pg_shadow/pg_sleep/UNION SELECT/INTO OUTFILE)
+    if _DB_PG_SQLI_CRIT_RE.search(excerpt) or _DB_PG_SQLI_PROBE_RE.search(excerpt):
+        # Plain permission denied without SQLi syntax (UNION SELECT, pg_sleep, INTO OUTFILE, stacked DDL) goes to D7 PG_ACCESS_DENIED
+        has_explicit_sqli_syntax = bool(
+            _DB_PG_SQLI_PROBE_RE.search(excerpt)
+            or re.search(r'\b(?:pg_sleep\s*\(|into\s+(?:out|dump)file|syntax\s+error)\b', excerpt, re.IGNORECASE)
+        )
+        if not (_DB_PG_ACCESS_DENIED_RE.search(excerpt) and not has_explicit_sqli_syntax):
+            if _is_db_rule_enabled(("PG_SQLI_PROBE", "pg_sqli_probe"), default=True):
+                is_crit_sqli = bool(_DB_PG_SQLI_CRIT_RE.search(excerpt))
+                _emit_db_alert(
+                    server_id, data, "PG_SQLI_PROBE", "critical" if is_crit_sqli else "high",
+                    f"PostgreSQL SQL Injection Probe — {port_tag}",
+                    f"Detection Rule [PG SQLi Probe] on {port_tag} ({db_user}): {excerpt[:260]}",
+                    dbev, meta, "DB-PG-SQLI", "T1190 - Exploit Public-Facing Application",
+                    "Detected SQL injection probe targeting pg_shadow/pg_authid, UNION SELECT, pg_sleep, or stacked DDL.",
+                    sub_key="sqli",
+                )
+            return
+
+    # D7: Permission Denied / Unauthorized Enumeration
+    if _DB_PG_ACCESS_DENIED_RE.search(excerpt):
+        if _is_db_rule_enabled(("PG_ACCESS_DENIED", "PG_PERMISSION_DENIED", "pg_access_denied", "PostgreSQL Permission Denied"), default=True):
+            _emit_db_alert(
+                server_id, data, "PG_ACCESS_DENIED", "warning",
+                f"PostgreSQL Permission Denied ({db_user}) — {port_tag}",
+                f"Detection Rule [PG Access Denied] for '{db_user}' on {port_tag}: {excerpt[:240]}",
+                dbev, meta, "DB-PG-DENIED", "T1087 - Account Discovery",
+                "Database query attempted unauthorized object access or privileged operation without permissions.",
+                sub_key=f"denied_{db_user}",
+            )
+        return
+
+    # D8: Deadlocks, Crash/OOM Recovery, Config Reloads, Connection Pool Starvation, & Extreme Slow Query DoS
+    if _DB_PG_DEADLOCK_RE.search(excerpt):
+        if _is_db_rule_enabled(("PG_DEADLOCK", "pg_deadlock"), default=True):
+            _emit_db_alert(
+                server_id, data, "PG_DEADLOCK", "warning",
+                f"PostgreSQL Deadlock Detected — {port_tag}",
+                f"Detection Rule [PG Deadlock] on {port_tag} ({db_user}): {excerpt[:240]}",
+                dbev, meta, "DB-PG-DEADLOCK", "T1499 - Endpoint Denial of Service",
+                "PostgreSQL aborted a transaction due to lock contention deadlock.",
+                sub_key="deadlock",
+            )
+        return
+
+    if meta["level"] == "PANIC" or _DB_PG_CRASH_OOM_RE.search(excerpt):
+        if _is_db_rule_enabled(("PG_CRASH_OR_OOM", "pg_crash_oom"), default=True):
+            is_fatal_crash = (meta["level"] == "PANIC" or "out of memory" in excerpt_low or "terminated by signal" in excerpt_low or "database system was interrupted" in excerpt_low)
+            _emit_db_alert(
+                server_id, data, "PG_CRASH_OR_OOM", "critical" if is_fatal_crash else "warning",
+                f"PostgreSQL {'Crash / OOM Recovery' if is_fatal_crash else 'Admin Session Termination'} — {port_tag}",
+                f"Detection Rule [PG Availability / Crash] on {port_tag}: {excerpt[:240]}",
+                dbev, meta, "DB-PG-CRASH", "T1499 - Endpoint Denial of Service",
+                "Detected PANIC, OOM, abnormal worker termination, or administrator connection termination.",
+                sub_key="crash_oom" if is_fatal_crash else "admin_term",
+            )
+        return
+
+    if _DB_PG_CFG_RELOAD_RE.search(excerpt):
+        if _is_db_rule_enabled(("PG_CONFIG_RELOAD", "pg_config_reload"), default=True):
+            _emit_db_alert(
+                server_id, data, "PG_CONFIG_RELOAD", "warning",
+                f"PostgreSQL Configuration Reloaded (SIGHUP) — {port_tag}",
+                f"Detection Rule [PG Config Reload] on {port_tag}: {excerpt[:240]}",
+                dbev, meta, "DB-PG-RELOAD", "T1562 - Impair Defenses",
+                "PostgreSQL reloaded runtime configuration files via SIGHUP / pg_reload_conf().",
+                sub_key="cfg_reload",
+            )
+        return
+
+    if _DB_PG_CONN_EXHAUST_RE.search(excerpt):
+        if _is_db_rule_enabled(("PG_CONNECTION_EXHAUSTION", "pg_conn_exhaust"), default=True):
+            _emit_db_alert(
+                server_id, data, "PG_CONNECTION_EXHAUSTION", "high",
+                f"PostgreSQL Connection Pool Exhaustion — {port_tag}",
+                f"Detection Rule [PG Pool Exhaustion] on {port_tag}: {excerpt[:240]}",
+                dbev, meta, "DB-PG-DOS-CONN", "T1499 - Endpoint Denial of Service",
+                "PostgreSQL exhausted available connection slots.",
+                sub_key="conn_exhaust",
+            )
+        return
+
+    if cat == "PG_SLOW_QUERY":
+        dur_m = _DB_PG_DURATION_VAL_RE.search(excerpt)
+        if dur_m:
+            try:
+                dur_ms = float(dur_m.group(1))
+                if dur_ms >= 10000.0 and _is_db_rule_enabled(("PG_SLOW_QUERY",), default=True):
+                    _emit_db_alert(
+                        server_id, data, "PG_SLOW_QUERY", "warning",
+                        f"PostgreSQL Severe Query Latency ({int(dur_ms)} ms) — {port_tag}",
+                        f"Detection Rule [PG Slow Query / Heavy Scan] on {port_tag}: {excerpt[:240]}",
+                        dbev, meta, "DB-PG-SLOW", "T1499 - Endpoint Denial of Service",
+                        f"Query duration ({dur_ms:.1f} ms) exceeded 10,000 ms DoS/exfiltration threshold.",
+                        sub_key="slow_query",
+                    )
+            except Exception:
+                pass
+
+
+_DB_EVENT_EVALUATORS = {
+    "postgresql": _evaluate_pg_db_event,
+}
+
+
+def _check_db_siem_events(server_id: int, data: dict):
+    """Universal DB SIEM Detection Engine: evaluates normalized db_logs & db_instances posture."""
+    if not _is_db_siem_enabled():
+        return
+    now_ts = time.time()
+    db_logs = data.get("db_logs")
+    if isinstance(db_logs, list):
+        for dbev in db_logs:
+            if not isinstance(dbev, dict):
+                continue
+            eng = str(dbev.get("db_engine") or "postgresql").strip().lower()
+            evaluator = _DB_EVENT_EVALUATORS.get(eng)
+            if evaluator:
+                evaluator(server_id, data, dbev, now_ts)
+
+    db_instances = data.get("db_instances")
+    if isinstance(db_instances, list) and _is_db_rule_enabled(("PG_HBA_INSECURE", "pg_hba_insecure"), default=True):
+        for inst in db_instances:
+            if not isinstance(inst, dict):
+                continue
+            if str(inst.get("db_engine") or "").lower() != "postgresql":
+                continue
+            is_running_or_active = bool(inst.get("pid") or inst.get("parser_status") == "active")
+            risks = set(inst.get("hba_risks") or [])
+            if not is_running_or_active or not risks:
+                continue
+            inst_id = str(inst.get("instance_id") or "")
+            port = inst.get("port")
+            port_tag = f"Port {port}" if port else inst_id or "PostgreSQL"
+            if "hba_trust_auth" in risks and "hba_open_cidr" in risks:
+                _emit_db_alert(
+                    server_id, data, "PG_HBA_INSECURE", "high",
+                    f"Insecure PostgreSQL pg_hba.conf (Open CIDR Trust) — {port_tag}",
+                    f"Detection Rule [PG HBA Exposure] on {port_tag}: pg_hba.conf permits unauthenticated 'trust' access over open CIDR (0.0.0.0/0 or ::/0).",
+                    {"db_engine": "postgresql", "instance_id": inst_id, "port": port, "source": inst.get("config_file") or ""},
+                    {"db_user": "postgres", "db_name": "", "client_ip": "", "level": "WARNING", "excerpt": f"hba_risks={sorted(risks)}"},
+                    "DB-PG-HBA", "T1190 - Exploit Public-Facing Application",
+                    "Detected open CIDR combined with trust authentication in read-only pg_hba.conf inspection.",
+                    sub_key="hba_trust_open",
+                )
+            elif "hba_plaintext_password" in risks:
+                _emit_db_alert(
+                    server_id, data, "PG_HBA_INSECURE", "warning",
+                    f"Weak PostgreSQL pg_hba.conf Plaintext Auth — {port_tag}",
+                    f"Detection Rule [PG HBA Exposure] on {port_tag}: pg_hba.conf uses cleartext 'password' authentication method.",
+                    {"db_engine": "postgresql", "instance_id": inst_id, "port": port, "source": inst.get("config_file") or ""},
+                    {"db_user": "postgres", "db_name": "", "client_ip": "", "level": "WARNING", "excerpt": f"hba_risks={sorted(risks)}"},
+                    "DB-PG-HBA-PW", "T1552 - Unsecured Credentials",
+                    "Detected cleartext password auth method in pg_hba.conf.",
+                    sub_key="hba_plaintext",
+                )
+
 def _check_threat_intel(server_id, data):
     """Detection: Check commands, events, and logins against known Threat Intel IOCs."""
     active_iocs = []
@@ -6283,6 +6820,11 @@ def run_detection_engine(server_id: int, data: dict):
         _analyze_application_and_db_logs(server_id, data)
     except Exception as e:
         logger.debug(f"Error in _analyze_application_and_db_logs: {e}")
+
+    try:
+        _check_db_siem_events(server_id, data)
+    except Exception as e:
+        logger.debug(f"Error in _check_db_siem_events: {e}")
 
     try:
         _check_network_and_connections(server_id, data)
@@ -6602,8 +7144,28 @@ def _handle_agent_push_sync(request: Request, data: dict):
         for l in data.get("log_lines"):
             c_type, c_src, _ = db.classify_log_entry(l, "/var/log/syslog")
             logs.append({"line": l, "source": c_src, "log_type": c_type})
-    if logs:
-        db.push_log_entries(server_id=server_id, lines=logs)
+    db_stream_logs = []
+    if isinstance(data.get("db_logs"), list) and data.get("db_logs"):
+        for dbev in data.get("db_logs")[:50]:
+            if not isinstance(dbev, dict):
+                continue
+            excerpt = str(dbev.get("excerpt") or "").strip()
+            if not excerpt:
+                continue
+            eng = str(dbev.get("db_engine") or "db").strip().lower()
+            inst_id = str(dbev.get("instance_id") or "").strip()
+            lvl = str(dbev.get("level") or "LOG").strip().upper()
+            ts_str = str(dbev.get("timestamp") or "").strip()
+            prefix = f"{ts_str} " if ts_str else ""
+            formatted_line = f"{prefix}[{eng}:{inst_id}] {lvl}: {excerpt}"
+            db_stream_logs.append({
+                "line": formatted_line,
+                "source": str(dbev.get("source") or f"{eng}:{inst_id}"),
+                "log_type": "postgres" if eng == "postgresql" else eng,
+            })
+    combined_stream_logs = (list(logs) if isinstance(logs, list) else []) + db_stream_logs
+    if combined_stream_logs:
+        db.push_log_entries(server_id=server_id, lines=combined_stream_logs)
 
     # Auto-register discovered log paths into server_log_configs
     discovered = data.get("discovered_log_paths", [])
@@ -6668,6 +7230,16 @@ def _handle_agent_push_sync(request: Request, data: dict):
     except Exception as e_uas:
         logger.warning(f"Error recording user audit sessions: {e_uas}")
 
+    if _is_db_siem_enabled() and isinstance(data.get("db_logs"), list) and data.get("db_logs"):
+        try:
+            db.record_db_audit_sessions(
+                server_id,
+                db_logs=data.get("db_logs"),
+                tz_offset_seconds=data.get("tz_offset_seconds"),
+            )
+        except Exception as e_dbas:
+            logger.debug(f"Error recording DB audit sessions: {e_dbas}")
+
     # Run real-time SIEM / IDS / IPS Detection Engine
     try:
         run_detection_engine(server_id, data)
@@ -6710,6 +7282,12 @@ def _handle_agent_push_sync(request: Request, data: dict):
         logger.error(f"Agent rollout evaluation error: {e}")
 
     # ── INGEST AUTO-DETECTED SERVICES & TASK RESULTS ──
+    if server_id and "db_instances" in data and isinstance(data.get("db_instances"), list):
+        try:
+            db.save_db_instances(server_id, data.get("db_instances"))
+        except Exception as e_dbi:
+            logger.error(f"Error saving db_instances: {e_dbi}")
+
     detected_svcs = data.get("detected_services") or []
     if not detected_svcs and server_id:
         detected_svcs = db.synthesize_services_for_server(server_id)
@@ -8314,7 +8892,7 @@ def api_get_alerts(request: Request = None, limit: int = 100, severity: str = No
             if req_log_type:
                 rlt = req_log_type.lower()
                 if rlt in ("postgres", "pgsql"):
-                    query += " AND (a.alert_type IN ('PG_DB_DELETED', 'PG_PRIVILEGE_CHANGE', 'PG_ACCESS_DENIED', 'PG_AUTH_FAILURE') OR a.title ILIKE %s)"
+                    query += " AND (a.alert_type IN ('PG_DB_DELETED', 'PG_PRIVILEGE_CHANGE', 'PG_ACCESS_DENIED', 'PG_AUTH_FAILURE', 'PG_COPY_PROGRAM', 'PG_CONFIG_TAMPER', 'PG_BRUTE_FORCE', 'PG_BRUTE_FORCE_SUCCESS', 'PG_SQLI_PROBE', 'PG_CONNECTION_EXHAUSTION', 'PG_SLOW_QUERY', 'PG_HBA_INSECURE', 'PG_DEADLOCK', 'PG_CRASH_OR_OOM', 'PG_CONFIG_RELOAD', 'DB_LOG_GAP', 'DB_LOG_THROTTLED') OR a.title ILIKE %s)"
                     params.append("%postgres%")
                 elif rlt in ("tomcat", "nohup", "catalina"):
                     query += " AND (a.alert_type IN ('TOMCAT_CRITICAL_ERROR', 'TOMCAT_APP_ERROR') OR a.title ILIKE %s)"
@@ -8329,6 +8907,10 @@ def api_get_alerts(request: Request = None, limit: int = 100, severity: str = No
             if req_log_only and not req_log_type:
                 query += """ AND a.alert_type IN (
                     'PG_DB_DELETED', 'PG_PRIVILEGE_CHANGE', 'PG_ACCESS_DENIED', 'PG_AUTH_FAILURE',
+                    'PG_COPY_PROGRAM', 'PG_CONFIG_TAMPER', 'PG_BRUTE_FORCE', 'PG_BRUTE_FORCE_SUCCESS',
+                    'PG_SQLI_PROBE', 'PG_CONNECTION_EXHAUSTION', 'PG_SLOW_QUERY', 'PG_HBA_INSECURE',
+                    'PG_DEADLOCK', 'PG_CRASH_OR_OOM', 'PG_CONFIG_RELOAD',
+                    'DB_LOG_GAP', 'DB_LOG_THROTTLED',
                     'USER_DELETED', 'INSECURE_PERM_CHANGE',
                     'TOMCAT_CRITICAL_ERROR', 'TOMCAT_APP_ERROR', 'WATCHDOG_AI_ANOMALY'
                 )"""
@@ -9758,6 +10340,7 @@ ASSIGNED_SERVER_ID = int("$ASSIGNED_ID") if "$ASSIGNED_ID".isdigit() else {serve
 PUSH_INTERVAL = 15  # seconds (responsive real-time log ingestion)
 
 CONFIG_FILE = os.environ.get("SECUREPULSE_CONFIG", "/opt/securepulse/config.json")
+_TLS_CFG_OPTS = {{"CA_BUNDLE": None, "ALLOW_INSECURE_TLS": False}}
 if os.path.exists(CONFIG_FILE):
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as _f_cfg:
@@ -9770,6 +10353,10 @@ if os.path.exists(CONFIG_FILE):
             if _cdata.get("AGENT_TOKEN"): AGENT_TOKEN = _cdata["AGENT_TOKEN"]
             if _cdata.get("ASSIGNED_SERVER_ID") is not None:
                 ASSIGNED_SERVER_ID = int(_cdata["ASSIGNED_SERVER_ID"])
+            if _cdata.get("CA_BUNDLE"):
+                _TLS_CFG_OPTS["CA_BUNDLE"] = str(_cdata["CA_BUNDLE"]).strip()
+            if _cdata.get("ALLOW_INSECURE_TLS") is True:
+                _TLS_CFG_OPTS["ALLOW_INSECURE_TLS"] = True
     except Exception:
         pass
 
@@ -9783,12 +10370,35 @@ inventory_error = None
 discovered_paths = {{}}
 push_count = 0
 
-try:
-    _ssl_ctx = ssl.create_default_context()
-    _ssl_ctx.check_hostname = False
-    _ssl_ctx.verify_mode = ssl.CERT_NONE
-except Exception:
-    _ssl_ctx = None
+_TLS_CTX_CACHE = {{}}
+
+def _build_ssl_context(cfg=None):
+    ca_bundle = os.environ.get("SECUREPULSE_CA_BUNDLE") or os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("SSL_CERT_FILE")
+    allow_insecure = str(os.environ.get("SECUREPULSE_ALLOW_INSECURE_TLS", "")).strip().lower() in ("1", "true", "yes")
+    eff_cfg = cfg if isinstance(cfg, dict) else _TLS_CFG_OPTS
+    if isinstance(eff_cfg, dict):
+        if not ca_bundle and eff_cfg.get("CA_BUNDLE"):
+            ca_bundle = str(eff_cfg.get("CA_BUNDLE")).strip()
+        if eff_cfg.get("ALLOW_INSECURE_TLS") is True:
+            allow_insecure = True
+    cache_key = (ca_bundle or "", allow_insecure)
+    if cache_key in _TLS_CTX_CACHE:
+        return _TLS_CTX_CACHE[cache_key]
+    try:
+        if allow_insecure:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        elif ca_bundle and os.path.isfile(ca_bundle):
+            ctx = ssl.create_default_context(cafile=ca_bundle)
+        else:
+            ctx = ssl.create_default_context()
+        _TLS_CTX_CACHE[cache_key] = ctx
+        return ctx
+    except Exception:
+        return None
+
+_ssl_ctx = _build_ssl_context()
 
 CANDIDATE_SOC_URLS = [SOC_URL]
 for _candidate in ["http://127.0.0.1:8001", "https://192.168.10.201:3443", "https://127.0.0.1:3443"]:
@@ -9810,12 +10420,13 @@ def send_agent_request(endpoint, data=None, headers=None, timeout=10):
     except Exception:
         pass
     ordered = [SOC_URL] + [u for u in CANDIDATE_SOC_URLS if u != SOC_URL]
+    ssl_ctx = _build_ssl_context()
     last_err = None
     for base in ordered:
         url = base.rstrip("/") + endpoint
         try:
             req = urllib.request.Request(url, data=data, headers=hdrs)
-            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
                 res_bytes = resp.read()
                 SOC_URL = base
                 return res_bytes
@@ -9828,9 +10439,29 @@ def send_agent_request(endpoint, data=None, headers=None, timeout=10):
 known_services = {{}}
 last_service_discovery = 0
 
+_EDGE_FLAG_RE = re.compile(r'(--(?:password|passwd|secret|token|api[-_]?key|auth)\\s*[=\\s]\\s*)([^\\s\\\'"]+)', re.IGNORECASE)
+_EDGE_KV_RE = re.compile(r'((?:entered[_-]?mob[_-]?otp|otp|password|passwd|pass|secret|api_?key|access_?key|secret_?key|aws_secret_access_key|pgpassword|mysql_pwd|redis_password|mongo_initdb_root_password|token|jsessionid|session(?:_id)?|auth|authorization|(?:(?<![A-Za-z0-9_])pwd(?=\\s*=\\s*(?!/[^\\s]*))))\\s*=\\s*)([^&\\s\\\'"#,;]+)', re.IGNORECASE)
+_EDGE_AUTH_RE = re.compile(r'(authorization\\s*:\\s*(?:bearer|basic|token)\\s+)([A-Za-z0-9._+/=-]+)', re.IGNORECASE)
+_EDGE_BEARER_RE = re.compile(r'(\\bBearer\\s+)([A-Za-z0-9._-]{{16,}})', re.IGNORECASE)
+_EDGE_DSN_RE = re.compile(r'((?:postgres(?:ql)?|mongodb(?:\\+srv)?|mysql|redis|rediss|amqp)://[^/\\s:@]+:)([^@\\s]+)(@)', re.IGNORECASE)
+_EDGE_SQL_PW_RE = re.compile(r'(\\bWITH\\s+(?:(?:ENCRYPTED|UNENCRYPTED)\\s+)?PASSWORD\\s+\\\')([^\\\']*)(\\\')', re.IGNORECASE)
+_EDGE_MYSQL_PW_RE = re.compile(r'(\\bIDENTIFIED\\s+BY\\s+[\\\'"])([^\\\'"]+)([\\\'"])', re.IGNORECASE)
+_EDGE_PG_DETAIL_RE = re.compile(r'(\\bDETAIL:\\s*Key\\s*\\([^)]*\\)\\s*=\\s*\\()([^)]*)(\\))', re.IGNORECASE)
+_EDGE_PG_PARAM_RE = re.compile(r'(\\$\\d+\\s*=\\s*\\\')([^\\\']*)(\\\')')
+
 def mask_secrets(text):
     if not text: return ""
-    return re.sub(r'(-p\s+|--password[=\s]+|--secret[=\s]+|--token[=\s]+|password=|secret=|token=|api[_-]?key=)[^\s]+', r'\1***', str(text), flags=re.IGNORECASE)
+    s = str(text)
+    s = _EDGE_DSN_RE.sub(r'\\g<1>******\\g<3>', s)
+    s = _EDGE_AUTH_RE.sub(r'\\g<1>******', s)
+    s = _EDGE_BEARER_RE.sub(r'\\g<1>******', s)
+    s = _EDGE_SQL_PW_RE.sub(r'\\g<1>******\\g<3>', s)
+    s = _EDGE_MYSQL_PW_RE.sub(r'\\g<1>******\\g<3>', s)
+    s = _EDGE_PG_DETAIL_RE.sub(r'\\g<1>******\\g<3>', s)
+    s = _EDGE_PG_PARAM_RE.sub(r'\\g<1>******\\g<3>', s)
+    s = _EDGE_FLAG_RE.sub(r'\\g<1>******', s)
+    s = _EDGE_KV_RE.sub(r'\\g<1>******', s)
+    return s
 
 def discover_services(force=False):
     global known_services, last_service_discovery
@@ -9986,9 +10617,12 @@ def discover_services(force=False):
                 try: cwd_val = os.readlink("/proc/" + str(pid_int) + "/cwd")
                 except: pass
 
+                _is_db_proc = (pType == "database" or pName.lower() in ("postgresql", "postgres", "mongodb", "mongod", "mysql", "mariadb", "redis"))
                 matched_unit = None
                 for sid, sdata in known_services.items():
                     if sdata.get("type") == pType and sdata.get("managed_by") == "systemd":
+                        if _is_db_proc and sdata.get("pid") not in (None, pid_int):
+                            continue
                         matched_unit = sid
                         break
 
@@ -10002,7 +10636,11 @@ def discover_services(force=False):
                     known_services[matched_unit]["cmdline"] = mask_secrets(cmd_s[:300])
                     known_services[matched_unit]["working_dir"] = cwd_val
                 else:
-                    proc_sid = "proc:" + pType.lower() + "-" + pName.lower().replace(" ", "-")
+                    base_proc_sid = "proc:" + pType.lower() + "-" + pName.lower().replace(" ", "-")
+                    proc_sid = base_proc_sid
+                    if _is_db_proc and base_proc_sid in known_services and known_services[base_proc_sid].get("pid") not in (None, pid_int):
+                        proc_suffix = str(listening[0]) if listening else str(pid_int)
+                        proc_sid = f"{{base_proc_sid}}-{{proc_suffix}}"
                     current_found.add(proc_sid)
                     known_services[proc_sid] = {{
                         "id": proc_sid,
@@ -10388,8 +11026,35 @@ def get_standalone_software():
                 "detection_evidence": evidence or f"Path: {{real_jvm}}"
             }})
 
-    # 3. PostgreSQL (Read-only PG_VERSION file inspection)
-    pg_candidates = glob.glob("/var/lib/postgresql/*/*") + glob.glob("/var/lib/pgsql/data") + glob.glob("/var/lib/pgsql/*/*") + glob.glob("/data/pg*") + glob.glob("/opt/postgresql/data")
+    # 3. PostgreSQL (Read-only PG_VERSION file inspection across standard & /data/pgsql layouts + running -D dirs)
+    pg_candidates = (
+        glob.glob("/var/lib/postgresql/*/*")
+        + glob.glob("/var/lib/pgsql/data")
+        + glob.glob("/var/lib/pgsql/*/data")
+        + glob.glob("/var/lib/pgsql/*/*")
+        + glob.glob("/data/pgsql/*/data")
+        + glob.glob("/data/pgsql/data")
+        + glob.glob("/data/pg*")
+        + glob.glob("/opt/postgresql/data")
+    )
+    try:
+        for _pid_dir in glob.glob("/proc/[0-9]*/cmdline"):
+            try:
+                with open(_pid_dir, "rb") as _cf:
+                    _argv = [a.decode("utf-8", errors="ignore") for a in _cf.read(4096).split(b"\\x00") if a]
+                if not _argv or _argv[0].startswith("postgres:"):
+                    continue
+                if os.path.basename(_argv[0]) in ("postgres", "postmaster"):
+                    for _idx, _arg in enumerate(_argv):
+                        if _arg == "-D" and _idx + 1 < len(_argv):
+                            pg_candidates.append(_argv[_idx + 1])
+                        elif _arg.startswith("--data-directory="):
+                            pg_candidates.append(_arg.split("=", 1)[1])
+            except Exception:
+                continue
+    except Exception:
+        pass
+    pg_candidates = list(dict.fromkeys(pg_candidates))
     for pg_dir in sorted(set(pg_candidates)):
         real_pg = os.path.realpath(pg_dir)
         if real_pg in seen_paths or not os.path.isdir(real_pg): continue
@@ -10682,32 +11347,33 @@ def get_process_connections():
     except: pass
     return [{{"process": k, "connections": v}} for k, v in sorted(conns.items(), key=lambda item: item[1], reverse=True)[:20]]
 
+def is_rotated_archive(filepath):
+    filename = os.path.basename(filepath)
+    if re.search(r'\\.(gz|bz2|zip|tar|1|2|3|4|5|bak|old|swp)$', filename, re.IGNORECASE):
+        return True
+    # Keep active current-day log or recently updated log files
+    m = re.search(r'(\\d{{4}}-\\d{{2}}-\\d{{2}})', filename)
+    if m:
+        date_str = m.group(1)
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        if date_str == today_str:
+            return False
+        try:
+            if (time.time() - os.path.getmtime(filepath)) < 14400:
+                return False
+        except: pass
+        return True
+    if re.search(r'\\.\\d{{8}}\\.log$', filename, re.IGNORECASE):
+        try:
+            if (time.time() - os.path.getmtime(filepath)) < 14400:
+                return False
+        except: pass
+        return True
+    return False
+
+
 def auto_discover_log_paths():
     paths = {{}}
-
-    def is_rotated_archive(filepath):
-        filename = os.path.basename(filepath)
-        if re.search(r'\\.(gz|bz2|zip|tar|1|2|3|4|5|bak|old|swp)$', filename, re.IGNORECASE):
-            return True
-        # Keep active current-day log or recently updated log files
-        m = re.search(r'(\\d{{4}}-\\d{{2}}-\\d{{2}})', filename)
-        if m:
-            date_str = m.group(1)
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            if date_str == today_str:
-                return False
-            try:
-                if (time.time() - os.path.getmtime(filepath)) < 14400:
-                    return False
-            except: pass
-            return True
-        if re.search(r'\\.\\d{{8}}\\.log$', filename, re.IGNORECASE):
-            try:
-                if (time.time() - os.path.getmtime(filepath)) < 14400:
-                    return False
-            except: pass
-            return True
-        return False
 
     # OS Log Discovery (Ubuntu/Debian vs RHEL/CentOS/Rocky/Amazon Linux)
     os_log_candidates = [
@@ -10822,43 +11488,57 @@ def auto_discover_log_paths():
         for m_log in matches:
             paths[m_log] = "tomcat"
 
-    # PostgreSQL log discovery: pick ONLY the single newest active PostgreSQL log file
-    pg_candidates = [
-        "/data/pgsql/*/data/log/*.log",
-        "/data/pgsql/data/log/*.log",
-        "/var/log/postgresql/*.log",
-        "/var/log/postgresql/*/*.log",
-        "/var/lib/pgsql/*/data/log/*.log",
-        "/var/lib/pgsql/*/data/pg_log/*.log",
-        "/var/lib/postgresql/data/*.log",
-        "/var/lib/postgresql/*/main/log/*.log"
-    ]
-    all_pg_matches = []
-    for candidate in pg_candidates:
-        matched = [p for p in glob.glob(candidate) if os.path.exists(p) and not is_rotated_archive(p)]
-        all_pg_matches.extend(matched)
-    if all_pg_matches:
-        all_pg_matches.sort(key=os.path.getmtime, reverse=True)
-        paths[all_pg_matches[0]] = "postgres"
-
-    return paths
-
-    # Find postgres log from running processes (any process with -D data directory)
+    # PostgreSQL log discovery: resolve active log file per distinct PG cluster (current_logfiles + globs + -D processes)
+    pg_cluster_logs = {{}}
     try:
-        out = subprocess.check_output(["ps", "aux"], stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
-        for line in out.split("\\n"):
-            if 'postgres' in line.lower() and ('-D' in line or 'cluster' in line):
-                m = re.search(r'-D\\s+([^\\s]+)', line)
-                if m:
-                    data_dir = m.group(1).strip()
-                    for sub in ['pg_log', 'log', '']:
-                        log_dir = os.path.join(data_dir, sub)
-                        if os.path.exists(log_dir):
-                            logs = sorted(glob.glob(os.path.join(log_dir, '*.log')), key=os.path.getmtime, reverse=True)
-                            for lg in logs[:3]:
-                                if os.path.exists(lg):
-                                    paths[lg] = "postgres"
-    except: pass
+        for inst in _discover_pg_instances_readonly():
+            active_lg = inst.get("active_log_file")
+            if active_lg and os.path.exists(active_lg) and not is_rotated_archive(active_lg):
+                key_dir = inst.get("data_dir") or active_lg
+                pg_cluster_logs[key_dir] = active_lg
+    except Exception:
+        pass
+
+    for _d_key, _lg_path in list(pg_cluster_logs.items())[:6]:
+        paths[_lg_path] = "postgres"
+
+    if not pg_cluster_logs:
+        pg_candidates = [
+            "/data/pgsql/*/data/log/*.log",
+            "/data/pgsql/data/log/*.log",
+            "/var/log/postgresql/*.log",
+            "/var/log/postgresql/*/*.log",
+            "/var/lib/pgsql/*/data/log/*.log",
+            "/var/lib/pgsql/*/data/pg_log/*.log",
+            "/var/lib/postgresql/data/*.log",
+            "/var/lib/postgresql/*/main/log/*.log"
+        ]
+        all_pg_matches = []
+        for candidate in pg_candidates:
+            matched = [p for p in glob.glob(candidate) if os.path.exists(p) and not is_rotated_archive(p)]
+            all_pg_matches.extend(matched)
+        if all_pg_matches:
+            all_pg_matches.sort(key=os.path.getmtime, reverse=True)
+            paths[all_pg_matches[0]] = "postgres"
+
+    # Find postgres log from running processes if still empty (any process with -D data directory)
+    if not any(lt == 'postgres' for lt in paths.values()):
+        try:
+            out = subprocess.check_output(["ps", "aux"], stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
+            for line in out.split("\\n"):
+                if 'postgres' in line.lower() and ('-D' in line or 'cluster' in line):
+                    m = re.search(r'-D\\s+([^\\s]+)', line)
+                    if m:
+                        data_dir = m.group(1).strip()
+                        for sub in ['pg_log', 'log', '']:
+                            log_dir = os.path.join(data_dir, sub)
+                            if os.path.exists(log_dir):
+                                logs = [lg for lg in sorted(glob.glob(os.path.join(log_dir, '*.log')), key=os.path.getmtime, reverse=True) if not is_rotated_archive(lg)]
+                                for lg in logs[:2]:
+                                    if os.path.exists(lg):
+                                        paths[lg] = "postgres"
+                                        break
+        except: pass
 
     # If postgres is running but no physical log file found, check journalctl
     if not any(lt == 'postgres' for lt in paths.values()):
@@ -11410,7 +12090,7 @@ def get_auth_failures():
                     failures.append({{
                         "ip": ip_m.group(1) if ip_m else "unknown",
                         "user": usr_m.group(1) if usr_m else "unknown",
-                        "line": line.strip()[:2000]
+                        "line": mask_secrets(line.strip()[:2000])
                     }})
         except: pass
     return failures[-50:] if len(failures) > 50 else failures
@@ -11435,7 +12115,7 @@ def get_sudo_events():
                 _record_log_gap(path, skipped)
             for line in lines:
                 if sudo_pattern.search(line):
-                    events.append({{"line": line.strip()[:2000], "path": path}})
+                    events.append({{"line": mask_secrets(line.strip()[:2000]), "path": path}})
         except: pass
     return events[-30:]
 
@@ -11461,7 +12141,7 @@ def get_bash_commands():
             for line in lines:
                 c = line.strip()
                 if c and not c.startswith("#"):
-                    cmds.append({{"user": u, "command": c}})
+                    cmds.append({{"user": u, "command": mask_secrets(c)}})
         except: pass
     return cmds[-30:]
 
@@ -11505,7 +12185,7 @@ def get_new_log_lines(max_lines_per_file=100):
     cat_lines = {{"auth": [], "os": [], "tomcat": [], "postgres": [], "other": []}}
 
     for path, ltype in discovered_paths.items():
-        if path.startswith("systemd/"):
+        if path.startswith("systemd/") or path in _db_siem_managed_paths:
             continue
         try:
             if not os.path.exists(path): continue
@@ -11548,7 +12228,7 @@ def get_new_log_lines(max_lines_per_file=100):
                     elif any(k in lower_l for k in ['tomcat', 'catalina', 'nohup', 'org.apache.catalina', 'spring', 'hibernate', 'mdm', 'unified_hes', 'meter_job']):
                         lt = 'tomcat'
 
-                item = {{"line": line, "source": clean_src, "log_type": lt}}
+                item = {{"line": mask_secrets(line), "source": clean_src, "log_type": lt}}
                 if ("/auth.log" in clean_src or "/secure" in clean_src or any(tok in line for tok in ("type=USER_LOGIN", "type=USER_START", "type=USER_END", "type=USER_LOGOUT", "op=PAM:session_open", "op=PAM:session_close"))):
                     cat_lines["auth"].append(item)
                 elif lt in cat_lines:
@@ -11562,7 +12242,7 @@ def get_new_log_lines(max_lines_per_file=100):
         try:
             out = subprocess.check_output(["journalctl", "-n", "35", "--no-pager", "-o", "short-iso"], stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
             for line in _filter_unseen_journal_lines("systemd/journal", out.strip().split("\\n")):
-                j_item = {{"line": line, "source": "systemd/journal", "log_type": "os"}}
+                j_item = {{"line": mask_secrets(line), "source": "systemd/journal", "log_type": "os"}}
                 if any(tok in line for tok in ("session opened", "session closed", "Accepted ", "Disconnected from user", "Connection closed by user", "Connection reset by user", "Removed session ", "USER_START", "USER_END")):
                     cat_lines["auth"].append(j_item)
                 else:
@@ -11574,7 +12254,7 @@ def get_new_log_lines(max_lines_per_file=100):
         try:
             out = subprocess.check_output(["journalctl", "-u", "tomcat", "-u", "tomcat9", "-u", "tomcat10", "-n", "35", "--no-pager", "-o", "short-iso"], stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
             for line in _filter_unseen_journal_lines("systemd/tomcat", out.strip().split("\\n")):
-                cat_lines["tomcat"].append({{"line": line, "source": "systemd/tomcat", "log_type": "tomcat"}})
+                cat_lines["tomcat"].append({{"line": mask_secrets(line), "source": "systemd/tomcat", "log_type": "tomcat"}})
         except: pass
 
     # If systemd/postgresql registered, read from journalctl
@@ -11582,7 +12262,7 @@ def get_new_log_lines(max_lines_per_file=100):
         try:
             out = subprocess.check_output(["journalctl", "-u", "postgresql", "-n", "35", "--no-pager", "-o", "short-iso"], stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
             for line in _filter_unseen_journal_lines("systemd/postgresql", out.strip().split("\\n")):
-                cat_lines["postgres"].append({{"line": line, "source": "systemd/postgresql", "log_type": "postgres"}})
+                cat_lines["postgres"].append({{"line": mask_secrets(line), "source": "systemd/postgresql", "log_type": "postgres"}})
         except: pass
 
     # Balance lines across categories: preserve auth/session audit lines with priority
@@ -11593,6 +12273,931 @@ def get_new_log_lines(max_lines_per_file=100):
     balanced.extend(cat_lines["postgres"][-50:])
     balanced.extend(cat_lines["other"][-30:])
     return balanced
+
+# ==============================================================================
+# MODULE 2: UNIVERSAL READ-ONLY DB SIEM ENGINE (Discovery, Guarded Tailer, ACK)
+# Zero DB logins, zero SQL execution, zero config/data mutations, strict CPU/RAM caps
+# ==============================================================================
+DB_CHECKPOINT_FILE = "/opt/securepulse/db_checkpoint.json"
+DB_READ_CHUNK_PER_INSTANCE = 524288
+DB_READ_TOTAL_CYCLE_BUDGET = 1048576
+DB_LOG_BACKLOG_SKIP_BYTES = 52428800
+DB_MAX_EVENTS_PER_CYCLE = 150
+DB_MAX_BLOCK_LINES = 20
+DB_MAX_BLOCK_CHARS = 4096
+DB_MAX_EXCERPT_CHARS = 400
+DB_KEY_THROTTLE_PER_MIN = 100
+DB_DURATION_THRESHOLD_MS = 150.0
+DB_DISCOVERY_CACHE_TTL = 110.0
+
+DB_PG_DATA_GLOBS = (
+    "/var/lib/postgresql/*/*/PG_VERSION",
+    "/var/lib/pgsql/*/data/PG_VERSION",
+    "/var/lib/pgsql/data/PG_VERSION",
+    "/data/pgsql/*/data/PG_VERSION",
+    "/data/pgsql/data/PG_VERSION",
+    "/data/pg*/PG_VERSION",
+    "/opt/postgresql/data/PG_VERSION",
+)
+
+_db_discovery_cache = {{"ts": 0.0, "instances": []}}
+_db_cfg_cache = {{}}
+_db_checkpoint_state = None
+_db_pending_checkpoint_updates = {{}}
+_db_rate_counters = {{}}
+_db_siem_managed_paths = set()
+
+_PG_RECORD_LEVEL_RE = re.compile(
+    r'^(?:(\\d{{4}}-\\d{{2}}-\\d{{2}}[ T]\\d{{2}}:\\d{{2}}:\\d{{2}}(?:[.,]\\d+)?(?:\\s+[A-Z0-9:+-]{{2,8}})?)\\s+)?'
+    r'(?:[^\\n]*?\\[(\\d+)\\](?:\\s+\\[[^\\]]*\\])?\\s+)?'
+    r'(?:[^\\s:]{{1,64}}@[^\\s:]{{1,64}}\\s+)?'
+    r'(?:\\[[^\\]]{{1,48}}\\]\\s+)?'
+    r'(LOG|ERROR|FATAL|PANIC|WARNING|NOTICE|DETAIL|HINT|STATEMENT|CONTEXT|QUERY):\\s*(.*)$'
+)
+_PG_CONT_LEVELS = ("DETAIL", "HINT", "STATEMENT", "CONTEXT", "QUERY")
+_PG_DURATION_MS_RE = re.compile(r'\\bduration:\\s*([0-9]+(?:\\.[0-9]+)?)\\s*ms\\b', re.I)
+_PG_SQL_SUSPICIOUS_RE = re.compile(
+    r'\\b(?:copy\\b[^\\n]*\\bprogram\\b|create\\s+(?:or\\s+replace\\s+)?function\\b[^\\n]*\\blanguage\\s+(?:c|plpython\\w*|plperl\\w*|plsh)\\b|'
+    r'alter\\s+system\\b|create\\s+extension\\b|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|'
+    r'lo_import|lo_export|dblink|pg_shadow|pg_authid|pg_user|pg_roles|pg_sleep|union\\s+(?:all\\s+)?select|'
+    r'information_schema|into\\s+(?:out|dump)file|;\\s*(?:drop|alter|create|grant|revoke|truncate)\\b)',
+    re.I,
+)
+_PG_SQL_DDL_PRIV_RE = re.compile(
+    r'(?:\\bstatement:\\s*|\\bexecute\\s+[^:]+:\\s*|\\baudit:\\s*[^,]*,\\s*|\\b)(CREATE|ALTER|DROP|GRANT|REVOKE|TRUNCATE|COPY)\\b',
+    re.I,
+)
+_PG_DML_BENIGN_PREFIX_RE = re.compile(
+    r'^(?:statement|execute\\s+[^:]+|parse\\s+[^:]+|bind\\s+[^:]+):\\s*'
+    r'(?:SELECT|INSERT|UPDATE|BEGIN|COMMIT|END|SET|SHOW|DEALLOCATE|DISCARD|START\\s+TRANSACTION|SAVEPOINT|RELEASE\\s+SAVEPOINT)\\b',
+    re.I,
+)
+_PG_CRIT_AUTH_EXEC_RE = re.compile(
+    r'\\b(?:password authentication failed|authentication failed|no pg_hba\\.conf entry|'
+    r'role\\s+"[^"]+"\\s+does not exist|database system was interrupted|'
+    r'terminating connection due to administrator command|could not load library|received fast shutdown)\\b|'
+    r'copy\\b[^\\n]*\\bprogram\\b|alter\\s+system\\b',
+    re.I,
+)
+_PG_CONNECTION_RE = re.compile(r'^(?:connection authorized:|connection received:|disconnection:)', re.I)
+
+_DB_SCRUB_DOLLAR_QUOTE_RE = re.compile(r'(\\$[A-Za-z_0-9]{{0,24}}\\$).*?\\1', re.S)
+_DB_SCRUB_WITH_PASS_RE = re.compile(
+    r'(\\b(?:WITH\\s+(?:ENCRYPTED\\s+)?PASSWORD|IDENTIFIED\\s+BY|PASSWORD)\\s*=?\\s*)\\\'(?:\\\'\\\'|[^\\\'])*\\\'',
+    re.I,
+)
+_DB_SCRUB_VALUES_RE = re.compile(r'(\\bVALUES\\s*\\()(?:[^()\\\']|\\\'(?:\\\'\\\'|[^\\\'])*\\\'|\\([^()]*\\))*\\)', re.I)
+_DB_SCRUB_DETAIL_KEY_RE = re.compile(r'(\\bDETAIL:\\s*Key\\s*\\()[^)]+(\\)\\s*=\\s*\\()[^)]+(\\))', re.I)
+_DB_SCRUB_FAILING_ROW_RE = re.compile(r'(\\bFailing row contains\\s*\\()[^)]+(\\))', re.I)
+_DB_SCRUB_BIND_PARAM_RE = re.compile(r'(\\$\\d+\\s*=\\s*)\\\'(?:\\\'\\\'|[^\\\'])*\\\'')
+_DB_SCRUB_QUOTED_ASSIGN_RE = re.compile(r'\\b([A-Za-z_][A-Za-z0-9_$.]{{0,48}})\\s*=\\s*\\\'((?:\\\'\\\'|[^\\\']){{1,256}})\\\'')
+_DB_ALT_SYS_PARAM_RE = re.compile(r'\\bALTER\\s+SYSTEM\\s+SET\\s+([A-Za-z_][A-Za-z0-9_]{{0,48}})\\s*=\\s*\\\'', re.I)
+_DB_SQLI_KEEP_RE = re.compile(
+    r'(?:union\\s+(?:all\\s+)?select|\\bor\\s+1\\s*=\\s*1\\b|pg_sleep|information_schema|;\\s*(?:drop|alter|create|copy)|/\\*|\\*/|--\\s)',
+    re.I,
+)
+_DB_SENSITIVE_CFG_PARAM_SET = {{
+    "password", "ssl_passphrase_command", "archive_command", "restore_command",
+    "primary_conninfo", "primary_slot_name", "recovery_end_command",
+    "shared_preload_libraries", "session_preload_libraries", "local_preload_libraries",
+}}
+
+
+def _make_db_instance_id(engine, port, data_dir):
+    tag = os.path.basename(data_dir.rstrip("/")) or "main"
+    digest = hashlib.sha1(data_dir.encode("utf-8", errors="ignore")).hexdigest()[:6]
+    return f"{{engine}}:{{port or 0}}:{{tag}}:{{digest}}"
+
+
+def _read_proc_cmdline_args(pid_str):
+    try:
+        with open(f"/proc/{{pid_str}}/cmdline", "rb") as cf:
+            raw = cf.read(4096)
+        if not raw:
+            return []
+        return [p.decode("utf-8", errors="ignore") for p in raw.split(b"\\x00") if p]
+    except Exception:
+        return []
+
+
+def _read_proc_uid_user(pid_str):
+    try:
+        with open(f"/proc/{{pid_str}}/status", "r", encoding="utf-8", errors="ignore") as sf:
+            for ln in sf:
+                if ln.startswith("Uid:"):
+                    parts = ln.split()
+                    if len(parts) >= 2:
+                        return resolve_uid_to_user(parts[1])
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_single_pg_conf(path, out_cfg):
+    if not path or not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for idx, line in enumerate(f):
+                if idx >= 4096:
+                    break
+                in_quote = False
+                clean_chars = []
+                i = 0
+                n = len(line)
+                while i < n:
+                    ch = line[i]
+                    if ch == "'":
+                        in_quote = not in_quote
+                        clean_chars.append(ch)
+                    elif ch == "#" and not in_quote:
+                        break
+                    else:
+                        clean_chars.append(ch)
+                    i += 1
+                stripped = "".join(clean_chars).strip()
+                if not stripped or "=" not in stripped:
+                    continue
+                k, v = stripped.split("=", 1)
+                key = k.strip().lower()
+                if not key or key in ("include", "include_if_exists", "include_dir"):
+                    continue
+                val = v.strip()
+                if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+                    val = val[1:-1].replace("''", "'")
+                out_cfg[key] = val
+    except Exception:
+        pass
+
+
+def _parse_pg_conf_readonly(conf_path, auto_conf_path):
+    m1 = os.path.getmtime(conf_path) if (conf_path and os.path.isfile(conf_path)) else None
+    m2 = os.path.getmtime(auto_conf_path) if (auto_conf_path and os.path.isfile(auto_conf_path)) else None
+    cache_key = (conf_path or "", auto_conf_path or "")
+    cached = _db_cfg_cache.get(cache_key)
+    if cached and cached.get("mtimes") == (m1, m2):
+        return cached["parsed"]
+
+    parsed = {{}}
+    _parse_single_pg_conf(conf_path, parsed)
+    _parse_single_pg_conf(auto_conf_path, parsed)
+    if len(_db_cfg_cache) > 64:
+        _db_cfg_cache.clear()
+    _db_cfg_cache[cache_key] = {{"mtimes": (m1, m2), "parsed": parsed}}
+    return parsed
+
+
+def _scan_pg_hba_risks_readonly(hba_path):
+    if not hba_path or not os.path.isfile(hba_path):
+        return []
+    risks = set()
+    try:
+        with open(hba_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines_read = 0
+            for raw in f:
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                lines_read += 1
+                if lines_read > 256:
+                    break
+                parts = s.split()
+                if len(parts) < 4:
+                    continue
+                ctype = parts[0].lower()
+                if ctype == "local":
+                    auth = parts[3].lower()
+                    if auth == "trust":
+                        risks.add("hba_trust_auth")
+                    elif auth == "password":
+                        risks.add("hba_plaintext_password")
+                    elif auth == "md5":
+                        risks.add("hba_weak_md5")
+                elif ctype in ("host", "hostssl", "hostnossl", "hostgssenc", "hostnogssenc") and len(parts) >= 5:
+                    addr = parts[3].lower()
+                    if len(parts) >= 6 and "." in parts[4]:
+                        auth = parts[5].lower()
+                    else:
+                        auth = parts[4].lower()
+                    if auth == "trust":
+                        risks.add("hba_trust_auth")
+                    elif auth == "password":
+                        risks.add("hba_plaintext_password")
+                    elif auth == "md5":
+                        risks.add("hba_weak_md5")
+                    if addr in ("0.0.0.0/0", "::/0", "all", "*"):
+                        risks.add("hba_open_cidr")
+                    if ctype in ("host", "hostnossl") and addr not in ("127.0.0.1/32", "::1/128", "localhost"):
+                        risks.add("hba_unencrypted_host")
+    except Exception:
+        pass
+    return sorted(risks)
+
+
+def _resolve_pg_active_log(data_dir, cfg):
+    cur_ptr = os.path.join(data_dir, "current_logfiles") if data_dir else ""
+    if cur_ptr and os.path.isfile(cur_ptr):
+        try:
+            with open(cur_ptr, "r", encoding="utf-8", errors="ignore") as f:
+                candidates = []
+                for ln in f:
+                    parts = ln.strip().split(None, 1)
+                    if len(parts) == 2:
+                        fmt, rel_or_abs = parts[0].lower(), parts[1].strip()
+                        resolved = rel_or_abs if os.path.isabs(rel_or_abs) else os.path.join(data_dir, rel_or_abs)
+                        if os.path.isfile(resolved):
+                            candidates.append((0 if fmt == "stderr" else 1, resolved))
+                if candidates:
+                    candidates.sort(key=lambda x: x[0])
+                    return candidates[0][1]
+        except Exception:
+            pass
+
+    search_dirs = []
+    cfg_dir = (cfg.get("log_directory") or "").strip()
+    if cfg_dir and data_dir:
+        search_dirs.append(cfg_dir if os.path.isabs(cfg_dir) else os.path.join(data_dir, cfg_dir))
+    elif cfg_dir and os.path.isabs(cfg_dir):
+        search_dirs.append(cfg_dir)
+    if data_dir:
+        search_dirs.extend([os.path.join(data_dir, "log"), os.path.join(data_dir, "pg_log")])
+    search_dirs.append("/var/log/postgresql")
+
+    matches = []
+    for d in dict.fromkeys(search_dirs):
+        if os.path.isdir(d):
+            for p in glob.glob(os.path.join(d, "*.log")):
+                if os.path.isfile(p) and not is_rotated_archive(p):
+                    matches.append(p)
+    if matches:
+        matches.sort(key=os.path.getmtime, reverse=True)
+        return matches[0]
+    return ""
+
+
+def _read_postmaster_pid(data_dir):
+    pid_val, port_val, listen_val = None, None, ""
+    pm_path = os.path.join(data_dir, "postmaster.pid") if data_dir else ""
+    if not pm_path or not os.path.isfile(pm_path):
+        return pid_val, port_val, listen_val
+    try:
+        with open(pm_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = [f.readline().strip() for _ in range(7)]
+        if lines[0].isdigit():
+            pid_val = int(lines[0])
+        if len(lines) > 3 and lines[3].isdigit():
+            port_val = int(lines[3])
+        if len(lines) > 5:
+            listen_val = lines[5]
+    except Exception:
+        pass
+    return pid_val, port_val, listen_val
+
+
+def _parse_flag_value(argv, flag_names):
+    for i, a in enumerate(argv):
+        for fn in flag_names:
+            if a == fn and i + 1 < len(argv):
+                return argv[i + 1].strip()
+            if a.startswith(fn + "="):
+                return a.split("=", 1)[1].strip()
+    return ""
+
+
+def _scan_proc_for_databases():
+    pg_procs = {{}}
+    other_dbs = []
+    seen_other = set()
+    try:
+        proc_dirs = [p for p in glob.glob("/proc/[0-9]*") if os.path.basename(p).isdigit()]
+    except Exception:
+        proc_dirs = []
+
+    for pdir in proc_dirs:
+        pid_str = os.path.basename(pdir)
+        argv = _read_proc_cmdline_args(pid_str)
+        if not argv:
+            continue
+        argv0 = argv[0]
+        if argv0.startswith("postgres:"):
+            continue
+        bname = os.path.basename(argv0).lower()
+
+        if bname in ("postgres", "postmaster"):
+            data_dir = _parse_flag_value(argv, ("-D", "--data-directory"))
+            cfg_file = _parse_flag_value(argv, ("--config_file", "config_file"))
+            if not cfg_file:
+                for i, a in enumerate(argv):
+                    if a == "-c" and i + 1 < len(argv) and argv[i + 1].startswith("config_file="):
+                        cfg_file = argv[i + 1].split("=", 1)[1].strip()
+                        break
+            port_arg = _parse_flag_value(argv, ("-p", "--port"))
+            norm_dd = os.path.normpath(data_dir) if data_dir else f"pid:{{pid_str}}"
+            if norm_dd not in pg_procs:
+                pg_procs[norm_dd] = {{
+                    "pid": int(pid_str),
+                    "user": _read_proc_uid_user(pid_str),
+                    "data_dir": data_dir,
+                    "config_file": cfg_file,
+                    "port": int(port_arg) if port_arg.isdigit() else None,
+                }}
+        elif bname in ("mongod", "mongos"):
+            ddir = _parse_flag_value(argv, ("--dbpath",)) or f"pid:{{pid_str}}"
+            port_s = _parse_flag_value(argv, ("--port",))
+            port_i = int(port_s) if port_s.isdigit() else 27017
+            inst_id = _make_db_instance_id("mongodb", port_i, ddir)
+            if inst_id not in seen_other:
+                seen_other.add(inst_id)
+                other_dbs.append({{
+                    "db_engine": "mongodb",
+                    "instance_id": inst_id,
+                    "version": "",
+                    "port": port_i,
+                    "pid": int(pid_str),
+                    "user": _read_proc_uid_user(pid_str),
+                    "data_dir": ddir,
+                    "config_file": _parse_flag_value(argv, ("--config", "-f")),
+                    "log_destination": "",
+                    "log_collector": "",
+                    "log_directory": "",
+                    "active_log_file": _parse_flag_value(argv, ("--logpath",)),
+                    "log_statement": "",
+                    "log_connections": "",
+                    "log_disconnections": "",
+                    "log_min_duration_statement": "",
+                    "listen_addresses": _parse_flag_value(argv, ("--bind_ip",)),
+                    "ssl": "",
+                    "password_encryption": "",
+                    "hba_risks": [],
+                    "audit_ready": False,
+                    "readiness_issues": ["adapter_queued"],
+                    "parser_status": "adapter_queued",
+                    "read_only": True,
+                    "last_seen_epoch": time.time(),
+                }})
+        elif bname in ("mysqld", "mariadbd"):
+            ddir = _parse_flag_value(argv, ("--datadir",)) or "/var/lib/mysql"
+            port_s = _parse_flag_value(argv, ("--port", "-P"))
+            port_i = int(port_s) if port_s.isdigit() else 3306
+            inst_id = _make_db_instance_id("mysql", port_i, ddir)
+            if inst_id not in seen_other:
+                seen_other.add(inst_id)
+                other_dbs.append({{
+                    "db_engine": "mysql",
+                    "instance_id": inst_id,
+                    "version": "",
+                    "port": port_i,
+                    "pid": int(pid_str),
+                    "user": _read_proc_uid_user(pid_str),
+                    "data_dir": ddir,
+                    "config_file": _parse_flag_value(argv, ("--defaults-file",)),
+                    "log_destination": "",
+                    "log_collector": "",
+                    "log_directory": "",
+                    "active_log_file": _parse_flag_value(argv, ("--log-error",)),
+                    "log_statement": "",
+                    "log_connections": "",
+                    "log_disconnections": "",
+                    "log_min_duration_statement": "",
+                    "listen_addresses": _parse_flag_value(argv, ("--bind-address",)),
+                    "ssl": "",
+                    "password_encryption": "",
+                    "hba_risks": [],
+                    "audit_ready": False,
+                    "readiness_issues": ["adapter_queued"],
+                    "parser_status": "adapter_queued",
+                    "read_only": True,
+                    "last_seen_epoch": time.time(),
+                }})
+        elif bname == "redis-server":
+            port_s = _parse_flag_value(argv, ("--port",))
+            if not port_s:
+                for a in argv[1:]:
+                    if ":" in a and a.rsplit(":", 1)[-1].isdigit():
+                        port_s = a.rsplit(":", 1)[-1]
+                        break
+            port_i = int(port_s) if port_s.isdigit() else 6379
+            cfg_p = argv[1] if len(argv) > 1 and argv[1].endswith(".conf") else ""
+            inst_id = _make_db_instance_id("redis", port_i, cfg_p or f"redis:{{port_i}}")
+            if inst_id not in seen_other:
+                seen_other.add(inst_id)
+                other_dbs.append({{
+                    "db_engine": "redis",
+                    "instance_id": inst_id,
+                    "version": "",
+                    "port": port_i,
+                    "pid": int(pid_str),
+                    "user": _read_proc_uid_user(pid_str),
+                    "data_dir": _parse_flag_value(argv, ("--dir",)),
+                    "config_file": cfg_p,
+                    "log_destination": "",
+                    "log_collector": "",
+                    "log_directory": "",
+                    "active_log_file": _parse_flag_value(argv, ("--logfile",)),
+                    "log_statement": "",
+                    "log_connections": "",
+                    "log_disconnections": "",
+                    "log_min_duration_statement": "",
+                    "listen_addresses": _parse_flag_value(argv, ("--bind",)),
+                    "ssl": "",
+                    "password_encryption": "",
+                    "hba_risks": [],
+                    "audit_ready": False,
+                    "readiness_issues": ["adapter_queued"],
+                    "parser_status": "adapter_queued",
+                    "read_only": True,
+                    "last_seen_epoch": time.time(),
+                }})
+    return pg_procs, other_dbs
+
+
+def _build_pg_instance_record(data_dir, proc_meta=None):
+    proc_meta = proc_meta or {{}}
+    version = ""
+    pg_ver_file = os.path.join(data_dir, "PG_VERSION") if data_dir else ""
+    if pg_ver_file and os.path.isfile(pg_ver_file):
+        try:
+            with open(pg_ver_file, "r", encoding="utf-8", errors="ignore") as vf:
+                version = vf.readline().strip()
+        except Exception:
+            pass
+
+    conf_file = proc_meta.get("config_file") or ""
+    if not conf_file and data_dir and os.path.isfile(os.path.join(data_dir, "postgresql.conf")):
+        conf_file = os.path.join(data_dir, "postgresql.conf")
+    if not conf_file and version:
+        cluster_name = os.path.basename(data_dir.rstrip("/")) if data_dir else "main"
+        etc_guess = f"/etc/postgresql/{{version}}/{{cluster_name}}/postgresql.conf"
+        if os.path.isfile(etc_guess):
+            conf_file = etc_guess
+
+    auto_conf = os.path.join(data_dir, "postgresql.auto.conf") if data_dir else ""
+    cfg = _parse_pg_conf_readonly(conf_file, auto_conf if os.path.isfile(auto_conf) else "")
+    pm_pid, pm_port, pm_listen = _read_postmaster_pid(data_dir)
+
+    port = proc_meta.get("port")
+    if port is None and str(cfg.get("port", "")).isdigit():
+        port = int(cfg["port"])
+    if port is None:
+        port = pm_port or 5432
+
+    hba_path = (cfg.get("hba_file") or "").strip()
+    if hba_path and not os.path.isabs(hba_path) and data_dir:
+        hba_path = os.path.join(data_dir, hba_path)
+    if not hba_path:
+        for cand in [
+            os.path.join(data_dir, "pg_hba.conf") if data_dir else "",
+            os.path.join(os.path.dirname(conf_file), "pg_hba.conf") if conf_file else "",
+        ]:
+            if cand and os.path.isfile(cand):
+                hba_path = cand
+                break
+
+    hba_risks = _scan_pg_hba_risks_readonly(hba_path)
+    active_log = _resolve_pg_active_log(data_dir, cfg)
+
+    collector = (cfg.get("logging_collector") or "off").strip().lower()
+    log_stmt = (cfg.get("log_statement") or "none").strip().lower()
+    log_conn = (cfg.get("log_connections") or "off").strip().lower()
+    log_disc = (cfg.get("log_disconnections") or "off").strip().lower()
+
+    issues = []
+    if collector != "on":
+        issues.append("logging_collector is off")
+    if log_conn != "on":
+        issues.append("log_connections is off")
+    if log_disc != "on":
+        issues.append("log_disconnections is off")
+    if log_stmt not in ("ddl", "mod", "all"):
+        issues.append(f"log_statement is {{log_stmt or 'none'}}")
+    if not active_log:
+        issues.append("no active readable log file found")
+
+    log_dir = (cfg.get("log_directory") or "").strip()
+    if log_dir and not os.path.isabs(log_dir) and data_dir:
+        log_dir = os.path.join(data_dir, log_dir)
+
+    return {{
+        "db_engine": "postgresql",
+        "instance_id": _make_db_instance_id("postgresql", port, data_dir or conf_file or "default"),
+        "version": version,
+        "port": port,
+        "pid": proc_meta.get("pid") or pm_pid,
+        "user": proc_meta.get("user") or "",
+        "data_dir": data_dir,
+        "config_file": conf_file,
+        "log_destination": cfg.get("log_destination") or "stderr",
+        "log_collector": collector,
+        "log_directory": log_dir,
+        "active_log_file": active_log,
+        "log_statement": log_stmt,
+        "log_connections": log_conn,
+        "log_disconnections": log_disc,
+        "log_min_duration_statement": str(cfg.get("log_min_duration_statement") or "-1"),
+        "listen_addresses": cfg.get("listen_addresses") or pm_listen or "localhost",
+        "ssl": (cfg.get("ssl") or "off").strip().lower(),
+        "password_encryption": (cfg.get("password_encryption") or "").strip().lower(),
+        "hba_risks": hba_risks,
+        "audit_ready": len(issues) == 0,
+        "readiness_issues": issues,
+        "parser_status": "active" if active_log else "no_log_file",
+        "read_only": True,
+        "last_seen_epoch": time.time(),
+    }}
+
+
+def _collect_pg_instances_from_scan(pg_procs):
+    seen_dirs = set()
+    instances = []
+    for _, pmeta in pg_procs.items():
+        ddir = pmeta.get("data_dir") or ""
+        if ddir:
+            seen_dirs.add(os.path.normpath(ddir))
+        instances.append(_build_pg_instance_record(ddir, pmeta))
+
+    for pat in DB_PG_DATA_GLOBS:
+        for ver_path in glob.glob(pat):
+            ddir = os.path.dirname(ver_path)
+            norm_dd = os.path.normpath(ddir)
+            if norm_dd not in seen_dirs:
+                seen_dirs.add(norm_dd)
+                instances.append(_build_pg_instance_record(ddir, None))
+    return instances
+
+
+def _discover_pg_instances_readonly():
+    pg_procs, _ = _scan_proc_for_databases()
+    return _collect_pg_instances_from_scan(pg_procs)
+
+
+def _discover_db_instances_readonly(force=False):
+    now = time.time()
+    if not force and _db_discovery_cache["instances"] and (now - _db_discovery_cache["ts"]) < DB_DISCOVERY_CACHE_TTL:
+        return _db_discovery_cache["instances"]
+
+    pg_procs, other_dbs = _scan_proc_for_databases()
+    instances = _collect_pg_instances_from_scan(pg_procs)
+    instances.extend(other_dbs)
+    _db_discovery_cache["ts"] = now
+    _db_discovery_cache["instances"] = instances
+    return instances
+
+
+def load_db_checkpoint():
+    global _db_checkpoint_state
+    if _db_checkpoint_state is not None:
+        return _db_checkpoint_state
+    _db_checkpoint_state = {{"instances": {{}}}}
+    if os.path.exists(DB_CHECKPOINT_FILE):
+        try:
+            with open(DB_CHECKPOINT_FILE, "r", encoding="utf-8", errors="ignore") as cf:
+                loaded = json.load(cf)
+            if isinstance(loaded, dict) and isinstance(loaded.get("instances"), dict):
+                _db_checkpoint_state = loaded
+        except Exception:
+            pass
+    return _db_checkpoint_state
+
+
+def commit_db_checkpoint():
+    if not _db_pending_checkpoint_updates:
+        return
+    state = load_db_checkpoint()
+    inst_map = state.setdefault("instances", {{}})
+    for iid, upd in _db_pending_checkpoint_updates.items():
+        inst_map[iid] = upd
+    if len(inst_map) > 128:
+        for k in list(inst_map.keys())[:-128]:
+            inst_map.pop(k, None)
+    try:
+        os.makedirs(os.path.dirname(DB_CHECKPOINT_FILE), exist_ok=True)
+        with open(DB_CHECKPOINT_FILE + ".tmp", "w", encoding="utf-8") as cf:
+            json.dump(state, cf)
+        os.replace(DB_CHECKPOINT_FILE + ".tmp", DB_CHECKPOINT_FILE)
+    except Exception:
+        pass
+    _db_pending_checkpoint_updates.clear()
+
+
+def _scrub_db_block(text):
+    if not text:
+        return ""
+    alt_m = _DB_ALT_SYS_PARAM_RE.search(text)
+    if alt_m and alt_m.group(1).lower() not in _DB_SENSITIVE_CFG_PARAM_SET:
+        out = mask_secrets(text)
+        out = _DB_SCRUB_DOLLAR_QUOTE_RE.sub(r'\\1[MASKED]\\1', out)
+        out = _DB_SCRUB_DETAIL_KEY_RE.sub(r'\\1[MASKED]\\2[MASKED]\\3', out)
+        out = _DB_SCRUB_FAILING_ROW_RE.sub(r'\\1[MASKED]\\2', out)
+        return out
+
+    out = _DB_SCRUB_DOLLAR_QUOTE_RE.sub(r'\\1[MASKED]\\1', text)
+    out = _DB_SCRUB_WITH_PASS_RE.sub(r"\\1'[MASKED]'", out)
+    out = _DB_SCRUB_VALUES_RE.sub(r'\\1[MASKED])', out)
+    out = _DB_SCRUB_DETAIL_KEY_RE.sub(r'\\1[MASKED]\\2[MASKED]\\3', out)
+    out = _DB_SCRUB_FAILING_ROW_RE.sub(r'\\1[MASKED]\\2', out)
+    out = _DB_SCRUB_BIND_PARAM_RE.sub(r"\\1'[MASKED]'", out)
+
+    def _mask_assign(m):
+        col, val = m.group(1), m.group(2)
+        if _DB_SQLI_KEEP_RE.search(val):
+            return m.group(0)
+        return f"{{col}} = '[MASKED]'"
+
+    out = _DB_SCRUB_QUOTED_ASSIGN_RE.sub(_mask_assign, out)
+    return mask_secrets(out)
+
+
+def _is_pg_noise_and_classify(level, block_text):
+    lower = block_text.lower()
+    if (
+        "checkpoint starting" in lower
+        or "checkpoint complete" in lower
+        or "automatic vacuum of table" in lower
+        or "automatic analyze of table" in lower
+        or "autovacuum launcher" in lower
+    ):
+        return True, "", 9
+
+    has_suspicious = bool(_PG_SQL_SUSPICIOUS_RE.search(block_text))
+    if not has_suspicious and _PG_CRIT_AUTH_EXEC_RE.search(block_text):
+        return False, "PG_AUTH_OR_CRIT", 0
+
+    if level in ("FATAL", "PANIC") and "idle-in-transaction" not in lower:
+        return False, "PG_FATAL_OR_PANIC", 0
+
+    if has_suspicious:
+        if "copy " in lower and "program" in lower:
+            return False, "PG_COPY_PROGRAM", 0
+        if "alter system" in lower:
+            return False, "PG_CONFIG_TAMPER", 0
+        return False, "PG_SENSITIVE_OP", 0
+
+    dur_m = _PG_DURATION_MS_RE.search(block_text)
+    if dur_m:
+        try:
+            dur_ms = float(dur_m.group(1))
+            if dur_ms < DB_DURATION_THRESHOLD_MS and level not in ("ERROR", "FATAL", "PANIC"):
+                return True, "", 9
+        except Exception:
+            pass
+
+    ddl_m = _PG_SQL_DDL_PRIV_RE.search(block_text)
+    if ddl_m:
+        return False, "PG_DDL_OR_COPY", 1
+
+    if level == "ERROR":
+        return False, "PG_ERROR", 1
+
+    after_lvl = block_text
+    lvl_idx = block_text.find(f"{{level}}:")
+    if lvl_idx >= 0:
+        after_lvl = block_text[lvl_idx + len(level) + 1:].lstrip()
+
+    if _PG_CONNECTION_RE.match(after_lvl):
+        return False, "PG_CONNECTION", 2
+
+    if dur_m:
+        return False, "PG_SLOW_QUERY", 2
+
+    if _PG_DML_BENIGN_PREFIX_RE.match(after_lvl):
+        return True, "", 9
+
+    if level == "WARNING" or "audit:" in lower:
+        return False, "PG_AUDIT_OR_WARN", 1
+
+    return True, "", 9
+
+
+def _check_db_rate_limit(instance_id, category):
+    now = time.time()
+    key = (instance_id, category)
+    entry = _db_rate_counters.get(key)
+    if not entry or (now - entry[0]) >= 60.0:
+        _db_rate_counters[key] = [now, 1, 0]
+        return "allow", 0
+    entry[1] += 1
+    if entry[1] <= DB_KEY_THROTTLE_PER_MIN:
+        return "allow", 0
+    entry[2] += 1
+    if entry[2] == 1:
+        return "emit_throttle", 1
+    return "suppress", entry[2]
+
+
+def _assemble_pg_blocks(raw_lines):
+    blocks = []
+    cur_block = None
+
+    def _flush_cur():
+        nonlocal cur_block
+        if cur_block and cur_block["lines"]:
+            blocks.append(cur_block)
+        cur_block = None
+
+    for raw in raw_lines:
+        if not raw:
+            continue
+        is_indented = raw[0].isspace()
+        m = None if is_indented else _PG_RECORD_LEVEL_RE.match(raw)
+        if m and m.group(3) not in _PG_CONT_LEVELS:
+            _flush_cur()
+            cur_block = {{
+                "timestamp": (m.group(1) or "").strip(),
+                "pid": int(m.group(2)) if m.group(2) else None,
+                "level": m.group(3),
+                "lines": [raw],
+                "chars": len(raw),
+                "truncated": False,
+            }}
+        else:
+            if cur_block is None:
+                lvl = m.group(3) if m else "LOG"
+                cur_block = {{
+                    "timestamp": (m.group(1) or "").strip() if m else "",
+                    "pid": int(m.group(2)) if (m and m.group(2)) else None,
+                    "level": lvl if lvl not in _PG_CONT_LEVELS else "LOG",
+                    "lines": [],
+                    "chars": 0,
+                    "truncated": False,
+                }}
+            if not cur_block["truncated"]:
+                if len(cur_block["lines"]) < DB_MAX_BLOCK_LINES and (cur_block["chars"] + len(raw)) <= DB_MAX_BLOCK_CHARS:
+                    cur_block["lines"].append(raw)
+                    cur_block["chars"] += len(raw) + 1
+                else:
+                    cur_block["lines"].append("...[TRUNCATED]")
+                    cur_block["truncated"] = True
+    _flush_cur()
+    return blocks
+
+
+def _read_and_parse_pg_chunk(target_path, seek_pos, chunk_cap, inst, inst_id):
+    raw_lines, new_pos, skipped_bytes = _read_bounded_lines(
+        target_path, seek_pos, chunk_bytes=chunk_cap, skip_limit=DB_LOG_BACKLOG_SKIP_BYTES
+    )
+    bytes_used = max(0, new_pos - seek_pos) if skipped_bytes == 0 else chunk_cap
+
+    events = []
+    if skipped_bytes > 0:
+        _record_log_gap(target_path, skipped_bytes)
+        events.append({{
+            "db_engine": "postgresql",
+            "instance_id": inst_id,
+            "port": inst.get("port"),
+            "source": target_path,
+            "timestamp": "",
+            "pid": None,
+            "level": "WARNING",
+            "category": "DB_LOG_GAP",
+            "priority": 1,
+            "excerpt": f"gap skipped {{int(skipped_bytes)}} bytes in {{target_path}}",
+        }})
+
+    for blk in _assemble_pg_blocks(raw_lines):
+        raw_text = "\\n".join(blk["lines"])
+        drop, category, priority = _is_pg_noise_and_classify(blk["level"], raw_text)
+        if drop:
+            continue
+        rl_action, _ = _check_db_rate_limit(inst_id, category)
+        if rl_action == "suppress":
+            continue
+        if rl_action == "emit_throttle":
+            events.append({{
+                "db_engine": "postgresql",
+                "instance_id": inst_id,
+                "port": inst.get("port"),
+                "source": target_path,
+                "timestamp": blk["timestamp"],
+                "pid": blk["pid"],
+                "level": "WARNING",
+                "category": "DB_LOG_THROTTLED",
+                "priority": 1,
+                "excerpt": f"DB_LOG_THROTTLED: >{{DB_KEY_THROTTLE_PER_MIN}}/min {{category}} events suppressed on {{inst_id}}",
+            }})
+            continue
+        scrubbed = _scrub_db_block(raw_text)
+        events.append({{
+            "db_engine": "postgresql",
+            "instance_id": inst_id,
+            "port": inst.get("port"),
+            "source": target_path,
+            "timestamp": blk["timestamp"],
+            "pid": blk["pid"],
+            "level": blk["level"],
+            "category": category,
+            "priority": priority,
+            "excerpt": scrubbed[:DB_MAX_EXCERPT_CHARS],
+        }})
+    return events, new_pos, bytes_used
+
+
+def _tail_pg_instance_log(inst, chk_entry, remaining_budget):
+    log_path = inst.get("active_log_file") or ""
+    inst_id = inst.get("instance_id") or ""
+    if not log_path or not inst_id or not os.path.isfile(log_path):
+        return [], 0, None
+
+    try:
+        cur_st = os.stat(log_path)
+    except Exception:
+        return [], 0, None
+
+    cur_ino, cur_dev, cur_size = cur_st.st_ino, cur_st.st_dev, cur_st.st_size
+    saved_path = (chk_entry or {{}}).get("path", "")
+    saved_ino = (chk_entry or {{}}).get("inode")
+    saved_pos = (chk_entry or {{}}).get("offset")
+
+    if saved_ino is None or saved_pos is None:
+        return [], 0, {{"path": log_path, "inode": cur_ino, "device": cur_dev, "offset": cur_size}}
+
+    target_path = log_path
+    target_ino = cur_ino
+    target_dev = cur_dev
+    target_size = cur_size
+    seek_pos = saved_pos
+    draining_rotated = False
+
+    if saved_path and saved_path != log_path and os.path.isfile(saved_path):
+        try:
+            rot_st = os.stat(saved_path)
+            if rot_st.st_ino == saved_ino and saved_pos < rot_st.st_size:
+                draining_rotated = True
+                target_path = saved_path
+                target_ino = rot_st.st_ino
+                target_dev = rot_st.st_dev
+                target_size = rot_st.st_size
+                seek_pos = saved_pos
+        except Exception:
+            pass
+
+    if not draining_rotated:
+        if saved_ino != cur_ino:
+            seek_pos = 0
+        elif saved_pos > cur_size:
+            seek_pos = 0
+
+    chunk_cap = min(DB_READ_CHUNK_PER_INSTANCE, remaining_budget)
+    if chunk_cap <= 0:
+        return [], 0, None
+
+    events, new_pos, bytes_used = _read_and_parse_pg_chunk(target_path, seek_pos, chunk_cap, inst, inst_id)
+
+    if draining_rotated and new_pos >= target_size:
+        rem_inst_budget = min(DB_READ_CHUNK_PER_INSTANCE, remaining_budget) - bytes_used
+        if rem_inst_budget > 0 and cur_size > 0:
+            ev2, pos2, used2 = _read_and_parse_pg_chunk(log_path, 0, rem_inst_budget, inst, inst_id)
+            events.extend(ev2)
+            bytes_used += used2
+            next_chk = {{"path": log_path, "inode": cur_ino, "device": cur_dev, "offset": pos2}}
+        else:
+            next_chk = {{"path": log_path, "inode": cur_ino, "device": cur_dev, "offset": 0}}
+    else:
+        next_chk = {{"path": target_path, "inode": target_ino, "device": target_dev, "offset": new_pos}}
+
+    return events, bytes_used, next_chk
+
+
+_DB_LOG_TAILERS = {{
+    "postgresql": _tail_pg_instance_log,
+}}
+
+
+def collect_db_siem_telemetry(force_discovery=False):
+    global _db_pending_checkpoint_updates, _db_siem_managed_paths
+    instances = _discover_db_instances_readonly(force=force_discovery)
+    _db_pending_checkpoint_updates = {{}}
+    _db_siem_managed_paths = set()
+
+    chk_state = load_db_checkpoint()
+    inst_chk_map = chk_state.get("instances", {{}})
+
+    remaining_budget = DB_READ_TOTAL_CYCLE_BUDGET
+    raw_events = []
+
+    for inst in instances:
+        lg = inst.get("active_log_file")
+        engine = inst.get("db_engine")
+        if lg and engine in _DB_LOG_TAILERS:
+            _db_siem_managed_paths.add(lg)
+            tail_fn = _DB_LOG_TAILERS[engine]
+            chk_entry = inst_chk_map.get(inst["instance_id"])
+            evts, used, next_chk = tail_fn(inst, chk_entry, remaining_budget)
+            remaining_budget = max(0, remaining_budget - used)
+            if next_chk:
+                _db_pending_checkpoint_updates[inst["instance_id"]] = next_chk
+            raw_events.extend(evts)
+
+    if len(raw_events) > DB_MAX_EVENTS_PER_CYCLE:
+        indexed = list(enumerate(raw_events))
+        indexed.sort(key=lambda pair: (pair[1].get("priority", 9), pair[0]))
+        kept = sorted(indexed[:DB_MAX_EVENTS_PER_CYCLE], key=lambda pair: pair[0])
+        raw_events = [pair[1] for pair in kept]
+
+    return {{
+        "db_instances": instances,
+        "db_logs": raw_events,
+    }}
+
 
 # Main loop
 def main():
@@ -11659,6 +13264,7 @@ def main():
             procs = get_processes()
             ports = get_open_ports()
             bash_cmds = get_bash_commands()
+            db_telemetry = collect_db_siem_telemetry()
             log_lines = get_new_log_lines()
             auth_failures = get_auth_failures()
             sudo_events = get_sudo_events()
@@ -11692,6 +13298,8 @@ def main():
                 "sudo_events": sudo_events,
                 "file_changes": file_changes,
                 "audit_events": audit_events,
+                "db_instances": db_telemetry.get("db_instances", []),
+                "db_logs": db_telemetry.get("db_logs", []),
                 "log_gaps": list(_pending_log_gaps),
                 "discovered_log_paths": list(discovered_paths.keys()),
                 "detected_services": discover_services()
@@ -11725,9 +13333,10 @@ def main():
                 print(f"[{{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}}] [BSMART SOC Agent] JSON decode error: {{e_json}}", flush=True)
                 time.sleep(PUSH_INTERVAL)
                 continue
-            # Commit audit checkpoint and clear delivered log gap notices ONLY on successful HTTP 200 response
+            # Commit audit & DB checkpoints and clear delivered log gap notices ONLY on successful HTTP 200 response
             try:
                 commit_audit_checkpoint()
+                commit_db_checkpoint()
                 _pending_log_gaps.clear()
             except:
                 pass
@@ -16972,10 +18581,14 @@ def api_app_events(request: Request, payload: dict = Body(...)):
             if sev == "info" and ev_type == "DB_LOG" and any(raw_line.lower().startswith(p) for p in ("duration:", "parse ", "bind ")):
                 continue
 
+            safe_pg_line = redact_sensitive_params(raw_line)
+            ev_pg_safe = dict(ev, line=safe_pg_line) if isinstance(ev, dict) else ev
+            if isinstance(ev_dict, dict) and ev_dict.get("raw_log"):
+                ev_dict = dict(ev_dict, raw_log=redact_sensitive_params(ev_dict["raw_log"]))
             bulk_events.append((
                 now_dt, actual_app_id, comp_id, node_name, source_type, ev_type,
-                c_ip, db_user, None, None, None, 0, sev, psycopg2.extras.Json(ev),
-                db_user, db_name, raw_line[:500]
+                c_ip, db_user, None, None, None, 0, sev, psycopg2.extras.Json(ev_pg_safe),
+                db_user, db_name, safe_pg_line[:500]
             ))
             if sev in ("medium", "high", "critical"):
                 attacker_k = f"db_user:{db_user}" if db_user else (f"ip:{c_ip}" if c_ip else "unknown")
@@ -16988,7 +18601,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                     "user": db_user,
                     "ip": c_ip,
                     "summary": f"{rule_title or ev_type} on {db_name or 'postgres'}",
-                    "raw_line": raw_line,
+                    "raw_line": safe_pg_line,
                     "event_type": ev_type,
                     "evidence": ev_dict,
                     "confidence": ev_dict.get("confidence", "MEDIUM")
@@ -17502,14 +19115,11 @@ def get_scalar(row, default=0):
 
 def redact_sensitive_params(text: str) -> str:
     """
-    Redacts sensitive tokens and secrets in request paths, query strings, and headers:
-    otp, pwd, password, passwd, pass, token, session, auth, key, secret, authorization.
-    Replaces values with '******' (Requirement E).
+    Redacts sensitive tokens, passwords, OTP params, DSN credentials, and literals via db.sanitize_sensitive_text.
     """
-    if not text or not isinstance(text, str):
+    if text is None or not isinstance(text, str):
         return text if text is not None else ""
-    pattern = r'((?:otp|pwd|password|passwd|pass|token|session|auth|key|secret|authorization)=)([^& \t\r\n\'"]+)'
-    return re.sub(pattern, r'\g<1>******', text, flags=re.IGNORECASE)
+    return db.sanitize_sensitive_text(text)
 
 def parse_timeframe_range(timeframe: str, from_date: str = None, to_date: str = None):
     """

@@ -23,8 +23,10 @@ import re
 import glob
 import random
 import http.client
+import ssl
 import ipaddress
 import urllib.parse
+import urllib.request
 import threading
 import subprocess
 from collections import Counter, deque
@@ -50,7 +52,9 @@ CONFIG = {
     "BATCH_MAX_WAIT_SEC": float(os.environ.get("BATCH_MAX_WAIT_SEC", "3.0")),
     "HEARTBEAT_INTERVAL_SEC": float(os.environ.get("HEARTBEAT_INTERVAL_SEC", "30.0")),
     "MAX_QUEUE_SIZE": int(os.environ.get("MAX_QUEUE_SIZE", "10000")),
-    "AGGREGATE_ROUTINE_ACCESS": os.environ.get("AGGREGATE_ROUTINE_ACCESS", "true").lower() in ("true", "1", "yes")
+    "AGGREGATE_ROUTINE_ACCESS": os.environ.get("AGGREGATE_ROUTINE_ACCESS", "true").lower() in ("true", "1", "yes"),
+    "CA_BUNDLE": os.environ.get("SECUREPULSE_CA_BUNDLE") or os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("SSL_CERT_FILE", ""),
+    "ALLOW_INSECURE_TLS": os.environ.get("SECUREPULSE_ALLOW_INSECURE_TLS", "").lower() in ("true", "1", "yes"),
 }
 
 def load_env_file(filepath=None):
@@ -76,7 +80,7 @@ def load_env_file(filepath=None):
                         elif k in ("POLL_INTERVAL_SEC", "BATCH_MAX_WAIT_SEC", "HEARTBEAT_INTERVAL_SEC"):
                             try: CONFIG[k] = float(v)
                             except ValueError: pass
-                        elif k == "AGGREGATE_ROUTINE_ACCESS":
+                        elif k in ("AGGREGATE_ROUTINE_ACCESS", "ALLOW_INSECURE_TLS"):
                             CONFIG[k] = v.lower() in ("true", "1", "yes")
                         else:
                             CONFIG[k] = v
@@ -84,6 +88,28 @@ def load_env_file(filepath=None):
         print(f"[WARN] Error reading {filepath}: {e}")
 
 # ── PERSISTENT HTTP SESSION (Keep-Alive, Retry-After Parsing, Auto-Reconnect) ──
+
+def _build_ssl_context(cfg=None):
+    eff = cfg if isinstance(cfg, dict) else CONFIG
+    ca_bundle = (
+        os.environ.get("SECUREPULSE_CA_BUNDLE")
+        or os.environ.get("REQUESTS_CA_BUNDLE")
+        or os.environ.get("SSL_CERT_FILE")
+        or (str(eff.get("CA_BUNDLE") or "").strip() if isinstance(eff, dict) else "")
+    )
+    allow_insecure = (
+        str(os.environ.get("SECUREPULSE_ALLOW_INSECURE_TLS", "")).strip().lower() in ("1", "true", "yes")
+        or (bool(eff.get("ALLOW_INSECURE_TLS")) if isinstance(eff, dict) else False)
+    )
+    if allow_insecure:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    if ca_bundle and os.path.isfile(ca_bundle):
+        return ssl.create_default_context(cafile=ca_bundle)
+    return ssl.create_default_context()
+
 
 class PersistentSession:
     """Maintains a persistent HTTP/HTTPS connection with keep-alive, Retry-After parsing, and auto-reconnect."""
@@ -99,10 +125,7 @@ class PersistentSession:
     def _get_connection(self):
         if self._conn is None:
             if self.scheme == "https":
-                import ssl
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
+                ctx = _build_ssl_context(CONFIG)
                 self._conn = http.client.HTTPSConnection(self.host, self.port, timeout=10.0, context=ctx)
             else:
                 self._conn = http.client.HTTPConnection(self.host, self.port, timeout=10.0)
@@ -171,19 +194,29 @@ PYTHON_WEB_PROC_TOKENS = (
 HTTP_ACCESS_CHECK_RE = re.compile(r'"([A-Z]+)\s+([^"\s]+)(?:\s+HTTP/[0-9\.]+)?"\s+(\d{3})\b')
 TORNADO_ACCESS_CHECK_RE = re.compile(r'^(?:[A-Z]+:tornado\.access:\s*)?(\d{3})\s+([A-Z]+)\s+(\S+)\s+\([^)]+\)')
 EDGE_SECRET_PATTERNS = (
-    re.compile(r'((?:otp|pwd|password|passwd|pass|secret|api_?key|authorization)=)([^&\s\'"]+)', re.IGNORECASE),
-    re.compile(r'(authorization:\s*(?:bearer|basic)\s+)([A-Za-z0-9._+/=-]+)', re.IGNORECASE),
-    re.compile(r'(postgres(?:ql)?://[^/\s:]+:)([^@\s]+)(@)', re.IGNORECASE),
+    re.compile(r'((?:entered[_-]?mob[_-]?otp|otp|password|passwd|pass|secret|api_?key|access_?key|secret_?key|pgpassword|mysql_pwd|redis_password|mongo_initdb_root_password|token|jsessionid|session(?:_id)?|auth|authorization|(?:(?<![A-Za-z0-9_])pwd(?=\s*=\s*(?!/[^\s]*))))\s*=\s*)([^&\s\'"#,;]+)', re.IGNORECASE),
+    re.compile(r'(authorization\s*:\s*(?:bearer|basic|token)\s+)([A-Za-z0-9._+/=-]+)', re.IGNORECASE),
+    re.compile(r'((?:postgres(?:ql)?|mongodb(?:\+srv)?|mysql|redis|rediss|amqp)://[^/\s:@]+:)([^@\s]+)(@)', re.IGNORECASE),
+    re.compile(r'(\bBearer\s+)([A-Za-z0-9._-]{16,})', re.IGNORECASE),
+    re.compile(r'(\bWITH\s+(?:(?:ENCRYPTED|UNENCRYPTED)\s+)?PASSWORD\s+\')([^\']*)(\')', re.IGNORECASE),
+    re.compile(r'(\bIDENTIFIED\s+BY\s+[\'"])([^\'"]+)([\'"])', re.IGNORECASE),
+    re.compile(r'(\bDETAIL:\s*Key\s*\([^)]*\)\s*=\s*\()([^)]*)(\))', re.IGNORECASE),
+    re.compile(r'(\$\d+\s*=\s*\')([^\']*)(\')'),
 )
 
 def redact_edge_secrets(line: str) -> str:
     """Scrub plaintext credentials/authorization values before telemetry leaves the app host."""
     if not line:
         return ""
-    masked = line
-    masked = EDGE_SECRET_PATTERNS[0].sub(r'\g<1>******', masked)
-    masked = EDGE_SECRET_PATTERNS[1].sub(r'\g<1>******', masked)
+    masked = str(line)
     masked = EDGE_SECRET_PATTERNS[2].sub(r'\g<1>******\g<3>', masked)
+    masked = EDGE_SECRET_PATTERNS[1].sub(r'\g<1>******', masked)
+    masked = EDGE_SECRET_PATTERNS[3].sub(r'\g<1>******', masked)
+    masked = EDGE_SECRET_PATTERNS[4].sub(r'\g<1>******\g<3>', masked)
+    masked = EDGE_SECRET_PATTERNS[5].sub(r'\g<1>******\g<3>', masked)
+    masked = EDGE_SECRET_PATTERNS[6].sub(r'\g<1>******\g<3>', masked)
+    masked = EDGE_SECRET_PATTERNS[7].sub(r'\g<1>******\g<3>', masked)
+    masked = EDGE_SECRET_PATTERNS[0].sub(r'\g<1>******', masked)
     return masked
 
 def _classify_web_log_source(filepath: str, default_source: str = "web_app") -> str:
@@ -1174,7 +1207,7 @@ def check_and_apply_auto_update():
         req = urllib.request.Request(update_url, headers={
             "User-Agent": f"SecurePulse-App-Collector/{COLLECTOR_VERSION}"
         })
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
+        with urllib.request.urlopen(req, timeout=10.0, context=_build_ssl_context(CONFIG)) as resp:
             if resp.status == 200:
                 new_code = resp.read().decode("utf-8")
                 m_ver = re.search(r'COLLECTOR_VERSION\s*=\s*["\']([^"\']+)["\']', new_code)

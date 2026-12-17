@@ -193,13 +193,7 @@ def check_and_apply_update(manifest, sid):
 
     try:
         req = urllib.request.Request(dl_url, headers={"User-Agent": f"SecurePulse-Agent/{AGENT_VERSION}"})
-        ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("SSL_CERT_FILE")
-        if ca_bundle and os.path.isfile(ca_bundle):
-            ctx = ssl.create_default_context(cafile=ca_bundle)
-        else:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
+        ctx = _build_ssl_context()
 
         proxy_handler = urllib.request.ProxyHandler()
         opener = urllib.request.build_opener(proxy_handler, urllib.request.HTTPSHandler(context=ctx))
@@ -260,6 +254,11 @@ def check_and_apply_update(manifest, sid):
             "AGENT_TOKEN": str(AGENT_TOKEN) if not str(AGENT_TOKEN).startswith("$") else "",
             "ASSIGNED_SERVER_ID": ASSIGNED_SERVER_ID
         }
+        if isinstance(globals().get("_TLS_CFG_OPTS"), dict):
+            if _TLS_CFG_OPTS.get("CA_BUNDLE"):
+                cfg_data["CA_BUNDLE"] = _TLS_CFG_OPTS["CA_BUNDLE"]
+            if _TLS_CFG_OPTS.get("ALLOW_INSECURE_TLS") is True:
+                cfg_data["ALLOW_INSECURE_TLS"] = True
         with open(cfg_file, "w", encoding="utf-8") as f:
             json.dump(cfg_data, f, indent=2)
         os.chmod(cfg_file, 0o600)

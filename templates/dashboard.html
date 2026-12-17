@@ -690,6 +690,7 @@
         <div class="i3-tab active" onclick="switchI3Tab('overview', this)">Overview</div>
         <div class="i3-tab" onclick="switchI3Tab('incidents', this)">Incidents / Outages</div>
         <div class="i3-tab" onclick="switchI3Tab('logs', this)">Log Streams</div>
+        <div class="i3-tab" onclick="switchI3Tab('databases', this)">🗄️ Databases <span id="i3-tab-db-badge" style="color:var(--cyan); font-size:10px"></span></div>
         <div class="i3-tab" onclick="switchI3Tab('ports', this)">Ports</div>
         <div class="i3-tab" onclick="switchI3Tab('vulns', this)">Vulnerabilities</div>
         <div class="i3-tab" onclick="switchI3Tab('network', this)">Network</div>
@@ -861,6 +862,31 @@
                 <!-- Log Output Terminal -->
                 <div id="i3-logs-box" style="background:#000000; border:1px solid rgba(255,255,255,0.1); padding:14px; border-radius:6px; height:340px; overflow-y:auto; font-family:monospace; font-size:11px; color:var(--text); line-height:1.6">
                     <div style="color:var(--text2); text-align:center; padding:30px">Loading pushed log stream...</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- TAB: DATABASES (Universal Read-Only DB SIEM Inventory) -->
+        <div id="i3t-databases" style="display:none">
+            <div class="i3-panel">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px">
+                    <div>
+                        <div class="i3-panel-title" style="margin-bottom:2px">🗄️ Universal Read-Only DB SIEM Inventory <span class="badge badge-info" id="i3-db-count" style="font-size:10px; margin-left:6px">0</span></div>
+                        <div style="font-size:11.5px; color:var(--text-sub)">Zero DB credentials, zero SQL queries — read-only config, HBA risk &amp; active log tailing posture</div>
+                    </div>
+                    <button class="btn btn-glass" style="font-size:10.5px; padding:4px 10px" onclick="spRefreshDbInstances(activeModalServerId)">🔄 Refresh DB Inventory</button>
+                </div>
+                <div id="i3t-databases-list">
+                    <div style="text-align:center; padding:20px; color:var(--text-sub); font-size:12px">Loading DB SIEM inventory...</div>
+                </div>
+                <div style="margin-top:18px; border-top:1px solid rgba(255,255,255,0.08); padding-top:14px">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px">
+                        <div style="font-size:13px; font-weight:700; color:#d8b4fe">🔐 Database Connection &amp; Session Audit (Group C) <span class="badge badge-info" id="i3-db-sessions-count" style="font-size:10px; margin-left:6px">0</span></div>
+                        <span style="font-size:10.5px; color:var(--text-sub)">Isolated from Linux OS User Audit</span>
+                    </div>
+                    <div id="i3t-db-sessions-list">
+                        <div style="text-align:center; padding:14px; color:var(--text-sub); font-size:11.5px">Loading DB sessions...</div>
+                    </div>
                 </div>
             </div>
         </div>
@@ -1601,7 +1627,7 @@ function renderServicesGrid() {
 function switchI3Tab(tabName, btn) {
     document.querySelectorAll('.i3-tab').forEach(t => t.classList.remove('active'));
     if (btn) btn.classList.add('active');
-    ['overview', 'incidents', 'logs', 'ports', 'vulns', 'network', 'user-audit', 'settings'].forEach(t => {
+    ['overview', 'incidents', 'logs', 'databases', 'ports', 'vulns', 'network', 'user-audit', 'settings'].forEach(t => {
         const el = document.getElementById(`i3t-${t}`);
         if (el) el.style.display = (t === tabName) ? 'block' : 'none';
     });
@@ -1821,6 +1847,13 @@ async function openImage3Modal(serverId) {
             }
         }
 
+        if (typeof spRenderDbInstances === 'function') {
+            spRenderDbInstances('i3t-databases-list', 'i3-db-count', details.db_instances || (srv.db_instances_list || []));
+        }
+        if (typeof spRefreshDbInstances === 'function') {
+            spRefreshDbInstances(serverId);
+        }
+
         // Store all alerts for context-sensitive SOAR banner filtering
         modalAllAlerts = rawAlerts;
         updateModalSoarBanner();
@@ -1941,7 +1974,7 @@ function updateModalSoarBanner() {
         }
 
         if (cat === 'postgres') {
-            return at.startsWith('PG_') || t.includes('postgres') || msg.includes('postgres') ||
+            return at.startsWith('PG_') || at.startsWith('DB_') || t.includes('postgres') || msg.includes('postgres') ||
                    t.includes('database deletion') || msg.includes('drop database') || msg.includes('drop table');
         }
         if (cat === 'tomcat') {
@@ -1954,7 +1987,7 @@ function updateModalSoarBanner() {
                    msg.includes('userdel') || msg.includes('deluser') || msg.includes('chmod 777');
         }
         // For 'all', 'soar', 'errors', 'userdel' - only match real log threats
-        return at.startsWith('PG_') || at.startsWith('TOMCAT_') || at === 'USER_DELETED' || at === 'INSECURE_PERM_CHANGE' ||
+        return at.startsWith('PG_') || at.startsWith('DB_') || at.startsWith('TOMCAT_') || at === 'USER_DELETED' || at === 'INSECURE_PERM_CHANGE' ||
                t.includes('postgres') || t.includes('tomcat') || t.includes('user deletion') || t.includes('insecure permission') ||
                msg.includes('drop database') || msg.includes('drop table') || msg.includes('userdel') || msg.includes('chmod 777');
     });
@@ -2344,13 +2377,17 @@ async function loadDashboardAlerts() {
             const badgeColor = isCrit ? 'var(--red)' : 'var(--amber)';
             const badgeBg = isCrit ? 'rgba(239,68,68,0.2)' : 'rgba(245,158,11,0.2)';
             const srvName = a.hostname || `Node #${a.server_id}`;
+            const isDbAl = typeof spIsDbAlert === 'function' && spIsDbAlert(a);
+            const dbRowStyle = isDbAl ? 'border-left:3px solid #a855f7; background:rgba(168,85,247,0.07);' : '';
+            const dbBadge = isDbAl ? `<span style="background:rgba(168,85,247,0.22); color:#c084fc; border:1px solid rgba(168,85,247,0.45); font-size:9px; font-weight:800; padding:1px 5px; border-radius:3px;">🗄️ DB SIEM</span>` : '';
 
             return `
-            <div class="dash-alert-row ${sevClass}" onclick="openImage3Modal(${a.server_id})">
+            <div class="dash-alert-row ${sevClass}" style="${dbRowStyle}" onclick="openImage3Modal(${a.server_id})">
                 <div style="flex:1">
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px">
                         <div style="display:flex; align-items:center; gap:8px">
                             <span style="background:${badgeBg}; color:${badgeColor}; font-size:9px; font-weight:800; padding:2px 6px; border-radius:3px; text-transform:uppercase">${a.severity || 'WARNING'}</span>
+                            ${dbBadge}
                             <strong style="color:var(--text); font-size:13px">${a.title || a.alert_type || 'Security Incident'}</strong>
                         </div>
                         <span style="font-size:10px; color:var(--text3); font-family:monospace">${a.created_at_ago || 'recently'}</span>
@@ -3484,16 +3521,20 @@ function renderModalIncidentsList(rawAlerts, srv, filterSev) {
         if (typeof ev === 'string') {
             try { ev = JSON.parse(ev); } catch(e) { ev = null; }
         }
+        const isDbAl = typeof spIsDbAlert === 'function' && spIsDbAlert(inc, ev);
+        const rowBorderColor = isDbAl ? '#a855f7' : sevColor;
+        const dbBadge = isDbAl ? `<span class="badge" style="background:rgba(168,85,247,0.18); color:#c084fc; border:1px solid rgba(168,85,247,0.45); font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:4px">🗄️ DB SIEM</span>` : '';
 
         return `
-        <div class="inc-row-container" id="modal-inc-card-${inc.id}">
-            <div class="inc-compact-row" style="border-left-color:${sevColor}" onclick="toggleModalIncidentExpand(${inc.id}, event)">
+        <div class="inc-row-container" id="modal-inc-card-${inc.id}" style="${isDbAl ? 'background:rgba(168,85,247,0.05);' : ''}">
+            <div class="inc-compact-row" style="border-left-color:${rowBorderColor}" onclick="toggleModalIncidentExpand(${inc.id}, event)">
                 <input type="checkbox" class="inc-checkbox" data-inc-id="${inc.id}" title="Select alert for bulk action" ${window._spModalSelectedIds && window._spModalSelectedIds.has(Number(inc.id)) ? 'checked' : ''} onclick="event.stopPropagation(); spToggleModalIncidentSelect(${inc.id}, this, event)">
                 
                 <span class="unread-dot ${isRead ? 'read-placeholder' : ''}" title="${isRead ? 'Read' : 'Unread alert'}"></span>
                 
                 <span class="badge" style="background:${sevBg}; color:${sevFg}; font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px; border:1px solid ${sevColor}40">${sevLabel}</span>
                 <span class="badge" style="background:${stBg}; color:${stFg}; font-size:10px; font-weight:600; padding:2px 6px; border-radius:4px">${st.toUpperCase()}</span>
+                ${dbBadge}
                 ${occBadge}
 
                 <span style="font-size:11px; color:var(--muted); font-family:var(--mono, monospace); flex-shrink:0">#INC-${inc.id}</span>

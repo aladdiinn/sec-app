@@ -1911,7 +1911,27 @@ def init_db(run_heavy_migrations: bool = True):
                         created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
                         completed_at TIMESTAMP WITH TIME ZONE
                     );""",
-                    "CREATE INDEX IF NOT EXISTS idx_uarj_user_created ON user_audit_report_jobs (created_by_user_id, created_at DESC);"
+                    "CREATE INDEX IF NOT EXISTS idx_uarj_user_created ON user_audit_report_jobs (created_by_user_id, created_at DESC);",
+                    """CREATE TABLE IF NOT EXISTS db_audit_sessions (
+                        id SERIAL PRIMARY KEY,
+                        server_id INT NOT NULL,
+                        db_engine VARCHAR(32) NOT NULL DEFAULT 'postgresql',
+                        instance_id VARCHAR(128) DEFAULT '',
+                        port INT,
+                        db_user VARCHAR(128) NOT NULL,
+                        db_name VARCHAR(128) DEFAULT '',
+                        client_ip VARCHAR(64) DEFAULT '',
+                        pid INT,
+                        auth_method VARCHAR(64) DEFAULT '',
+                        login_time TIMESTAMP WITH TIME ZONE NOT NULL,
+                        logout_time TIMESTAMP WITH TIME ZONE,
+                        duration_seconds BIGINT,
+                        status VARCHAR(16) DEFAULT 'active',
+                        raw_excerpt TEXT,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                    );""",
+                    "CREATE INDEX IF NOT EXISTS idx_dbas_server_login ON db_audit_sessions (server_id, login_time DESC);",
+                    "CREATE INDEX IF NOT EXISTS idx_dbas_open_pid ON db_audit_sessions (server_id, instance_id, pid, status);"
                 ]
                 for stmt in audit_stmts:
                     try:
@@ -2077,6 +2097,7 @@ def init_db(run_heavy_migrations: bool = True):
                 ("last_vuln_scan", "TIMESTAMP WITH TIME ZONE"),
                 ("vuln_scan_status", "VARCHAR(255) DEFAULT 'never_scanned'"),
                 ("detected_services", "TEXT DEFAULT '[]'"),
+                ("db_instances", "TEXT DEFAULT '[]'"),
                 ("stopped_services_count", "INT DEFAULT 0"),
                 ("approved_at", "TIMESTAMP WITH TIME ZONE"),
                 ("approved_by", "VARCHAR(128)"),
@@ -2808,6 +2829,81 @@ _COMMAND_TRACKING_AUDIT_KEYS = frozenset({
 })
 _COMMAND_TRACKING_AUDIT_ALERT_TYPES = frozenset(f"AUDIT_{k.upper()}" for k in _COMMAND_TRACKING_AUDIT_KEYS)
 
+_SANITIZE_FLAG_RE = re.compile(
+    r'(--(?:password|passwd|secret|token|api[-_]?key|auth)\s*[=\s]\s*)([^\s\'"]+)',
+    re.IGNORECASE,
+)
+_SANITIZE_KV_RE = re.compile(
+    r'((?:entered[_-]?mob[_-]?otp|otp|password|passwd|pass|secret|api_?key|access_?key|secret_?key|aws_secret_access_key|pgpassword|mysql_pwd|redis_password|mongo_initdb_root_password|token|jsessionid|session(?:_id)?|auth|authorization|(?:(?<![A-Za-z0-9_])pwd(?=\s*=\s*(?!/[^\s]*))))\s*=\s*)([^&\s\'"#,;]+)',
+    re.IGNORECASE,
+)
+_SANITIZE_AUTH_HDR_RE = re.compile(
+    r'(authorization\s*:\s*(?:bearer|basic|token)\s+)([A-Za-z0-9._+/=-]+)',
+    re.IGNORECASE,
+)
+_SANITIZE_BEARER_RE = re.compile(
+    r'(\bBearer\s+)([A-Za-z0-9._-]{16,})',
+    re.IGNORECASE,
+)
+_SANITIZE_DSN_RE = re.compile(
+    r'((?:postgres(?:ql)?|mongodb(?:\+srv)?|mysql|redis|rediss|amqp)://[^/\s:@]+:)([^@\s]+)(@)',
+    re.IGNORECASE,
+)
+_SANITIZE_SQL_PW_RE = re.compile(
+    r'(\bWITH\s+(?:(?:ENCRYPTED|UNENCRYPTED)\s+)?PASSWORD\s+\')([^\']*)(\')',
+    re.IGNORECASE,
+)
+_SANITIZE_MYSQL_PW_RE = re.compile(
+    r'(\bIDENTIFIED\s+BY\s+[\'"])([^\'"]+)([\'"])',
+    re.IGNORECASE,
+)
+_SANITIZE_PG_DETAIL_KEY_RE = re.compile(
+    r'(\bDETAIL:\s*Key\s*\([^)]*\)\s*=\s*\()([^)]*)(\))',
+    re.IGNORECASE,
+)
+_SANITIZE_PG_PARAM_RE = re.compile(
+    r'(\$\d+\s*=\s*\')([^\']*)(\')',
+)
+
+
+def sanitize_sensitive_text(text) -> str:
+    """Scrub passwords, tokens, OTP params, DSN credentials, and DB literals in text."""
+    if text is None:
+        return ""
+    s = str(text)
+    if not s:
+        return ""
+    s = _SANITIZE_DSN_RE.sub(r'\g<1>******\g<3>', s)
+    s = _SANITIZE_AUTH_HDR_RE.sub(r'\g<1>******', s)
+    s = _SANITIZE_BEARER_RE.sub(r'\g<1>******', s)
+    s = _SANITIZE_SQL_PW_RE.sub(r'\g<1>******\g<3>', s)
+    s = _SANITIZE_MYSQL_PW_RE.sub(r'\g<1>******\g<3>', s)
+    s = _SANITIZE_PG_DETAIL_KEY_RE.sub(r'\g<1>******\g<3>', s)
+    s = _SANITIZE_PG_PARAM_RE.sub(r'\g<1>******\g<3>', s)
+    s = _SANITIZE_FLAG_RE.sub(r'\g<1>******', s)
+    s = _SANITIZE_KV_RE.sub(r'\g<1>******', s)
+    return s
+
+
+def should_downgrade_session_or_temp(alert_type, title="", message="") -> bool:
+    """
+    Return True when legacy OS session/temp alerts should be downgraded to warning
+    and suppress immediate emails, while protecting command audit keys and DB alerts
+    (e.g. PG_COPY_PROGRAM using /tmp or PG_CONFIG_TAMPER changing session settings).
+    """
+    at_up = str(alert_type or "").upper()
+    is_db_security = (at_up.startswith("PG_") or at_up.startswith("DB_")) and at_up not in ("PG_SESSION", "DB_SESSION", "DB_AUDIT_SESSION")
+    if is_db_security:
+        return False
+    is_cmd_audit_type = at_up in _COMMAND_TRACKING_AUDIT_ALERT_TYPES
+    t_low = str(title or "").lower()
+    m_low = str(message or "").lower()
+    return (
+        "session" in str(alert_type or "").lower()
+        or "session" in t_low
+        or (not is_cmd_audit_type and any(tp in m_low for tp in ["/tmp", "/temp", "\\tmp", "\\temp", " utmp", "/utmp", "/wtmp", "/btmp", "session"]))
+    )
+
 _CORRELATION_WINDOW_SEC = 20.0
 _CORRELATION_SHADOW_CACHE = {"val": None, "ts": 0.0}
 
@@ -3321,12 +3417,7 @@ def log_alert(
         if any(ag in m_low for ag in ["node_push_agent", "securepulse", "bsmart-agent", "bsmart_agent", "agent-2.1"]):
             return
 
-    is_cmd_audit_type = at_up in _COMMAND_TRACKING_AUDIT_ALERT_TYPES
-    is_session_or_temp = (
-        "session" in (alert_type or "").lower() or 
-        "session" in (title or "").lower() or 
-        (not is_cmd_audit_type and any(tp in (message or "").lower() for tp in ["/tmp", "/temp", "\\tmp", "\\temp", " utmp", "/utmp", "/wtmp", "/btmp", "session"]))
-    )
+    is_session_or_temp = should_downgrade_session_or_temp(alert_type, title, message)
     if is_session_or_temp:
         severity = "warning"
 
@@ -3474,6 +3565,20 @@ def log_alert(
                         _inst = _mi.group(1).strip() if _mi else ""
                     if _inst:
                         dedup_sub = re.sub(r'[^a-z0-9]+', '_', _inst.lower()).strip('_')[:48]
+                elif at_norm_up.startswith(("PG_", "DB_")):
+                    _db_parts = []
+                    if ev_dict.get("instance_id"):
+                        _db_parts.append(str(ev_dict["instance_id"]))
+                    elif ev_dict.get("port"):
+                        _db_parts.append(f"port_{ev_dict['port']}")
+                    if ev_dict.get("sub_key"):
+                        _db_parts.append(str(ev_dict["sub_key"]))
+                    elif ev_dict.get("db_user") and at_norm_up in (
+                        "PG_AUTH_FAILURE", "PG_BRUTE_FORCE", "PG_BRUTE_FORCE_SUCCESS", "PG_PRIVILEGE_CHANGE"
+                    ):
+                        _db_parts.append(str(ev_dict["db_user"]))
+                    if _db_parts:
+                        dedup_sub = re.sub(r'[^a-z0-9]+', '_', "_".join(_db_parts).lower()).strip('_')[:48]
                 canonical_dedup_key = f"{valid_server_id}:{alert_type}:{dedup_sub}" if dedup_sub else f"{valid_server_id}:{alert_type}"
 
                 # ── Correlation & Merge Evaluation (only for participating correlation roles) ──
@@ -3698,8 +3803,12 @@ def log_alert(
                 
             # Trigger emails for Critical severity, or specific high-interest security alerts (Audit, FIM, Commands)
             # Only Critical alerts trigger immediate email notifications; warnings & info stay in dashboard/asset card
-            # Explicit policy: Session alerts and any /temp/ or /tmp/ operations are strictly WARNING only and NEVER send emails
-            if "session" in alert_type.lower() or "session" in final_title.lower() or (at_up not in _COMMAND_TRACKING_AUDIT_ALERT_TYPES and any(tp in (message or "").lower() for tp in ["/tmp", "/temp", "\tmp", "\temp", "tmp", "temp"])):
+            # Explicit policy: Session alerts and any /temp/ or /tmp/ operations stay WARNING only and NEVER send emails (except DB/command critical alerts)
+            if should_downgrade_session_or_temp(alert_type, final_title, message) or (
+                not ((at_up.startswith("PG_") or at_up.startswith("DB_")) and at_up not in ("PG_SESSION", "DB_SESSION", "DB_AUDIT_SESSION"))
+                and at_up not in _COMMAND_TRACKING_AUDIT_ALERT_TYPES
+                and any(tp in (message or "").lower() for tp in ["tmp", "temp"])
+            ):
                 email_enabled = False
 
             if email_enabled and valid_server_id and is_server_in_maintenance(server_id=valid_server_id):
@@ -4125,6 +4234,8 @@ def save_agent_data(server_id: int, data: dict):
                 if isinstance(last_cmd, dict):
                     last_sudo_val = f"{last_cmd.get('user', 'ubuntu')}: {last_cmd.get('cmd', last_cmd.get('command', ''))}"
                     last_sudo_ago_val = last_cmd.get("ago", "just now")
+            if last_sudo_val:
+                last_sudo_val = sanitize_sensitive_text(last_sudo_val)
 
             # Update server resource metrics
             cpu_raw = data.get("cpu_percent")
@@ -4228,7 +4339,7 @@ def save_agent_data(server_id: int, data: dict):
 
             for cmd_obj in commands:
                 username = cmd_obj.get("user", cmd_obj.get("username", "root"))
-                cmd_str = cmd_obj.get("command", cmd_obj.get("cmd", ""))
+                cmd_str = sanitize_sensitive_text(cmd_obj.get("command", cmd_obj.get("cmd", "")))
                 is_sudo = cmd_obj.get("is_sudo", True if "sudo" in cmd_str.lower() or "sudo_cmds" in data else False)
 
                 if not cmd_str:
@@ -4522,7 +4633,12 @@ def get_servers(project_id=None):
                            COUNT(*) AS total_any,
                            SUM(CASE WHEN status NOT IN ('closed', 'resolved') THEN 1 ELSE 0 END) AS open_cnt,
                            SUM(CASE WHEN status NOT IN ('closed', 'resolved') AND LOWER(COALESCE(severity,'')) = 'critical' THEN 1 ELSE 0 END) AS crit_cnt,
-                           SUM(CASE WHEN status NOT IN ('closed', 'resolved') AND LOWER(COALESCE(severity,'')) IN ('warning', 'high', 'medium') THEN 1 ELSE 0 END) AS warn_cnt
+                           SUM(CASE WHEN status NOT IN ('closed', 'resolved') AND LOWER(COALESCE(severity,'')) IN ('warning', 'high', 'medium') THEN 1 ELSE 0 END) AS warn_cnt,
+                           SUM(CASE WHEN status NOT IN ('closed', 'resolved') AND (
+                               UPPER(COALESCE(dedup_key,'')) LIKE '%:PG_%'
+                               OR UPPER(COALESCE(dedup_key,'')) LIKE '%:DB_%'
+                               OR LOWER(COALESCE(title,'')) LIKE '%postgresql%'
+                           ) THEN 1 ELSE 0 END) AS db_open_cnt
                     FROM incidents
                     WHERE server_id IS NOT NULL
                     GROUP BY server_id;
@@ -4535,6 +4651,7 @@ def get_servers(project_id=None):
                             "open_cnt": int((ir.get("open_cnt") if isinstance(ir, dict) else ir[2]) or 0),
                             "crit_cnt": int((ir.get("crit_cnt") if isinstance(ir, dict) else ir[3]) or 0),
                             "warn_cnt": int((ir.get("warn_cnt") if isinstance(ir, dict) else ir[4]) or 0),
+                            "db_open_cnt": int((ir.get("db_open_cnt") if isinstance(ir, dict) else ir[5]) or 0),
                         }
             except Exception:
                 try:
@@ -4548,7 +4665,8 @@ def get_servers(project_id=None):
                     SELECT server_id,
                            COUNT(*) AS open_cnt,
                            SUM(CASE WHEN LOWER(COALESCE(severity,'')) = 'critical' THEN 1 ELSE 0 END) AS crit_cnt,
-                           SUM(CASE WHEN LOWER(COALESCE(severity,'')) IN ('warning', 'high', 'medium') THEN 1 ELSE 0 END) AS warn_cnt
+                           SUM(CASE WHEN LOWER(COALESCE(severity,'')) IN ('warning', 'high', 'medium') THEN 1 ELSE 0 END) AS warn_cnt,
+                           SUM(CASE WHEN UPPER(COALESCE(alert_type,'')) LIKE 'PG_%' OR UPPER(COALESCE(alert_type,'')) LIKE 'DB_%' THEN 1 ELSE 0 END) AS db_open_cnt
                     FROM alerts
                     WHERE server_id IS NOT NULL
                       AND is_resolved IS NOT TRUE
@@ -4562,6 +4680,7 @@ def get_servers(project_id=None):
                             "open_cnt": int((ar.get("open_cnt") if isinstance(ar, dict) else ar[1]) or 0),
                             "crit_cnt": int((ar.get("crit_cnt") if isinstance(ar, dict) else ar[2]) or 0),
                             "warn_cnt": int((ar.get("warn_cnt") if isinstance(ar, dict) else ar[3]) or 0),
+                            "db_open_cnt": int((ar.get("db_open_cnt") if isinstance(ar, dict) else ar[4]) or 0),
                         }
             except Exception:
                 try:
@@ -4630,10 +4749,12 @@ def get_servers(project_id=None):
                     alert_cnt = sum(inc_by_sid.get(k, {}).get("open_cnt", 0) for k in all_ids)
                     crit_cnt = sum(inc_by_sid.get(k, {}).get("crit_cnt", 0) for k in all_ids)
                     warn_cnt = sum(inc_by_sid.get(k, {}).get("warn_cnt", 0) for k in all_ids)
+                    db_alert_cnt = sum(inc_by_sid.get(k, {}).get("db_open_cnt", 0) for k in all_ids)
                 else:
                     alert_cnt = sum(al_by_sid.get(k, {}).get("open_cnt", 0) for k in all_ids)
                     crit_cnt = sum(al_by_sid.get(k, {}).get("crit_cnt", 0) for k in all_ids)
                     warn_cnt = sum(al_by_sid.get(k, {}).get("warn_cnt", 0) for k in all_ids)
+                    db_alert_cnt = sum(al_by_sid.get(k, {}).get("db_open_cnt", 0) for k in all_ids)
 
                 comp_seen = set()
                 comps_out = []
@@ -4646,10 +4767,13 @@ def get_servers(project_id=None):
                 d['alert_count'] = alert_cnt
                 d['critical_alert_count'] = crit_cnt
                 d['trouble_alert_count'] = warn_cnt
+                d['db_alert_count'] = db_alert_cnt
                 d['computed_severity'] = comp_sev
                 d['app_components'] = comps_out if comps_out else None
                 d['project_name'] = d.get('project_name') or 'Unassigned'
                 d['severity'] = comp_sev
+                d['db_instances_list'] = _parse_db_instances_json(d.get('db_instances'))
+                d['db_instances_count'] = len(d['db_instances_list'])
                 # Strict security: A record with no approved_by must never display as UP/approved
                 if not d.get('approved_by'):
                     if d.get('status') == 'online':
@@ -4661,6 +4785,19 @@ def get_servers(project_id=None):
         return []
     finally:
         conn.close()
+
+
+def _parse_db_instances_json(raw_val):
+    """Safely parse servers.db_instances JSON text or list into a normalized list."""
+    if not raw_val:
+        return []
+    if isinstance(raw_val, list):
+        return raw_val
+    try:
+        parsed = json.loads(raw_val)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
 
 
 def get_server_by_id(server_id: int):
@@ -4688,6 +4825,7 @@ def get_server_by_id(server_id: int):
             s["name"] = s.get("name") or s.get("hostname")
             s["ip"] = s.get("ip") or s.get("ip_address")
             s["api_token"] = s.get("api_token") or s.get("agent_token") or "sp-token-12345"
+            s["db_instances_list"] = _parse_db_instances_json(s.get("db_instances"))
             return s
     except Exception as e:
         logger.error(f"Error in get_server_by_id: {e}")
@@ -4787,7 +4925,8 @@ def get_server_details(server_id: int):
         "logs": logs,
         "configs": configs,
         "ports": ports,
-        "processes": processes
+        "processes": processes,
+        "db_instances": srv.get("db_instances_list", []),
     }
 
 def get_server_by_ip(ip: str):
@@ -10287,11 +10426,11 @@ def push_log_entries(config_id=None, server_id=None, lines=None):
                 for line in lines:
                     # Support both plain strings and structured dicts from the agent
                     if isinstance(line, dict) and 'line' in line:
-                        line_str = str(line['line']).strip()
+                        line_str = sanitize_sensitive_text(str(line['line']).strip())
                         raw_source = line.get('source') or (f"app-agent/{config_id}" if config_id else f"node-agent/{server_id or 0}")
                         raw_log_type = line.get('log_type') or None
                     else:
-                        line_str = str(line).strip()
+                        line_str = sanitize_sensitive_text(str(line).strip())
                         raw_source = f"app-agent/{config_id}" if config_id else f"node-agent/{server_id or 0}"
                         raw_log_type = None
                     if not line_str: continue
@@ -12949,6 +13088,355 @@ def save_detected_services(server_id: int, services_list: list, event_ts: float 
     finally:
         conn.close()
 
+
+def sanitize_db_instances(instances):
+    """Normalize and scrub universal read-only DB instance discovery payloads."""
+    if not isinstance(instances, list):
+        return []
+    cleaned = []
+    for raw in instances[:64]:
+        if not isinstance(raw, dict):
+            continue
+        engine = str(raw.get("db_engine") or "unknown").strip().lower()[:32]
+        inst_id = str(raw.get("instance_id") or "").strip()[:128]
+        if not inst_id:
+            continue
+        port_val = raw.get("port")
+        try:
+            port_val = int(port_val) if port_val is not None and str(port_val).strip() != "" else None
+        except (ValueError, TypeError):
+            port_val = None
+        pid_val = raw.get("pid")
+        try:
+            pid_val = int(pid_val) if pid_val is not None and str(pid_val).strip() != "" else None
+        except (ValueError, TypeError):
+            pid_val = None
+        last_seen = raw.get("last_seen_epoch")
+        try:
+            last_seen = float(last_seen) if last_seen is not None else None
+        except (ValueError, TypeError):
+            last_seen = None
+
+        hba_risks = []
+        if isinstance(raw.get("hba_risks"), list):
+            for r in raw["hba_risks"][:16]:
+                if isinstance(r, str) and r.strip():
+                    hba_risks.append(r.strip()[:64])
+
+        issues = []
+        if isinstance(raw.get("readiness_issues"), list):
+            for iss in raw["readiness_issues"][:16]:
+                if isinstance(iss, str) and iss.strip():
+                    issues.append(sanitize_sensitive_text(iss.strip())[:128])
+
+        cleaned.append({
+            "db_engine": engine,
+            "instance_id": inst_id,
+            "version": str(raw.get("version") or "")[:64],
+            "port": port_val,
+            "pid": pid_val,
+            "user": str(raw.get("user") or "")[:64],
+            "data_dir": sanitize_sensitive_text(str(raw.get("data_dir") or ""))[:255],
+            "config_file": sanitize_sensitive_text(str(raw.get("config_file") or ""))[:255],
+            "log_destination": str(raw.get("log_destination") or "")[:64],
+            "log_collector": str(raw.get("log_collector") or "")[:32],
+            "log_directory": sanitize_sensitive_text(str(raw.get("log_directory") or ""))[:255],
+            "active_log_file": sanitize_sensitive_text(str(raw.get("active_log_file") or ""))[:255],
+            "log_statement": str(raw.get("log_statement") or "")[:32],
+            "log_connections": str(raw.get("log_connections") or "")[:16],
+            "log_disconnections": str(raw.get("log_disconnections") or "")[:16],
+            "log_min_duration_statement": str(raw.get("log_min_duration_statement") or "")[:32],
+            "listen_addresses": str(raw.get("listen_addresses") or "")[:128],
+            "ssl": str(raw.get("ssl") or "")[:16],
+            "password_encryption": str(raw.get("password_encryption") or "")[:32],
+            "hba_risks": hba_risks,
+            "audit_ready": bool(raw.get("audit_ready", False)),
+            "readiness_issues": issues,
+            "parser_status": str(raw.get("parser_status") or "unknown")[:32],
+            "read_only": True,
+            "last_seen_epoch": last_seen,
+        })
+    return cleaned
+
+
+def save_db_instances(server_id: int, instances):
+    """Persist normalized read-only DB instance discovery inventory for a server."""
+    if not server_id:
+        return False
+    cleaned = sanitize_db_instances(instances)
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE servers
+                SET db_instances = %s
+                WHERE id = %s;
+            """, (json.dumps(cleaned), server_id))
+            conn.commit()
+            return True
+    except Exception as e:
+        logger.error(f"Error in save_db_instances: {e}")
+        return False
+    finally:
+        conn.close()
+
+
+def get_db_instances(server_id: int):
+    """Fetch persisted DB instance discovery inventory for a server."""
+    if not server_id:
+        return []
+    conn = get_db_connection()
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT db_instances FROM servers WHERE id = %s;", (server_id,))
+            row = cur.fetchone()
+            if not row:
+                return []
+            raw_val = row["db_instances"] if isinstance(row, dict) else row[0]
+            return _parse_db_instances_json(raw_val)
+    except Exception as e:
+        logger.error(f"Error in get_db_instances: {e}")
+        return []
+    finally:
+        conn.close()
+
+
+_PG_AUTHZ_SESS_RE = re.compile(
+    r'connection authorized:\s*user=([^\s,]+)(?:\s+database=([^\s,]+))?'
+    r'(?:.*?\b(?:method|auth)=([^\s,;]+))?',
+    re.IGNORECASE,
+)
+_PG_DISCONN_SESS_RE = re.compile(
+    r'disconnection:\s*session time:\s*(\d+):(\d+):(\d+(?:\.\d+)?)\s+'
+    r'user=([^\s,]+)(?:\s+database=([^\s,]+))?(?:\s+host=([^\s,]+))?',
+    re.IGNORECASE,
+)
+_DB_HOST_IP_EXTRACT_RE = re.compile(r'\b(?:host|remote|client)[=:\s]+(\[?[^\s,\]]+\]?)', re.IGNORECASE)
+
+
+def _parse_db_session_event(dbev: dict) -> Optional[dict]:
+    """Parse normalized PG_CONNECTION (or multi-engine connect/disconnect) into Group C session dict."""
+    if not isinstance(dbev, dict):
+        return None
+    excerpt = str(dbev.get("excerpt") or "")
+    if not excerpt:
+        return None
+    engine = str(dbev.get("db_engine") or "postgresql").strip().lower()[:32]
+    inst_id = str(dbev.get("instance_id") or "")[:128]
+    try:
+        port_val = int(dbev["port"]) if dbev.get("port") is not None else None
+    except (ValueError, TypeError):
+        port_val = None
+    try:
+        pid_val = int(dbev["pid"]) if dbev.get("pid") is not None else None
+    except (ValueError, TypeError):
+        pid_val = None
+
+    ts_raw = str(dbev.get("timestamp") or "").strip()
+    ev_dt = _parse_db_dt(ts_raw) or datetime.now(timezone.utc)
+    if ts_raw and " " in ts_raw:
+        # Handle e.g. "2026-12-17 13:05:10 IST" (strip tz abbreviation if ISO parse skipped it)
+        parsed_part = _parse_db_dt(" ".join(ts_raw.split()[:2]))
+        if parsed_part:
+            ev_dt = parsed_part
+
+    client_ip = ""
+    hm = _DB_HOST_IP_EXTRACT_RE.search(excerpt)
+    if hm:
+        client_ip = hm.group(1).strip("[]")[:64]
+
+    m_auth = _PG_AUTHZ_SESS_RE.search(excerpt)
+    if m_auth:
+        db_user = m_auth.group(1).strip()[:128]
+        if db_user in ("socadmin", "bsmart_soc"):
+            return None
+        return {
+            "action": "open",
+            "db_engine": engine,
+            "instance_id": inst_id,
+            "port": port_val,
+            "pid": pid_val,
+            "db_user": db_user,
+            "db_name": (m_auth.group(2) or "").strip()[:128],
+            "client_ip": client_ip,
+            "auth_method": (m_auth.group(3) or "pg_hba").strip()[:64],
+            "event_dt": ev_dt,
+            "duration_seconds": None,
+            "raw_excerpt": sanitize_sensitive_text(excerpt)[:300],
+        }
+
+    m_disc = _PG_DISCONN_SESS_RE.search(excerpt)
+    if m_disc:
+        db_user = m_disc.group(4).strip()[:128]
+        if db_user in ("socadmin", "bsmart_soc"):
+            return None
+        try:
+            dur_s = int(int(m_disc.group(1)) * 3600 + int(m_disc.group(2)) * 60 + float(m_disc.group(3)))
+        except Exception:
+            dur_s = 0
+        disc_host = (m_disc.group(6) or client_ip or "").strip("[]")[:64]
+        return {
+            "action": "close",
+            "db_engine": engine,
+            "instance_id": inst_id,
+            "port": port_val,
+            "pid": pid_val,
+            "db_user": db_user,
+            "db_name": (m_disc.group(5) or "").strip()[:128],
+            "client_ip": disc_host,
+            "auth_method": "pg_hba",
+            "event_dt": ev_dt,
+            "duration_seconds": max(0, dur_s),
+            "raw_excerpt": sanitize_sensitive_text(excerpt)[:300],
+        }
+    return None
+
+
+def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=None) -> int:
+    """Persist Group C DB connection/disconnection sessions strictly isolated from Linux OS User Audit."""
+    if not server_id or not isinstance(db_logs, list) or not db_logs:
+        return 0
+    parsed_events = []
+    for dbev in db_logs[:150]:
+        pe = _parse_db_session_event(dbev)
+        if pe:
+            # Adjust naive DB server local log timestamp to UTC if tz_offset_seconds supplied
+            if tz_offset_seconds is not None and isinstance(dbev.get("timestamp"), str) and "+" not in dbev["timestamp"] and "Z" not in dbev["timestamp"]:
+                try:
+                    pe["event_dt"] = pe["event_dt"] - timedelta(seconds=int(tz_offset_seconds))
+                except Exception:
+                    pass
+            parsed_events.append(pe)
+    if not parsed_events:
+        return 0
+
+    conn = get_db_connection()
+    if not conn:
+        return 0
+    written = 0
+    try:
+        with conn.cursor() as cur:
+            is_sq = _is_sqlite_cursor(cur)
+            for ev in parsed_events:
+                ev_ts = _db_ts_param(ev["event_dt"], is_sq)
+                if ev["action"] == "open":
+                    cur.execute(
+                        """SELECT id FROM db_audit_sessions
+                           WHERE server_id = %s AND instance_id = %s AND db_user = %s
+                             AND COALESCE(pid, -1) = COALESCE(%s, -1)
+                             AND login_time = %s
+                           LIMIT 1;""",
+                        (server_id, ev["instance_id"], ev["db_user"], ev["pid"], ev_ts),
+                    )
+                    if cur.fetchone():
+                        continue
+                    cur.execute(
+                        """INSERT INTO db_audit_sessions (
+                               server_id, db_engine, instance_id, port, db_user, db_name,
+                               client_ip, pid, auth_method, login_time, status, raw_excerpt
+                           ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', %s);""",
+                        (
+                            server_id, ev["db_engine"], ev["instance_id"], ev["port"],
+                            ev["db_user"], ev["db_name"], ev["client_ip"], ev["pid"],
+                            ev["auth_method"], ev_ts, ev["raw_excerpt"],
+                        ),
+                    )
+                    written += 1
+                else:
+                    # Match active open session by pid or (instance_id, db_user, db_name)
+                    open_row = None
+                    if ev["pid"] is not None:
+                        cur.execute(
+                            """SELECT id, login_time FROM db_audit_sessions
+                               WHERE server_id = %s AND instance_id = %s AND pid = %s AND status = 'active'
+                               ORDER BY id DESC LIMIT 1;""",
+                            (server_id, ev["instance_id"], ev["pid"]),
+                        )
+                        open_row = cur.fetchone()
+                    if not open_row:
+                        cur.execute(
+                            """SELECT id, login_time FROM db_audit_sessions
+                               WHERE server_id = %s AND instance_id = %s AND db_user = %s AND status = 'active'
+                               ORDER BY id DESC LIMIT 1;""",
+                            (server_id, ev["instance_id"], ev["db_user"]),
+                        )
+                        open_row = cur.fetchone()
+
+                    if open_row:
+                        rid = open_row["id"] if isinstance(open_row, dict) else open_row[0]
+                        dur = ev["duration_seconds"]
+                        if dur is None:
+                            lt = _parse_db_dt(open_row.get("login_time") if isinstance(open_row, dict) else open_row[1])
+                            dur = max(0, int((ev["event_dt"] - lt).total_seconds())) if lt else 0
+                        cur.execute(
+                            """UPDATE db_audit_sessions
+                               SET logout_time = %s, duration_seconds = %s, status = 'closed'
+                               WHERE id = %s;""",
+                            (ev_ts, dur, rid),
+                        )
+                        written += 1
+                    else:
+                        est_login = ev["event_dt"] - timedelta(seconds=int(ev["duration_seconds"] or 0))
+                        cur.execute(
+                            """INSERT INTO db_audit_sessions (
+                                   server_id, db_engine, instance_id, port, db_user, db_name,
+                                   client_ip, pid, auth_method, login_time, logout_time,
+                                   duration_seconds, status, raw_excerpt
+                               ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'closed', %s);""",
+                            (
+                                server_id, ev["db_engine"], ev["instance_id"], ev["port"],
+                                ev["db_user"], ev["db_name"], ev["client_ip"], ev["pid"],
+                                ev["auth_method"], _db_ts_param(est_login, is_sq), ev_ts,
+                                ev["duration_seconds"], ev["raw_excerpt"],
+                            ),
+                        )
+                        written += 1
+            conn.commit()
+        return written
+    except Exception as e:
+        logger.debug(f"record_db_audit_sessions error: {e}")
+        return 0
+    finally:
+        conn.close()
+
+
+def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
+    """Return Group C DB connection/session audit trail isolated from OS User Audit."""
+    if not server_id:
+        return []
+    conn = get_db_connection()
+    if not conn:
+        return []
+    try:
+        safe_limit = max(1, min(int(limit or 100), 500))
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT id, server_id, db_engine, instance_id, port, db_user, db_name,
+                          client_ip, pid, auth_method, login_time, logout_time,
+                          duration_seconds, status, raw_excerpt
+                   FROM db_audit_sessions
+                   WHERE server_id = %s
+                   ORDER BY login_time DESC, id DESC
+                   LIMIT %s;""",
+                (server_id, safe_limit),
+            )
+            rows = cur.fetchall() or []
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["duration_human"] = _format_duration_human(d.get("duration_seconds"))
+                out.append(d)
+            return out
+    except Exception as e:
+        logger.debug(f"get_db_audit_sessions error: {e}")
+        return []
+    finally:
+        conn.close()
+
 def create_agent_task(server_id: int, action: str, service_id: str, managed_by: str = 'systemd',
                       unit_name: str = None, container_id: str = None, restart_cmd: str = None,
                       run_user: str = None, reason: str = None, created_by: str = 'admin'):
@@ -13657,6 +14145,7 @@ _VACUUM_SAFE_TABLES = frozenset({
     "commands",
     "login_history",
     "user_audit_sessions",
+    "db_audit_sessions",
     "email_log",
     "ai_log",
     "ai_analysis_cache",

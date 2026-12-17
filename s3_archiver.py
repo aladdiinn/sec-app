@@ -162,6 +162,17 @@ def ensure_bucket_exists(s3_client):
         else:
             logger.debug(f"Bucket check note for {S3_BUCKET_NAME} (proceeding): {e}")
 
+def _sanitize_s3_message(msg: str) -> str:
+    """Scrub plaintext credentials/tokens before archiving logs to S3."""
+    if not msg:
+        return ""
+    try:
+        import database as _db
+        return _db.sanitize_sensitive_text(msg)
+    except Exception:
+        return str(msg)
+
+
 def enqueue_direct_log_to_s3(server_id=None, log_type="system", source="unknown", message="", server_ip=None, hostname=None):
     """
     Buffers asset-level logs from Log Monitor in-memory to stream DIRECTLY to S3,
@@ -178,8 +189,8 @@ def enqueue_direct_log_to_s3(server_id=None, log_type="system", source="unknown"
     entry = {
         "server_id": server_id,
         "log_type": log_type or "system",
-        "source": source or "unknown",
-        "message": message,
+        "source": _sanitize_s3_message(source or "unknown"),
+        "message": _sanitize_s3_message(message),
         "created_at": now_iso,
         "server_ip": server_ip,
         "hostname": hostname
@@ -436,12 +447,15 @@ def archive_logs_to_s3(db_conn, max_rows_per_batch=10000, max_batches=20):
                     log_ids_to_delete = []
                     for row in logs:
                         if isinstance(row, dict):
-                            log_dicts.append(dict(row))
+                            item_d = dict(row)
+                            item_d["message"] = _sanitize_s3_message(item_d.get("message") or "")
+                            item_d["source"] = _sanitize_s3_message(item_d.get("source") or "")
+                            log_dicts.append(item_d)
                             log_ids_to_delete.append(row["id"])
                         else:
                             log_dicts.append({
-                                "id": row[0], "log_type": row[1], "source": row[2],
-                                "message": row[3], "created_at": str(row[4])
+                                "id": row[0], "log_type": row[1], "source": _sanitize_s3_message(row[2] or ""),
+                                "message": _sanitize_s3_message(row[3] or ""), "created_at": str(row[4])
                             })
                             log_ids_to_delete.append(row[0])
 

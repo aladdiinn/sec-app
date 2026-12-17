@@ -751,16 +751,22 @@
             : `<input type="checkbox" class="inc-checkbox" data-id="${inc.id}" data-idx="${idx}" ${isSelected ? 'checked' : ''} onclick="handleCheckboxClick(event, ${inc.id}, ${idx})">`;
         const assetIcon = isWeb ? '🌐' : '🖥️';
         const idTag = isWeb ? `#WEB-${inc.id}` : `#INC-${inc.id}`;
+        const isDbAl = typeof spIsDbAlert === 'function' && spIsDbAlert(inc, ev);
+        const rowBorderColor = isDbAl ? '#a855f7' : sevColor;
+        const dbBadge = isDbAl
+            ? `<span class="badge" style="background:rgba(168,85,247,0.18); color:#c084fc; border:1px solid rgba(168,85,247,0.45); font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:4px">🗄️ DB SIEM</span>`
+            : '';
 
         return `
-        <div class="inc-row-container ${isSelected ? 'selected' : ''}" id="inc-card-${domKey}">
-            <div class="inc-compact-row" style="border-left-color:${sevColor}" onclick="onIncidentRowClick(event, '${domKey}')">
+        <div class="inc-row-container ${isSelected ? 'selected' : ''}" id="inc-card-${domKey}" style="${isDbAl ? 'background:rgba(168,85,247,0.05);' : ''}">
+            <div class="inc-compact-row" style="border-left-color:${rowBorderColor}" onclick="onIncidentRowClick(event, '${domKey}')">
                 ${checkboxHtml}
                 
                 <span class="unread-dot ${isRead ? 'read-placeholder' : ''}" title="${isRead ? 'Read' : 'Unread alert'}"></span>
                 
                 <span class="badge" style="background:${sevBg}; color:${sevFg}; font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px; border:1px solid ${sevColor}40">${sevLabel}</span>
                 <span class="badge" style="background:${stBg}; color:${stFg}; font-size:10px; font-weight:600; padding:2px 6px; border-radius:4px">${st.toUpperCase()}</span>
+                ${dbBadge}
                 ${occBadge}
 
                 <span style="font-size:11px; color:var(--text3); font-family:var(--mono); flex-shrink:0">${idTag}</span>
