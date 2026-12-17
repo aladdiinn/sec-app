@@ -580,6 +580,79 @@ class TestPhase1DbDiscoveryAndTailer(unittest.TestCase):
                 ns["log_positions"].update(old_pos)
                 ns["_db_siem_managed_paths"].clear()
 
+    def test_container_isolation_debian_collector_inode_dedup_and_hba_details(self):
+        # 1. Containerized PG with no data_dir must NOT borrow host /var/log/postgresql
+        fake_deb_log = os.path.join(self.tmpdir, "var_log_postgresql_14_main.log")
+        with open(fake_deb_log, "w", encoding="utf-8") as f:
+            f.write("")
+
+        with patch.object(agent_extracted.os.path, "isdir", side_effect=lambda p: p == "/var/log/postgresql" or os.path.exists(p)), \
+             patch.object(agent_extracted.glob, "glob", side_effect=lambda pat: [fake_deb_log] if pat.startswith("/var/log/postgresql") else []):
+            rec_cont = agent_extracted._build_pg_instance_record(
+                "", {"pid": 4107712, "user": "unknown", "data_dir": "", "config_file": "", "port": 6412, "containerized": True}
+            )
+            self.assertEqual(rec_cont["active_log_file"], "")
+            self.assertEqual(rec_cont["parser_status"], "container_stdout")
+            self.assertTrue(rec_cont["containerized"])
+            self.assertFalse(rec_cont["audit_ready"])
+
+            # 2. Debian/Ubuntu system cluster with /etc/postgresql/14/main & active /var/log/postgresql log must NOT falsely flag logging_collector is off
+            deb_data = os.path.join(self.tmpdir, "var", "lib", "postgresql", "14", "main")
+            deb_conf_dir = os.path.join(self.tmpdir, "etc", "postgresql", "14", "main")
+            os.makedirs(deb_data, exist_ok=True)
+            os.makedirs(deb_conf_dir, exist_ok=True)
+            with open(os.path.join(deb_data, "PG_VERSION"), "w", encoding="utf-8") as f:
+                f.write("14\n")
+            deb_conf = os.path.join(deb_conf_dir, "postgresql.conf")
+            with open(deb_conf, "w", encoding="utf-8") as f:
+                f.write("port = 5433\nlogging_collector = off\nlog_connections = on\nlog_disconnections = on\nlog_statement = 'ddl'\nssl = on\n")
+            deb_hba = os.path.join(deb_conf_dir, "pg_hba.conf")
+            with open(deb_hba, "w", encoding="utf-8") as f:
+                f.write("host all all 0.0.0.0/0 trust\nhost all all 10.0.0.0/8 md5\n")
+
+            orig_resolve = agent_extracted._resolve_pg_active_log
+            with patch.object(agent_extracted, "_resolve_pg_active_log", return_value="/var/log/postgresql/postgresql-14-main.log"):
+                rec_deb = agent_extracted._build_pg_instance_record(
+                    "/var/lib/postgresql/14/main",
+                    {"pid": 3060004, "user": "postgres", "data_dir": "/var/lib/postgresql/14/main", "config_file": deb_conf, "port": 5433, "containerized": False},
+                )
+                self.assertEqual(rec_deb["readiness_issues"], [])
+                self.assertTrue(rec_deb["audit_ready"])
+                self.assertIn("hba_open_cidr", rec_deb["hba_risks"])
+                self.assertIn("hba_trust_auth", rec_deb["hba_risks"])
+                self.assertTrue(len(rec_deb["hba_risk_details"]) >= 2)
+                self.assertEqual(rec_deb["hba_risk_details"][0]["line"], 1)
+                self.assertEqual(rec_deb["hba_risk_details"][0]["auth"], "trust")
+            # Ensure non-/var/lib/postgresql custom dir never falls back to /var/log/postgresql
+            self.assertEqual(orig_resolve(os.path.join(self.tmpdir, "custom_no_log"), {}), "")
+
+        # 3. Physical file inode dedup: two PG instances pointing at the exact same log file must only tail once per cycle
+        dup1 = os.path.join(self.tmpdir, "dup1")
+        dup2 = os.path.join(self.tmpdir, "dup2")
+        shared_log = _create_mock_pg_cluster(dup1, "14", 6511, 6001)
+        _create_mock_pg_cluster(dup2, "14", 6512, 6002)
+        with open(os.path.join(dup2, "current_logfiles"), "w", encoding="utf-8") as f:
+            f.write(f"stderr {shared_log}\n")
+
+        _reset_agent_db_state(agent_extracted, os.path.join(self.tmpdir, "dedup_chk.json"))
+        fake_dups = {
+            os.path.normpath(dup1): {"pid": 6001, "user": "postgres", "data_dir": dup1, "config_file": "", "port": 6511, "containerized": False},
+            os.path.normpath(dup2): {"pid": 6002, "user": "postgres", "data_dir": dup2, "config_file": "", "port": 6512, "containerized": False},
+        }
+        with patch.object(agent_extracted, "DB_PG_DATA_GLOBS", ()), \
+             patch.object(agent_extracted, "_scan_proc_for_databases", return_value=(fake_dups, [])):
+            agent_extracted.collect_db_siem_telemetry(force_discovery=True)
+            agent_extracted.commit_db_checkpoint()
+            with open(shared_log, "a", encoding="utf-8") as f:
+                f.write("2026-12-17 15:50:00 IST [6001] LOG:  statement: DROP TABLE inode_dedup_check\n")
+            res_dedup = agent_extracted.collect_db_siem_telemetry(force_discovery=True)
+            self.assertEqual(len(res_dedup["db_logs"]), 1)
+
+        # 4. Inline /setup_node.sh helper parity check
+        risks_i, details_i = self.inline_ns["_scan_pg_hba_posture_readonly"](deb_hba)
+        self.assertIn("hba_open_cidr", risks_i)
+        self.assertEqual(len(details_i), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

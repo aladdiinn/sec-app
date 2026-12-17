@@ -247,29 +247,87 @@ if (!nonDbCard.includes('LINUX SERVER')) {
     throw new Error('Non-DB server card should keep LINUX SERVER pill');
 }
 
-const dbCard = sandbox.renderCompactAssetCard({
-    id: 78, hostname: 'bescom-meter-host', ip_address: '10.0.0.30',
-    status: 'online', cpu_percent: 5, memory_percent: 60, disk_percent: 45,
-    alert_count: 3, critical_alert_count: 1, trouble_alert_count: 2,
-    db_alert_count: 2,
-    db_instances_list: [
-        { db_engine: 'postgresql', version: '14', port: 6412, audit_ready: true, parser_status: 'active' },
-        { db_engine: 'postgresql', version: '18', port: 5444, audit_ready: false, parser_status: 'active' },
-    ],
-});
-if (!dbCard.includes('sp-card-db-strip') || !dbCard.includes('PG 14') || !dbCard.includes(':6412') || !dbCard.includes('2 DB Alerts')) {
-    throw new Error('DB server card missing expected DB SIEM strip details: ' + dbCard);
-}
-if (!dbCard.includes('DATABASE')) {
-    throw new Error('Host with discovered DB instances should get DATABASE badge');
-}
-if (!sandbox.spIsDbAlert({ alert_type: 'PG_COPY_PROGRAM', title: 'RCE' })) {
-    throw new Error('spIsDbAlert failed on PG_COPY_PROGRAM');
-}
-if (sandbox.spIsDbAlert({ alert_type: 'SSH_BRUTE', title: 'SSH Attack' })) {
-    throw new Error('spIsDbAlert falsely matched non-DB alert');
-}
-console.log('PHASE3_UI_JS_ASSERTIONS_OK');
+            const dbCard = sandbox.renderCompactAssetCard({
+                id: 78, hostname: 'bescom-meter-host', ip_address: '10.0.0.30',
+                status: 'online', cpu_percent: 5, memory_percent: 60, disk_percent: 45,
+                alert_count: 3, critical_alert_count: 1, trouble_alert_count: 2,
+                db_alert_count: 2,
+                db_instances_list: [
+                    { db_engine: 'postgresql', version: '14', port: 6412, audit_ready: true, parser_status: 'active' },
+                    { db_engine: 'postgresql', version: '18', port: 5444, audit_ready: false, parser_status: 'active' },
+                ],
+            });
+            if (!dbCard.includes('sp-card-db-strip') || !dbCard.includes('PG 14') || !dbCard.includes(':6412') || !dbCard.includes('2 DB Alerts')) {
+                throw new Error('DB server card missing expected DB SIEM strip details: ' + dbCard);
+            }
+            if (!dbCard.includes('DATABASE')) {
+                throw new Error('Host with discovered DB instances should get DATABASE badge');
+            }
+            if (!sandbox.spIsDbAlert({ alert_type: 'PG_COPY_PROGRAM', title: 'RCE' })) {
+                throw new Error('spIsDbAlert failed on PG_COPY_PROGRAM');
+            }
+            if (sandbox.spIsDbAlert({ alert_type: 'SSH_BRUTE', title: 'SSH Attack' })) {
+                throw new Error('spIsDbAlert falsely matched non-DB alert');
+            }
+            // Verify clickable pg_hba risk drawer + DB alerts filter workspace + container card rendering
+            const fakeNodes = {};
+            sandbox.document.getElementById = (id) => {
+                if (!fakeNodes[id]) {
+                    fakeNodes[id] = {
+                        id, innerHTML: '', textContent: '', value: '', className: '',
+                        style: { display: 'none' }, attrs: {},
+                        setAttribute(k, v) { this.attrs[k] = v; },
+                        getAttribute(k) { return this.attrs[k] || ''; },
+                        querySelectorAll: () => [],
+                        classList: { contains: () => false, add: () => {}, remove: () => {} },
+                        options: [],
+                    };
+                }
+                return fakeNodes[id];
+            };
+            sandbox.spRenderDbInstances('i3t-databases-list', 'i3-db-count', [
+                {
+                    db_engine: 'postgresql', version: '12', port: 6413, pid: 521494, user: 'postgres',
+                    data_dir: '/data/pgsql/14/main', hba_file: '/data/pgsql/14/main/pg_hba.conf',
+                    active_log_file: '/data/pgsql/14/main/log/postgresql-Thu.log',
+                    log_statement: 'none', log_connections: 'off', log_disconnections: 'off', log_collector: 'on',
+                    ssl: 'off', password_encryption: 'default', audit_ready: false, parser_status: 'active',
+                    readiness_issues: ['log_connections is off'],
+                    hba_risks: ['hba_open_cidr', 'hba_trust_auth'],
+                    hba_risk_details: [{ line: 89, file: '/data/pgsql/14/main/pg_hba.conf', type: 'host', db_scope: 'all', user_scope: 'all', scope: 'wildcard_all', auth: 'trust', risks: ['hba_open_cidr', 'hba_trust_auth'] }],
+                },
+                {
+                    db_engine: 'postgresql', version: '', port: 6412, pid: 4107712, user: 'unknown',
+                    data_dir: '', active_log_file: '', containerized: true,
+                    audit_ready: false, parser_status: 'container_stdout',
+                    readiness_issues: ['containerized DB (logs go to container runtime unless log dir is host-mounted)'],
+                },
+            ]);
+            const renderedCards = fakeNodes['i3t-databases-list'].innerHTML;
+            if (!renderedCards.includes('spToggleHbaRiskPanel') || !renderedCards.includes('spOpenDbAlertsForInstance') || !renderedCards.includes('CONTAINER (STDOUT LOG)')) {
+                throw new Error('Missing clickable pg_hba drawer, DB Alerts button, or container_stdout badge');
+            }
+            sandbox.spToggleHbaRiskPanel(null, 'i3t-databases-list-card-0', 'hba_trust_auth');
+            const drawerHtml = fakeNodes['i3t-databases-list-card-0-hba-drawer'].innerHTML;
+            if (!drawerHtml.includes(':89') || !drawerHtml.includes('Open / Wildcard') || !drawerHtml.includes('scram-sha-256')) {
+                throw new Error('pg_hba risk drawer missing exact offending line or remediation: ' + drawerHtml);
+            }
+            sandbox.spEnsureDbAlertsMounted('modal', 'i3t-db-alerts-panel', 78);
+            const mountHtml = fakeNodes['i3t-db-alerts-panel'].innerHTML;
+            if (!mountHtml.includes('modal-db-al-status') || !mountHtml.includes('modal-db-al-read') || !mountHtml.includes('modal-db-al-sev') || !mountHtml.includes('modal-db-al-days') || !mountHtml.includes('modal-db-al-port') || !mountHtml.includes('modal-db-al-rule') || !mountHtml.includes('modal-db-al-search')) {
+                throw new Error('DB Alerts workspace missing expected Alerts-section filters');
+            }
+            sandbox.spRenderDbAlertsList('modal', [{
+                id: 991, title: 'PostgreSQL Superuser Role Escalation — Port 6412',
+                description: 'GRANT SUPERUSER executed', severity: 'critical', status: 'open',
+                is_read: false, occurrences: 2, db_port: 6412, alert_type: 'PG_PRIVILEGE_CHANGE',
+                evidence_data: { source: 'db_siem', port: 6412, db_user: 'dev_user', db_name: 'billing', raw_log_redacted: 'ALTER ROLE x SUPERUSER' },
+            }]);
+            const alListHtml = fakeNodes['modal-db-al-list'].innerHTML;
+            if (!alListHtml.includes('#INC-991') || !alListHtml.includes('dev_user') || !alListHtml.includes('PORT 6412')) {
+                throw new Error('DB Alerts list row missing detail/evidence HTML');
+            }
+            console.log('PHASE3_UI_JS_ASSERTIONS_OK');
 """
             res = subprocess.run(["node", "-e", node_script, js_path], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"Node UI check failed: {res.stdout}\n{res.stderr}")
@@ -371,6 +429,84 @@ console.log('PHASE3_UI_JS_ASSERTIONS_OK');
             # Benign noise filtered out before push
             self.assertNotIn("automatic vacuum of table", joined)
             self.assertNotIn("consumer_reads", joined)
+
+    def test_db_session_utc_tz_handling_and_filtered_db_alerts_api(self):
+        # 1. Explicit UTC log timestamp MUST NOT be double-shifted backward by host tz_offset_seconds (+19800 IST)
+        utc_ev = {
+            "db_engine": "postgresql",
+            "instance_id": "postgresql:6412:data:abc123",
+            "port": 6412,
+            "pid": 9101,
+            "timestamp": "2026-12-17 10:19:44.250 UTC",
+            "level": "LOG",
+            "category": "PG_CONNECTION",
+            "excerpt": "2026-12-17 10:19:44.250 UTC [9101] LOG:  connection authorized: user=mdm_deployment database=meterdata_bescom",
+        }
+        naive_ist_ev = {
+            "db_engine": "postgresql",
+            "instance_id": "postgresql:6412:data:abc123",
+            "port": 6412,
+            "pid": 9102,
+            "timestamp": "2026-12-17 15:49:44.000",
+            "level": "LOG",
+            "category": "PG_CONNECTION",
+            "excerpt": "2026-12-17 15:49:44.000 [9102] LOG:  connection authorized: user=mdm_naive database=meterdata_bescom",
+        }
+        with self._sqlite_env():
+            written = db.record_db_audit_sessions(78, [utc_ev, naive_ist_ev], tz_offset_seconds=19800)
+            self.assertEqual(written, 2)
+            sess_res = asyncio.run(app_module.api_get_server_db_sessions(78))
+            by_u = {s["db_user"]: s for s in sess_res["sessions"]}
+            self.assertTrue(by_u["mdm_deployment"]["login_time"].startswith("2026-12-17T10:19:44"))
+            self.assertTrue(by_u["mdm_deployment"]["login_time"].endswith("+00:00"))
+            self.assertTrue(by_u["mdm_naive"]["login_time"].startswith("2026-12-17T10:19:44"))
+
+            # 2. Seed mixed DB SIEM + non-DB incidents and verify GET /api/servers/{id}/db-alerts filters cleanly
+            with db.get_db_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO incidents (title, severity, description, status, server_id, is_read, dedup_key, evidence_data) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s);",
+                        (
+                            "PostgreSQL Brute-Force Auth Attack — Port 6412", "critical",
+                            "Failed logins by app_bad from 185.1.2.3", "open", 78, 0,
+                            "78:PG_BRUTE_FORCE:postgresql:6412:data:abc",
+                            json.dumps({"source": "db_siem", "port": 6412, "db_user": "app_bad", "db_name": "prod", "alert_type": "PG_BRUTE_FORCE"}),
+                        ),
+                    )
+                    cur.execute(
+                        "INSERT INTO incidents (title, severity, description, status, server_id, is_read, dedup_key, evidence_data) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s);",
+                        (
+                            "Insecure PostgreSQL pg_hba.conf — Port 6413", "high",
+                            "Open CIDR trust detected", "closed", 78, 1,
+                            "78:PG_HBA_INSECURE:postgresql:6413:main:xyz",
+                            json.dumps({"source": "db_siem", "port": 6413, "db_user": "postgres", "alert_type": "PG_HBA_INSECURE"}),
+                        ),
+                    )
+                    cur.execute(
+                        "INSERT INTO incidents (title, severity, description, status, server_id, is_read, dedup_key, evidence_data) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s);",
+                        (
+                            "SSH Brute Force Attack", "critical", "Non-DB SSH noise", "open", 78, 0,
+                            "78:SSH_BRUTE", json.dumps({"source": "auditd"}),
+                        ),
+                    )
+                conn.commit()
+
+            all_db = asyncio.run(app_module.api_get_server_db_alerts(78, status="all"))
+            self.assertEqual(all_db["total"], 2)
+            self.assertEqual(all_db["open_count"], 1)
+            self.assertEqual(all_db["unread_count"], 1)
+            self.assertEqual(all_db["available_ports"], [6412, 6413])
+
+            p6412 = asyncio.run(app_module.api_get_server_db_alerts(78, status="open", read="unread", severity="critical", port=6412, q="app_bad"))
+            self.assertEqual(p6412["total"], 1)
+            self.assertEqual(p6412["items"][0]["alert_type"], "PG_BRUTE_FORCE")
+
+            closed_hba = asyncio.run(app_module.api_get_server_db_alerts(78, status="closed", read="read", severity="high", port=6413, alert_type="PG_HBA_INSECURE"))
+            self.assertEqual(closed_hba["total"], 1)
+            self.assertEqual(closed_hba["items"][0]["db_port"], 6413)
 
 
 if __name__ == "__main__":

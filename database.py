@@ -13129,6 +13129,31 @@ def sanitize_db_instances(instances):
                 if isinstance(iss, str) and iss.strip():
                     issues.append(sanitize_sensitive_text(iss.strip())[:128])
 
+        hba_risk_details = []
+        if isinstance(raw.get("hba_risk_details"), list):
+            for ent in raw["hba_risk_details"][:24]:
+                if not isinstance(ent, dict):
+                    continue
+                try:
+                    ln_i = int(ent.get("line") or 0)
+                except (ValueError, TypeError):
+                    ln_i = 0
+                rk_list = []
+                if isinstance(ent.get("risks"), list):
+                    for rk in ent["risks"][:8]:
+                        if isinstance(rk, str) and rk.strip():
+                            rk_list.append(rk.strip()[:48])
+                hba_risk_details.append({
+                    "line": ln_i,
+                    "file": sanitize_sensitive_text(str(ent.get("file") or ""))[:255],
+                    "type": str(ent.get("type") or "")[:16],
+                    "db_scope": str(ent.get("db_scope") or "")[:24],
+                    "user_scope": str(ent.get("user_scope") or "")[:24],
+                    "scope": str(ent.get("scope") or "")[:32],
+                    "auth": str(ent.get("auth") or "")[:32],
+                    "risks": rk_list,
+                })
+
         cleaned.append({
             "db_engine": engine,
             "instance_id": inst_id,
@@ -13138,6 +13163,8 @@ def sanitize_db_instances(instances):
             "user": str(raw.get("user") or "")[:64],
             "data_dir": sanitize_sensitive_text(str(raw.get("data_dir") or ""))[:255],
             "config_file": sanitize_sensitive_text(str(raw.get("config_file") or ""))[:255],
+            "hba_file": sanitize_sensitive_text(str(raw.get("hba_file") or ""))[:255],
+            "containerized": bool(raw.get("containerized", False)),
             "log_destination": str(raw.get("log_destination") or "")[:64],
             "log_collector": str(raw.get("log_collector") or "")[:32],
             "log_directory": sanitize_sensitive_text(str(raw.get("log_directory") or ""))[:255],
@@ -13150,6 +13177,7 @@ def sanitize_db_instances(instances):
             "ssl": str(raw.get("ssl") or "")[:16],
             "password_encryption": str(raw.get("password_encryption") or "")[:32],
             "hba_risks": hba_risks,
+            "hba_risk_details": hba_risk_details,
             "audit_ready": bool(raw.get("audit_ready", False)),
             "readiness_issues": issues,
             "parser_status": str(raw.get("parser_status") or "unknown")[:32],
@@ -13218,7 +13246,69 @@ _PG_DISCONN_SESS_RE = re.compile(
 _DB_HOST_IP_EXTRACT_RE = re.compile(r'\b(?:host|remote|client)[=:\s]+(\[?[^\s,\]]+\]?)', re.IGNORECASE)
 
 
-def _parse_db_session_event(dbev: dict) -> Optional[dict]:
+_DB_TZ_NUM_SUFFIX_RE = re.compile(r'([+-])(\d{2})(?::?(\d{2}))?\s*$')
+_DB_TZ_ABBR_SUFFIX_RE = re.compile(r'\s+([A-Za-z]{2,5})\s*$')
+_DB_TZ_ABBR_OFFSETS_SEC = {
+    "UTC": 0, "GMT": 0, "Z": 0,
+    "IST": 19800,
+    "BST": 3600, "CET": 3600, "CEST": 7200, "EET": 7200, "EEST": 10800,
+    "EST": -18000, "EDT": -14400, "CST": -21600, "CDT": -18000,
+    "MST": -25200, "MDT": -21600, "PST": -28800, "PDT": -25200,
+    "JST": 32400, "KST": 32400, "SGT": 28800, "AEST": 36000, "AEDT": 39600,
+}
+
+
+def _parse_db_log_ts_with_tz(ts_raw: str, tz_offset_seconds=None) -> tuple:
+    """
+    Parse DB log timestamp into UTC-aware datetime without double-shifting explicit UTC/GMT/named offsets.
+    Returns (datetime_utc, tz_explicit_bool).
+    """
+    raw = str(ts_raw or "").strip()
+    if not raw:
+        return datetime.now(timezone.utc), True
+
+    if raw.endswith("Z"):
+        parsed = _parse_db_dt(raw)
+        return (parsed or datetime.now(timezone.utc)), True
+
+    num_m = _DB_TZ_NUM_SUFFIX_RE.search(raw)
+    if num_m:
+        base_str = raw[:num_m.start()].strip()
+        base_dt = _parse_db_dt(base_str)
+        if base_dt:
+            sign = 1 if num_m.group(1) == "+" else -1
+            hh = int(num_m.group(2))
+            mm = int(num_m.group(3) or "0")
+            off_s = sign * (hh * 3600 + mm * 60)
+            return base_dt - timedelta(seconds=off_s), True
+
+    abbr_m = _DB_TZ_ABBR_SUFFIX_RE.search(raw)
+    if abbr_m:
+        tok = abbr_m.group(1).upper()
+        base_str = raw[:abbr_m.start()].strip()
+        base_dt = _parse_db_dt(base_str)
+        if base_dt:
+            if tok in _DB_TZ_ABBR_OFFSETS_SEC:
+                off_s = _DB_TZ_ABBR_OFFSETS_SEC[tok]
+                return base_dt - timedelta(seconds=off_s), True
+            # Unknown TZ token: respect naive host offset if supplied rather than corrupting UTC
+            if tz_offset_seconds is not None:
+                try:
+                    return base_dt - timedelta(seconds=int(tz_offset_seconds)), True
+                except Exception:
+                    pass
+            return base_dt, False
+
+    parsed_plain = _parse_db_dt(raw) or datetime.now(timezone.utc)
+    if tz_offset_seconds is not None:
+        try:
+            return parsed_plain - timedelta(seconds=int(tz_offset_seconds)), True
+        except Exception:
+            pass
+    return parsed_plain, False
+
+
+def _parse_db_session_event(dbev: dict, tz_offset_seconds=None) -> Optional[dict]:
     """Parse normalized PG_CONNECTION (or multi-engine connect/disconnect) into Group C session dict."""
     if not isinstance(dbev, dict):
         return None
@@ -13237,12 +13327,7 @@ def _parse_db_session_event(dbev: dict) -> Optional[dict]:
         pid_val = None
 
     ts_raw = str(dbev.get("timestamp") or "").strip()
-    ev_dt = _parse_db_dt(ts_raw) or datetime.now(timezone.utc)
-    if ts_raw and " " in ts_raw:
-        # Handle e.g. "2026-12-17 13:05:10 IST" (strip tz abbreviation if ISO parse skipped it)
-        parsed_part = _parse_db_dt(" ".join(ts_raw.split()[:2]))
-        if parsed_part:
-            ev_dt = parsed_part
+    ev_dt, tz_explicit = _parse_db_log_ts_with_tz(ts_raw, tz_offset_seconds=tz_offset_seconds)
 
     client_ip = ""
     hm = _DB_HOST_IP_EXTRACT_RE.search(excerpt)
@@ -13265,6 +13350,7 @@ def _parse_db_session_event(dbev: dict) -> Optional[dict]:
             "client_ip": client_ip,
             "auth_method": (m_auth.group(3) or "pg_hba").strip()[:64],
             "event_dt": ev_dt,
+            "tz_explicit": tz_explicit,
             "duration_seconds": None,
             "raw_excerpt": sanitize_sensitive_text(excerpt)[:300],
         }
@@ -13290,6 +13376,7 @@ def _parse_db_session_event(dbev: dict) -> Optional[dict]:
             "client_ip": disc_host,
             "auth_method": "pg_hba",
             "event_dt": ev_dt,
+            "tz_explicit": tz_explicit,
             "duration_seconds": max(0, dur_s),
             "raw_excerpt": sanitize_sensitive_text(excerpt)[:300],
         }
@@ -13302,14 +13389,8 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
         return 0
     parsed_events = []
     for dbev in db_logs[:150]:
-        pe = _parse_db_session_event(dbev)
+        pe = _parse_db_session_event(dbev, tz_offset_seconds=tz_offset_seconds)
         if pe:
-            # Adjust naive DB server local log timestamp to UTC if tz_offset_seconds supplied
-            if tz_offset_seconds is not None and isinstance(dbev.get("timestamp"), str) and "+" not in dbev["timestamp"] and "Z" not in dbev["timestamp"]:
-                try:
-                    pe["event_dt"] = pe["event_dt"] - timedelta(seconds=int(tz_offset_seconds))
-                except Exception:
-                    pass
             parsed_events.append(pe)
     if not parsed_events:
         return 0
@@ -13428,12 +13509,301 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
             out = []
             for r in rows:
                 d = dict(r)
+                lt_utc = _parse_db_dt(d.get("login_time"))
+                if lt_utc is not None:
+                    d["login_time"] = lt_utc.isoformat()
+                lo_utc = _parse_db_dt(d.get("logout_time"))
+                if lo_utc is not None:
+                    d["logout_time"] = lo_utc.isoformat()
                 d["duration_human"] = _format_duration_human(d.get("duration_seconds"))
                 out.append(d)
             return out
     except Exception as e:
         logger.debug(f"get_db_audit_sessions error: {e}")
         return []
+    finally:
+        conn.close()
+
+
+def _is_db_siem_row(row: dict, ev: dict) -> bool:
+    """Classify an incident/alert row as a Universal DB SIEM detection cleanly across PG & SQLite."""
+    if isinstance(ev, dict) and str(ev.get("source") or "").lower() == "db_siem":
+        return True
+    at = str(row.get("alert_type") or (ev.get("alert_type") if isinstance(ev, dict) else "") or "").upper()
+    dk = str(row.get("dedup_key") or "").upper()
+    if at.startswith(("PG_", "DB_")) or ":PG_" in dk or ":DB_" in dk:
+        return True
+    t_low = str(row.get("title") or "").lower()
+    return ("postgresql" in t_low) or ("pg_hba" in t_low)
+
+
+def _extract_db_row_port(row: dict, ev: dict) -> Optional[int]:
+    if isinstance(ev, dict) and ev.get("port") is not None:
+        try:
+            return int(ev["port"])
+        except (ValueError, TypeError):
+            pass
+    dk = str(row.get("dedup_key") or "")
+    m_dk = re.search(r':(?:postgresql|mysql|mongodb|redis):(\d+):', dk, re.IGNORECASE)
+    if m_dk:
+        return int(m_dk.group(1))
+    m_dk2 = re.search(r'\bport[_\s]+(\d{2,5})\b', dk, re.IGNORECASE)
+    if m_dk2:
+        return int(m_dk2.group(1))
+    t = f"{row.get('title') or ''} {row.get('description') or row.get('message') or ''}"
+    m_t = re.search(r'\bPort\s+(\d{2,5})\b', t, re.IGNORECASE)
+    if m_t:
+        return int(m_t.group(1))
+    return None
+
+
+def _extract_db_row_alert_type(row: dict, ev: dict) -> str:
+    at = str(row.get("alert_type") or "").strip().upper()
+    if at:
+        return at
+    if isinstance(ev, dict) and ev.get("alert_type"):
+        return str(ev["alert_type"]).strip().upper()
+    dk = str(row.get("dedup_key") or "")
+    m_at = re.search(r':((?:PG|DB)_[A-Z0-9_]+)', dk, re.IGNORECASE)
+    if m_at:
+        return m_at.group(1).upper()
+    if isinstance(ev, dict) and ev.get("rule_id"):
+        return str(ev["rule_id"]).strip().upper()
+    return ""
+
+
+def get_server_db_alerts(
+    server_id: int,
+    status: str = "open",
+    read_status: str = "all",
+    severity: Optional[str] = None,
+    days: Optional[str] = None,
+    q: Optional[str] = None,
+    port: Optional[int] = None,
+    instance_id: Optional[str] = None,
+    alert_type: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict:
+    """Fetch DB SIEM incidents/alerts for a server using the exact Alerts section filter model."""
+    empty_res = {
+        "items": [], "total": 0, "open_count": 0, "unread_count": 0,
+        "available_ports": [], "available_rules": [],
+    }
+    if not server_id:
+        return empty_res
+    conn = get_db_connection()
+    if not conn:
+        return empty_res
+    try:
+        safe_limit = max(1, min(int(limit or 50), 200))
+        safe_offset = max(0, int(offset or 0))
+        linked_ids = get_linked_server_ids(server_id) or [server_id]
+        placeholders = ",".join(["%s"] * len(linked_ids))
+
+        raw_candidates = []
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""SELECT i.*,
+                           COALESCE(s.hostname, s.name, 'server-' || i.server_id) AS hostname,
+                           COALESCE(s.ip, s.ip_address, '') AS server_ip
+                    FROM incidents i
+                    LEFT JOIN servers s ON i.server_id = s.id
+                    WHERE i.server_id IN ({placeholders})
+                    ORDER BY COALESCE(i.last_seen, i.updated_at, i.created_at) DESC, i.id DESC
+                    LIMIT 1500;""",
+                tuple(linked_ids),
+            )
+            inc_rows = [dict(r) for r in (cur.fetchall() or [])]
+
+            seen_sigs = set()
+            for r in inc_rows:
+                ev = _parse_json_dict(r.get("evidence_data"))
+                if not _is_db_siem_row(r, ev):
+                    continue
+                r["evidence_data"] = ev
+                r["alert_type"] = _extract_db_row_alert_type(r, ev)
+                r["db_port"] = _extract_db_row_port(r, ev)
+                r["db_instance_id"] = str(ev.get("instance_id") or "")
+                r["row_kind"] = "incident"
+                sig = (
+                    (r.get("title") or "").strip().lower(),
+                    " ".join((r.get("description") or "").split()).lower(),
+                )
+                seen_sigs.add(sig)
+                raw_candidates.append(r)
+
+            # Fallback for raw alerts table rows not yet mirrored in incidents
+            try:
+                cur.execute(
+                    f"""SELECT a.id, a.server_id, a.alert_type, a.severity, a.title,
+                               a.message AS description, a.is_resolved, a.created_at,
+                               COALESCE(a.first_seen, a.created_at) AS first_seen,
+                               COALESCE(a.last_seen, a.created_at) AS last_seen,
+                               COALESCE(a.occurrences, 1) AS occurrences,
+                               COALESCE(a.is_read, FALSE) AS is_read,
+                               a.status, a.evidence_data, a.dedup_key, a.verdict,
+                               COALESCE(s.hostname, s.name, 'server-' || a.server_id) AS hostname,
+                               COALESCE(s.ip, s.ip_address, '') AS server_ip
+                        FROM alerts a
+                        LEFT JOIN servers s ON a.server_id = s.id
+                        WHERE a.server_id IN ({placeholders})
+                        ORDER BY a.created_at DESC, a.id DESC
+                        LIMIT 800;""",
+                    tuple(linked_ids),
+                )
+                for r in (cur.fetchall() or []):
+                    rd = dict(r)
+                    ev = _parse_json_dict(rd.get("evidence_data"))
+                    if not _is_db_siem_row(rd, ev):
+                        continue
+                    sig = (
+                        (rd.get("title") or rd.get("alert_type") or "").strip().lower(),
+                        " ".join((rd.get("description") or "").split()).lower(),
+                    )
+                    if sig in seen_sigs:
+                        continue
+                    seen_sigs.add(sig)
+                    rd["status"] = "closed" if rd.get("is_resolved") else (rd.get("status") or "open")
+                    rd["evidence_data"] = ev
+                    rd["alert_type"] = _extract_db_row_alert_type(rd, ev)
+                    rd["db_port"] = _extract_db_row_port(rd, ev)
+                    rd["db_instance_id"] = str(ev.get("instance_id") or "")
+                    rd["row_kind"] = "alert"
+                    raw_candidates.append(rd)
+            except Exception as ex_al:
+                logger.debug(f"get_server_db_alerts alerts fallback: {ex_al}")
+
+        # Compute summary facets across all DB items for this server before view filtering
+        open_count = 0
+        unread_count = 0
+        ports_set = set()
+        rules_set = set()
+        for item in raw_candidates:
+            st_item = str(item.get("status") or ("closed" if item.get("is_resolved") else "open")).lower().strip()
+            if st_item in ("open", "investigating", "active", ""):
+                open_count += 1
+            if not bool(item.get("is_read", False)):
+                unread_count += 1
+            if item.get("db_port"):
+                ports_set.add(int(item["db_port"]))
+            if item.get("alert_type"):
+                rules_set.add(item["alert_type"])
+
+        # Apply Alerts section filters cleanly & deterministically across PG + SQLite
+        st_filter = (status or "open").lower().strip()
+        rd_filter = (read_status or "all").lower().strip()
+        sev_filter = (severity or "").lower().strip()
+        at_filter = (alert_type or "").upper().strip()
+        inst_filter = (instance_id or "").strip()
+        q_clean = (q or "").strip().lower()
+        q_digits = re.sub(r"[^\d]", "", q_clean) if q_clean else ""
+
+        cutoff_dt = None
+        if days is not None and str(days).strip() and str(days).lower().strip() != "all":
+            try:
+                d_int = int(days)
+                if d_int > 0:
+                    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=min(d_int, 365))
+            except (ValueError, TypeError):
+                cutoff_dt = None
+
+        filtered = []
+        for item in raw_candidates:
+            st_val = str(item.get("status") or ("closed" if item.get("is_resolved") else "open")).lower().strip()
+            if st_filter in ("open", "") and st_val not in ("open", "investigating", "active", ""):
+                continue
+            if st_filter == "closed" and st_val not in ("closed", "resolved"):
+                continue
+
+            is_read_val = bool(item.get("is_read", False))
+            if rd_filter == "unread" and is_read_val:
+                continue
+            if rd_filter == "read" and not is_read_val:
+                continue
+
+            sev_val = str(item.get("severity") or "warning").lower().strip()
+            if sev_filter and sev_filter != "all":
+                if sev_filter == "critical" and sev_val != "critical":
+                    continue
+                elif sev_filter == "high" and sev_val != "high":
+                    continue
+                elif sev_filter in ("warning", "warn") and sev_val not in ("warning", "medium"):
+                    continue
+                elif sev_filter in ("info", "low") and sev_val not in ("info", "low", "informational"):
+                    continue
+                elif sev_filter not in ("critical", "high", "warning", "warn", "info", "low") and sev_val != sev_filter:
+                    continue
+
+            if port is not None:
+                try:
+                    if item.get("db_port") != int(port):
+                        continue
+                except (ValueError, TypeError):
+                    pass
+
+            if inst_filter and item.get("db_instance_id") != inst_filter:
+                # Fallback check in dedup_key when instance_id matches substring
+                if inst_filter.lower() not in str(item.get("dedup_key") or "").lower():
+                    continue
+
+            if at_filter and item.get("alert_type") != at_filter:
+                continue
+
+            ts_ref = _parse_db_dt(item.get("last_seen") or item.get("updated_at") or item.get("created_at"))
+            if cutoff_dt and ts_ref and ts_ref < cutoff_dt:
+                continue
+
+            if q_clean:
+                ev = item.get("evidence_data") or {}
+                hay = " ".join([
+                    str(item.get("id") or ""),
+                    str(item.get("title") or ""),
+                    str(item.get("description") or ""),
+                    str(item.get("alert_type") or ""),
+                    str(item.get("hostname") or ""),
+                    str(ev.get("db_user") or ""),
+                    str(ev.get("db_name") or ""),
+                    str(ev.get("source_ip") or ""),
+                    str(ev.get("public_ip") or ""),
+                    str(ev.get("rule_id") or ""),
+                    str(ev.get("matched_value") or ""),
+                    str(ev.get("port") or item.get("db_port") or ""),
+                ]).lower()
+                id_match = bool(q_digits and str(item.get("id") or "") == q_digits)
+                if not id_match and q_clean not in hay:
+                    continue
+
+            # Format timestamps deterministically in UTC ISO-8601 + relative age
+            for col in ("created_at", "updated_at", "first_seen", "last_seen"):
+                dt_c = _parse_db_dt(item.get(col))
+                if dt_c is not None:
+                    item[col] = dt_c.isoformat()
+            item["created_at_ago"] = format_time_ago(item.get("created_at"))
+            item["last_seen_ago"] = format_time_ago(item.get("last_seen") or item.get("created_at"))
+            filtered.append(item)
+
+        sev_rank = {"critical": 1, "high": 2, "warning": 3, "medium": 3}
+        def _sort_key(it):
+            st_s = str(it.get("status") or "open").lower()
+            st_r = 0 if st_s in ("open", "investigating", "active", "") else 1
+            sv_r = sev_rank.get(str(it.get("severity") or "info").lower(), 4)
+            dt_r = _parse_db_dt(it.get("last_seen") or it.get("created_at"))
+            return (st_r, sv_r, -(dt_r.timestamp() if dt_r else 0.0), -(int(it.get("id") or 0)))
+
+        filtered.sort(key=_sort_key)
+        page_items = filtered[safe_offset:safe_offset + safe_limit]
+        return {
+            "items": page_items,
+            "total": len(filtered),
+            "open_count": open_count,
+            "unread_count": unread_count,
+            "available_ports": sorted(ports_set),
+            "available_rules": sorted(rules_set),
+        }
+    except Exception as e:
+        logger.debug(f"get_server_db_alerts error: {e}")
+        return empty_res
     finally:
         conn.close()
 

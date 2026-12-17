@@ -7,7 +7,7 @@ verify autonomous agent self-updates.
 import re
 
 PLATFORM_VERSION = "2.2.0"
-AGENT_VERSION = "2.2.4"
+AGENT_VERSION = "2.2.5"
 COLLECTOR_VERSION = "2.2.2"
 MIN_SUPPORTED_AGENT_VERSION = "1.6.0"
 

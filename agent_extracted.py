@@ -3515,14 +3515,16 @@ def _parse_pg_conf_readonly(conf_path, auto_conf_path):
     return parsed
 
 
-def _scan_pg_hba_risks_readonly(hba_path):
+def _scan_pg_hba_posture_readonly(hba_path):
+    """Scan pg_hba.conf read-only and return (sorted risk codes, redacted matching rule lines)."""
     if not hba_path or not os.path.isfile(hba_path):
-        return []
+        return [], []
     risks = set()
+    details = []
     try:
         with open(hba_path, "r", encoding="utf-8", errors="ignore") as f:
             lines_read = 0
-            for raw in f:
+            for line_no, raw in enumerate(f, 1):
                 s = raw.strip()
                 if not s or s.startswith("#"):
                     continue
@@ -3533,36 +3535,65 @@ def _scan_pg_hba_risks_readonly(hba_path):
                 if len(parts) < 4:
                     continue
                 ctype = parts[0].lower()
+                line_risks = []
+                addr = "local"
+                auth = ""
                 if ctype == "local":
                     auth = parts[3].lower()
-                    if auth == "trust":
-                        risks.add("hba_trust_auth")
-                    elif auth == "password":
-                        risks.add("hba_plaintext_password")
-                    elif auth == "md5":
-                        risks.add("hba_weak_md5")
                 elif ctype in ("host", "hostssl", "hostnossl", "hostgssenc", "hostnogssenc") and len(parts) >= 5:
                     addr = parts[3].lower()
                     if len(parts) >= 6 and "." in parts[4]:
                         auth = parts[5].lower()
                     else:
                         auth = parts[4].lower()
-                    if auth == "trust":
-                        risks.add("hba_trust_auth")
-                    elif auth == "password":
-                        risks.add("hba_plaintext_password")
-                    elif auth == "md5":
-                        risks.add("hba_weak_md5")
                     if addr in ("0.0.0.0/0", "::/0", "all", "*"):
-                        risks.add("hba_open_cidr")
+                        line_risks.append("hba_open_cidr")
                     if ctype in ("host", "hostnossl") and addr not in ("127.0.0.1/32", "::1/128", "localhost"):
-                        risks.add("hba_unencrypted_host")
+                        line_risks.append("hba_unencrypted_host")
+                else:
+                    continue
+
+                if auth == "trust":
+                    line_risks.append("hba_trust_auth")
+                elif auth == "password":
+                    line_risks.append("hba_plaintext_password")
+                elif auth == "md5":
+                    line_risks.append("hba_weak_md5")
+
+                if line_risks:
+                    for rk in line_risks:
+                        risks.add(rk)
+                    if len(details) < 24:
+                        scope_desc = "local_socket" if ctype == "local" else (
+                            "wildcard_all" if addr in ("0.0.0.0/0", "::/0", "all", "*") else (
+                                "loopback" if addr in ("127.0.0.1/32", "::1/128", "localhost") else "cidr_subnet"
+                            )
+                        )
+                        details.append({
+                            "line": line_no,
+                            "file": hba_path,
+                            "type": ctype[:16],
+                            "db_scope": "all" if parts[1].lower() == "all" else "scoped",
+                            "user_scope": "all" if parts[2].lower() == "all" else "scoped",
+                            "scope": scope_desc,
+                            "auth": auth[:32],
+                            "risks": line_risks,
+                        })
     except Exception:
         pass
-    return sorted(risks)
+    return sorted(risks), details
 
 
-def _resolve_pg_active_log(data_dir, cfg):
+def _scan_pg_hba_risks_readonly(hba_path):
+    risks, _ = _scan_pg_hba_posture_readonly(hba_path)
+    return risks
+
+
+def _resolve_pg_active_log(data_dir, cfg, conf_file="", version="", containerized=False):
+    # Containerized PG processes without host-mounted data_dir log to container stdout/stderr, never host /var/log/postgresql
+    if containerized and not data_dir:
+        return ""
+
     # 1. Authoritative PG 10+ current_logfiles pointer (read-only)
     cur_ptr = os.path.join(data_dir, "current_logfiles") if data_dir else ""
     if cur_ptr and os.path.isfile(cur_ptr):
@@ -3582,7 +3613,7 @@ def _resolve_pg_active_log(data_dir, cfg):
         except Exception:
             pass
 
-    # 2. Configured log_directory -> newest active .log
+    # 2. Configured log_directory -> newest active .log inside cluster dirs first
     search_dirs = []
     cfg_dir = (cfg.get("log_directory") or "").strip()
     if cfg_dir and data_dir:
@@ -3591,7 +3622,6 @@ def _resolve_pg_active_log(data_dir, cfg):
         search_dirs.append(cfg_dir)
     if data_dir:
         search_dirs.extend([os.path.join(data_dir, "log"), os.path.join(data_dir, "pg_log")])
-    search_dirs.append("/var/log/postgresql")
 
     matches = []
     for d in dict.fromkeys(search_dirs):
@@ -3602,7 +3632,39 @@ def _resolve_pg_active_log(data_dir, cfg):
     if matches:
         matches.sort(key=os.path.getmtime, reverse=True)
         return matches[0]
+
+    # 3. Debian/Ubuntu system log path ONLY for genuine /var/lib/postgresql or /etc/postgresql clusters
+    is_deb_cluster = (not containerized) and (
+        (data_dir or "").startswith("/var/lib/postgresql/")
+        or (conf_file or "").startswith("/etc/postgresql/")
+    )
+    if is_deb_cluster and os.path.isdir("/var/log/postgresql"):
+        cluster_name = os.path.basename(data_dir.rstrip("/")) if data_dir else ""
+        ver_str = (version or "").strip()
+        deb_matches = []
+        if ver_str and cluster_name:
+            deb_matches = [
+                p for p in glob.glob(os.path.join("/var/log/postgresql", f"postgresql-{ver_str}-{cluster_name}*.log"))
+                if os.path.isfile(p) and not is_rotated_archive(p)
+            ]
+        if not deb_matches:
+            deb_matches = [
+                p for p in glob.glob(os.path.join("/var/log/postgresql", "*.log"))
+                if os.path.isfile(p) and not is_rotated_archive(p)
+            ]
+        if deb_matches:
+            deb_matches.sort(key=os.path.getmtime, reverse=True)
+            return deb_matches[0]
     return ""
+
+
+def _is_pid_containerized(pid_str):
+    try:
+        with open(f"/proc/{pid_str}/cgroup", "r", encoding="utf-8", errors="ignore") as f:
+            txt = f.read(4096).lower()
+        return any(tok in txt for tok in ("docker", "containerd", "kubepods", "/lxc/"))
+    except Exception:
+        return False
 
 
 def _read_postmaster_pid(data_dir):
@@ -3672,6 +3734,7 @@ def _scan_proc_for_databases():
                     "data_dir": data_dir,
                     "config_file": cfg_file,
                     "port": int(port_arg) if port_arg.isdigit() else None,
+                    "containerized": _is_pid_containerized(pid_str),
                 }
         elif bname in ("mongod", "mongos"):
             ddir = _parse_flag_value(argv, ("--dbpath",)) or f"pid:{pid_str}"
@@ -3825,29 +3888,43 @@ def _build_pg_instance_record(data_dir, proc_meta=None):
                 hba_path = cand
                 break
 
-    hba_risks = _scan_pg_hba_risks_readonly(hba_path)
-    active_log = _resolve_pg_active_log(data_dir, cfg)
+    containerized = bool(proc_meta.get("containerized", False))
+    hba_risks, hba_risk_details = _scan_pg_hba_posture_readonly(hba_path)
+    active_log = _resolve_pg_active_log(
+        data_dir, cfg, conf_file=conf_file, version=version, containerized=containerized
+    )
 
     collector = (cfg.get("logging_collector") or "off").strip().lower()
     log_stmt = (cfg.get("log_statement") or "none").strip().lower()
     log_conn = (cfg.get("log_connections") or "off").strip().lower()
     log_disc = (cfg.get("log_disconnections") or "off").strip().lower()
 
+    is_deb_stderr_managed = bool(
+        active_log
+        and active_log.startswith("/var/log/postgresql/")
+        and ((data_dir or "").startswith("/var/lib/postgresql/") or (conf_file or "").startswith("/etc/postgresql/"))
+    )
+
     issues = []
-    if collector != "on":
-        issues.append("logging_collector is off")
-    if log_conn != "on":
-        issues.append("log_connections is off")
-    if log_disc != "on":
-        issues.append("log_disconnections is off")
-    if log_stmt not in ("ddl", "mod", "all"):
-        issues.append(f"log_statement is {log_stmt or 'none'}")
-    if not active_log:
-        issues.append("no active readable log file found")
+    if containerized and not data_dir and not active_log:
+        issues.append("containerized DB (logs go to container runtime unless log dir is host-mounted)")
+    else:
+        if collector != "on" and not is_deb_stderr_managed:
+            issues.append("logging_collector is off")
+        if log_conn != "on":
+            issues.append("log_connections is off")
+        if log_disc != "on":
+            issues.append("log_disconnections is off")
+        if log_stmt not in ("ddl", "mod", "all"):
+            issues.append(f"log_statement is {log_stmt or 'none'}")
+        if not active_log:
+            issues.append("no active readable log file found")
 
     log_dir = (cfg.get("log_directory") or "").strip()
     if log_dir and not os.path.isabs(log_dir) and data_dir:
         log_dir = os.path.join(data_dir, log_dir)
+
+    p_status = "active" if active_log else ("container_stdout" if containerized and not data_dir else "no_log_file")
 
     return {
         "db_engine": "postgresql",
@@ -3858,6 +3935,8 @@ def _build_pg_instance_record(data_dir, proc_meta=None):
         "user": proc_meta.get("user") or "",
         "data_dir": data_dir,
         "config_file": conf_file,
+        "hba_file": hba_path,
+        "containerized": containerized,
         "log_destination": cfg.get("log_destination") or "stderr",
         "log_collector": collector,
         "log_directory": log_dir,
@@ -3870,9 +3949,10 @@ def _build_pg_instance_record(data_dir, proc_meta=None):
         "ssl": (cfg.get("ssl") or "off").strip().lower(),
         "password_encryption": (cfg.get("password_encryption") or "").strip().lower(),
         "hba_risks": hba_risks,
+        "hba_risk_details": hba_risk_details,
         "audit_ready": len(issues) == 0,
         "readiness_issues": issues,
-        "parser_status": "active" if active_log else "no_log_file",
+        "parser_status": p_status,
         "read_only": True,
         "last_seen_epoch": time.time(),
     }
@@ -4258,12 +4338,21 @@ def collect_db_siem_telemetry(force_discovery=False):
 
     remaining_budget = DB_READ_TOTAL_CYCLE_BUDGET
     raw_events = []
+    seen_log_files = set()
 
     for inst in instances:
         lg = inst.get("active_log_file")
         engine = inst.get("db_engine")
         if lg and engine in _DB_LOG_TAILERS:
             _db_siem_managed_paths.add(lg)
+            try:
+                st_lg = os.stat(lg)
+                file_key = ("dev_ino", st_lg.st_dev, st_lg.st_ino)
+            except Exception:
+                file_key = ("path", os.path.realpath(lg))
+            if file_key in seen_log_files:
+                continue
+            seen_log_files.add(file_key)
             tail_fn = _DB_LOG_TAILERS[engine]
             chk_entry = inst_chk_map.get(inst["instance_id"])
             evts, used, next_chk = tail_fn(inst, chk_entry, remaining_budget)

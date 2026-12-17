@@ -382,24 +382,35 @@
         <!-- TAB: DATABASES (Universal Read-Only DB SIEM Inventory) -->
         <div id="i3t-databases" style="display:none">
             <div style="background:var(--bg3); padding:20px; border-radius:8px">
-                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px">
                     <div>
                         <div style="font-size:14px; font-weight:700; color:var(--text)">🗄️ Universal Read-Only DB SIEM Inventory <span class="badge badge-info" id="i3-db-count" style="font-size:10px; margin-left:6px">0</span></div>
                         <div style="font-size:11.5px; color:var(--text2); margin-top:2px">Zero DB credentials, zero SQL queries — read-only config, HBA risk &amp; active log tailing posture</div>
                     </div>
-                    <button class="btn btn-glass" style="font-size:10.5px; padding:4px 10px" onclick="spRefreshDbInstances(activeModalServerId)">🔄 Refresh DB Inventory</button>
-                </div>
-                <div id="i3t-databases-list">
-                    <div style="text-align:center; padding:20px; color:var(--text2); font-size:12px">Loading DB SIEM inventory...</div>
-                </div>
-                <div style="margin-top:18px; border-top:1px solid rgba(255,255,255,0.08); padding-top:14px">
-                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px">
-                        <div style="font-size:13px; font-weight:700; color:#d8b4fe">🔐 Database Connection &amp; Session Audit (Group C) <span class="badge badge-info" id="i3-db-sessions-count" style="font-size:10px; margin-left:6px">0</span></div>
-                        <span style="font-size:10.5px; color:var(--text2)">Isolated from Linux OS User Audit</span>
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap">
+                        <div style="display:inline-flex; gap:6px; background:rgba(0,0,0,0.28); padding:3px; border-radius:6px; border:1px solid rgba(255,255,255,0.08)">
+                            <button type="button" id="modal-db-tab-inventory" onclick="spSwitchDbSubView('modal', 'inventory')" style="background:rgba(0,229,255,0.16); color:var(--cyan); border:1px solid rgba(0,229,255,0.45); font-size:11px; font-weight:700; padding:4px 10px; border-radius:4px; cursor:pointer">🗄️ DB Inventory &amp; Sessions</button>
+                            <button type="button" id="modal-db-tab-alerts" onclick="spSwitchDbSubView('modal', 'alerts')" style="background:transparent; color:var(--text2); border:1px solid rgba(255,255,255,0.12); font-size:11px; font-weight:700; padding:4px 10px; border-radius:4px; cursor:pointer">🚨 DB Alerts <span class="badge" id="modal-db-alerts-tab-badge" style="background:rgba(168,85,247,0.24); color:#e9d5ff; font-size:10px; padding:1px 6px; margin-left:4px; border-radius:10px">0</span></button>
+                        </div>
+                        <button class="btn btn-glass" style="font-size:10.5px; padding:4px 10px" onclick="spRefreshDbInstances(activeModalServerId)">🔄 Refresh DB Inventory</button>
                     </div>
-                    <div id="i3t-db-sessions-list">
-                        <div style="text-align:center; padding:14px; color:var(--text2); font-size:11.5px">Loading DB sessions...</div>
+                </div>
+                <div id="modal-db-subview-inventory">
+                    <div id="i3t-databases-list">
+                        <div style="text-align:center; padding:20px; color:var(--text2); font-size:12px">Loading DB SIEM inventory...</div>
                     </div>
+                    <div style="margin-top:18px; border-top:1px solid rgba(255,255,255,0.08); padding-top:14px">
+                        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px">
+                            <div style="font-size:13px; font-weight:700; color:#d8b4fe">🔐 Database Connection &amp; Session Audit (Group C) <span class="badge badge-info" id="i3-db-sessions-count" style="font-size:10px; margin-left:6px">0</span></div>
+                            <span style="font-size:10.5px; color:var(--text2)">Isolated from Linux OS User Audit</span>
+                        </div>
+                        <div id="i3t-db-sessions-list">
+                            <div style="text-align:center; padding:14px; color:var(--text2); font-size:11.5px">Loading DB sessions...</div>
+                        </div>
+                    </div>
+                </div>
+                <div id="modal-db-subview-alerts" style="display:none">
+                    <div id="i3t-db-alerts-panel"></div>
                 </div>
             </div>
         </div>
@@ -1058,7 +1069,8 @@ function formatLocal(dateStr) {
         if (o) o.style.display = 'none';
     }
 
-    async function openImage3Modal(serverId) {
+    async function openImage3Modal(serverId, opts) {
+        opts = opts || {};
         activeModalServerId = serverId;
         const o = document.getElementById('i3-modal-overlay');
         const m = document.getElementById('i3-modal');
@@ -1111,7 +1123,18 @@ function formatLocal(dateStr) {
 
         if (typeof resetModalUserAuditState === 'function') resetModalUserAuditState();
         if (typeof spClearModalIncidentSelection === 'function') spClearModalIncidentSelection();
-        switchI3Tab('overview', document.querySelector('.i3-tab'));
+        if (opts.initialTab === 'databases') {
+            const dbTabBtn = document.querySelector(".i3-tab[onclick*=\"'databases'\"]");
+            switchI3Tab('databases', dbTabBtn || document.querySelector('.i3-tab'));
+            if (typeof spSwitchDbSubView === 'function') {
+                spSwitchDbSubView('modal', opts.dbSection === 'alerts' ? 'alerts' : 'inventory');
+            }
+        } else {
+            switchI3Tab('overview', document.querySelector('.i3-tab'));
+            if (typeof spSwitchDbSubView === 'function') {
+                spSwitchDbSubView('modal', 'inventory');
+            }
+        }
 
         try {
             const details = await apiFetch(`/api/servers/${serverId}/details`);
@@ -1346,10 +1369,13 @@ function formatLocal(dateStr) {
             }
 
             if (typeof spRenderDbInstances === 'function') {
-                spRenderDbInstances('i3t-databases-list', 'i3-db-count', details.db_instances || (srv.db_instances_list || []));
+                spRenderDbInstances('i3t-databases-list', 'i3-db-count', details.db_instances || (srv.db_instances_list || []), { ctxId: 'modal' });
             }
             if (typeof spRefreshDbInstances === 'function') {
                 spRefreshDbInstances(serverId);
+            }
+            if (opts.initialTab === 'databases' && opts.dbSection === 'alerts' && typeof spSwitchDbSubView === 'function') {
+                spSwitchDbSubView('modal', 'alerts');
             }
 
             modalAllAlerts = alerts;
@@ -2945,22 +2971,34 @@ function renderModalIncidentDetails(inc, ev, targetName, fullDate) {
 
     let evBox = '';
     if (ev && Object.keys(ev).length > 0) {
-        evBox = `
-        <div class="inc-evidence-box">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
-                <span style="font-weight:700; color:var(--green-1); letter-spacing:0.5px; font-size:11px">
-                    EVIDENCE &amp; CORROBORATING SIGNALS <span style="color:var(--muted); font-weight:normal; font-size:10px;">(Rule ${ev.rule_id || 'DET-NET-010'})</span>
-                </span>
-            </div>
-            ${(ev.process_name || ev.owning_process) ? `
-                <div class="inc-attr-bar">
-                    <b>Owning Process:</b> <code class="inc-code-blue">${escapeHtml(ev.process_name || ev.owning_process)}</code> ${ev.process_pid ? `(PID: <code>${ev.process_pid}</code>)` : ''} ${ev.listening_address ? `| Address: <code>${escapeHtml(ev.listening_address)}</code>` : ''}
+        if (typeof spRenderDbEvidenceBoxHtml === 'function' && String(ev.source || '').toLowerCase() === 'db_siem') {
+            evBox = spRenderDbEvidenceBoxHtml(inc, ev);
+        } else {
+            evBox = `
+            <div class="inc-evidence-box">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
+                    <span style="font-weight:700; color:var(--green-1); letter-spacing:0.5px; font-size:11px">
+                        EVIDENCE &amp; CORROBORATING SIGNALS <span style="color:var(--muted); font-weight:normal; font-size:10px;">(Rule ${ev.rule_id || 'DET-NET-010'})</span>
+                    </span>
                 </div>
-            ` : ''}
-            <div style="color:var(--text); margin-bottom:4px">
-                <b>Why it fired:</b> ${escapeHtml(ev.why_it_fired || descText || titleText)}
-            </div>
-        </div>`;
+                ${(ev.process_name || ev.owning_process) ? `
+                    <div class="inc-attr-bar">
+                        <b>Owning Process:</b> <code class="inc-code-blue">${escapeHtml(ev.process_name || ev.owning_process)}</code> ${ev.process_pid ? `(PID: <code>${ev.process_pid}</code>)` : ''} ${ev.listening_address ? `| Address: <code>${escapeHtml(ev.listening_address)}</code>` : ''}
+                    </div>
+                ` : ''}
+                ${(ev.db_user || ev.db_name || ev.port) ? `
+                    <div class="inc-attr-bar">
+                        ${ev.port ? `<span><b>Port:</b> <code class="inc-code-blue">${escapeHtml(String(ev.port))}</code></span>` : ''}
+                        ${ev.db_user ? `<span><b>DB User:</b> <code class="inc-code-blue">${escapeHtml(ev.db_user)}</code></span>` : ''}
+                        ${ev.db_name ? `<span><b>Database:</b> <code style="color:#6ee7b7">${escapeHtml(ev.db_name)}</code></span>` : ''}
+                    </div>
+                ` : ''}
+                <div style="color:var(--text); margin-bottom:4px">
+                    <b>Why it fired:</b> ${escapeHtml(ev.why_it_fired || descText || titleText)}
+                </div>
+                ${ev.raw_log_redacted ? `<div class="inc-raw-log"><b>Raw Log:</b> ${escapeHtml(ev.raw_log_redacted)}</div>` : ''}
+            </div>`;
+        }
     }
 
     const aiPanelHtml = window.AiAnalysisComponent ? window.AiAnalysisComponent.renderPanelHtml(inc.id, 'incident', inc.severity) : '';

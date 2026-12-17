@@ -835,10 +835,147 @@ function spEscapeHtmlDb(val) {
         .replace(/'/g, '&#39;');
 }
 
-function spRenderDbInstances(containerId, countBadgeId, instances) {
+const _SP_HBA_RISK_META = {
+    hba_trust_auth: {
+        title: "Passwordless 'trust' Authentication Allowed",
+        severity: 'CRITICAL',
+        impact: 'Any matching client can authenticate as any database role without supplying a password or certificate.',
+        fix: "Replace 'trust' in pg_hba.conf with 'scram-sha-256' (or 'peer' for local Unix socket admin connections), verify a working login session stays open, then run SELECT pg_reload_conf();",
+    },
+    hba_open_cidr: {
+        title: 'Wildcard Network CIDR (0.0.0.0/0, ::/0, or all)',
+        severity: 'HIGH',
+        impact: 'Accepts DB login attempts from every IP address instead of restricting connections to approved application and DBA subnets.',
+        fix: 'Replace 0.0.0.0/0 or ::/0 in pg_hba.conf with explicit application/management CIDR ranges (for example 10.0.0.0/24), then run SELECT pg_reload_conf();',
+    },
+    hba_plaintext_password: {
+        title: "Cleartext 'password' Authentication Method",
+        severity: 'HIGH',
+        impact: "Clients transmit cleartext credentials during login when method is 'password' instead of salted SCRAM challenge-response.",
+        fix: "Change method from 'password' to 'scram-sha-256' paired with 'hostssl', ensure roles use SCRAM hashes, and reload PostgreSQL.",
+    },
+    hba_unencrypted_host: {
+        title: "Unencrypted TCP ('host' / 'hostnossl') Allowed Over Network",
+        severity: 'WARNING',
+        impact: "Non-loopback client connections can connect over plain TCP without enforcing TLS encryption ('hostssl').",
+        fix: "Ensure ssl = 'on' in postgresql.conf and change non-loopback 'host' / 'hostnossl' entries in pg_hba.conf to 'hostssl'.",
+    },
+    hba_weak_md5: {
+        title: "Legacy 'md5' Authentication Method",
+        severity: 'WARNING',
+        impact: 'MD5 password authentication uses legacy hashing rather than modern salted SCRAM-SHA-256.',
+        fix: "Set password_encryption = 'scram-sha-256', update pg_hba.conf rules from 'md5' to 'scram-sha-256', rotate role passwords, and run SELECT pg_reload_conf();",
+    },
+};
+
+window._spDbInstancesByDomId = window._spDbInstancesByDomId || {};
+window._spDbContextState = window._spDbContextState || {};
+
+function _spEscJsStr(val) {
+    return String(val == null ? '' : val)
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '&quot;');
+}
+
+function spToggleHbaRiskPanel(btnEl, cardDomId, riskCode) {
+    if (typeof event !== 'undefined' && event && event.stopPropagation) {
+        event.stopPropagation();
+    }
+    const drawer = document.getElementById(`${cardDomId}-hba-drawer`);
+    if (!drawer) return;
+
+    const currentRisk = drawer.getAttribute('data-open-risk') || '';
+    if (drawer.style.display === 'block' && currentRisk === riskCode) {
+        drawer.style.display = 'none';
+        drawer.setAttribute('data-open-risk', '');
+        if (btnEl) btnEl.style.boxShadow = '';
+        return;
+    }
+
+    const inst = (window._spDbInstancesByDomId && window._spDbInstancesByDomId[cardDomId]) || {};
+    const meta = _SP_HBA_RISK_META[riskCode] || {
+        title: riskCode,
+        severity: 'WARNING',
+        impact: 'Potential authentication or network exposure found during read-only pg_hba.conf inspection.',
+        fix: 'Review pg_hba.conf rules manually with your DBA and run SELECT pg_reload_conf();',
+    };
+
+    const details = Array.isArray(inst.hba_risk_details) ? inst.hba_risk_details : [];
+    const matchingLines = details.filter(d => Array.isArray(d.risks) && d.risks.includes(riskCode));
+    const hbaFile = inst.hba_file || (matchingLines[0] && matchingLines[0].file) || (inst.data_dir ? `${inst.data_dir}/pg_hba.conf` : (inst.config_file || 'pg_hba.conf'));
+
+    const sevBg = meta.severity === 'CRITICAL' ? 'rgba(239,68,68,0.22)' : (meta.severity === 'HIGH' ? 'rgba(249,115,22,0.2)' : 'rgba(245,158,11,0.18)');
+    const sevFg = meta.severity === 'CRITICAL' ? '#fca5a5' : (meta.severity === 'HIGH' ? '#fdba74' : '#fcd34d');
+
+    const scopeLabels = {
+        wildcard_all: 'Open / Wildcard (any IP)',
+        cidr_subnet: 'Remote CIDR subnet',
+        loopback: 'Loopback only',
+        local_socket: 'Local Unix socket',
+    };
+
+    const linesHtml = matchingLines.length > 0
+        ? `<div style="margin-top:8px; overflow-x:auto; border:1px solid rgba(255,255,255,0.08); border-radius:4px; background:rgba(0,0,0,0.35)">
+            <table style="width:100%; border-collapse:collapse; font-size:10.5px; font-family:monospace; text-align:left">
+                <thead style="background:rgba(255,255,255,0.04); color:#cbd5e1; font-size:9.5px">
+                    <tr>
+                        <th style="padding:4px 7px">Line</th>
+                        <th style="padding:4px 7px">Conn Type</th>
+                        <th style="padding:4px 7px">DB Scope</th>
+                        <th style="padding:4px 7px">Role Scope</th>
+                        <th style="padding:4px 7px">Network Scope</th>
+                        <th style="padding:4px 7px">Auth Method</th>
+                        <th style="padding:4px 7px">Flags</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${matchingLines.map(ln => `<tr style="border-top:1px solid rgba(255,255,255,0.05); color:#e2e8f0">
+                        <td style="padding:4px 7px; color:#fca5a5; font-weight:700">:${spEscapeHtmlDb(ln.line)}</td>
+                        <td style="padding:4px 7px">${spEscapeHtmlDb(ln.type)}</td>
+                        <td style="padding:4px 7px">${spEscapeHtmlDb(ln.db_scope || 'scoped')}</td>
+                        <td style="padding:4px 7px">${spEscapeHtmlDb(ln.user_scope || 'scoped')}</td>
+                        <td style="padding:4px 7px; color:#fcd34d">${spEscapeHtmlDb(scopeLabels[ln.scope] || ln.scope || 'subnet')}</td>
+                        <td style="padding:4px 7px; color:#f87171; font-weight:700">${spEscapeHtmlDb(ln.auth)}</td>
+                        <td style="padding:4px 7px; color:#94a3b8">${spEscapeHtmlDb(Array.isArray(ln.risks) ? ln.risks.join(', ') : '')}</td>
+                    </tr>`).join('')}
+                </tbody>
+            </table>
+           </div>`
+        : `<div style="margin-top:6px; font-size:10.5px; color:#cbd5e1; background:rgba(0,0,0,0.28); padding:6px 8px; border-radius:4px">
+            Matched via read-only scan of <code style="color:#93c5fd">${spEscapeHtmlDb(hbaFile)}</code>. Line-by-line excerpts populate automatically on next agent telemetry cycle (v2.2.5+); to inspect locally on host run: <code style="color:#e2e8f0">grep -nE 'trust|md5|password|0\\.0\\.0\\.0|::/0' ${spEscapeHtmlDb(hbaFile)}</code>
+           </div>`;
+
+    drawer.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap">
+            <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap">
+                <span style="background:${sevBg}; color:${sevFg}; border:1px solid ${sevFg}55; font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:3px">${meta.severity}</span>
+                <strong style="font-size:11.5px; color:#fecaca">${spEscapeHtmlDb(meta.title)}</strong>
+                <code style="font-size:10px; color:#94a3b8">(${spEscapeHtmlDb(riskCode)})</code>
+            </div>
+            <button type="button" onclick="event.stopPropagation(); spToggleHbaRiskPanel(null, '${_spEscJsStr(cardDomId)}', '${_spEscJsStr(riskCode)}')" style="background:transparent; border:1px solid rgba(255,255,255,0.15); color:#cbd5e1; font-size:10px; padding:1px 7px; border-radius:4px; cursor:pointer">Close ✕</button>
+        </div>
+        <div style="margin-top:5px; font-size:11px; color:#e2e8f0; line-height:1.45">
+            <b>Impact:</b> ${spEscapeHtmlDb(meta.impact)}
+        </div>
+        <div style="margin-top:4px; font-size:10.5px; color:#cbd5e1">
+            <b>Config File:</b> <code style="color:#93c5fd">${spEscapeHtmlDb(hbaFile)}</code>
+        </div>
+        ${linesHtml}
+        <div style="margin-top:6px; font-size:10.5px; color:#86efac; background:rgba(16,185,129,0.08); border:1px solid rgba(16,185,129,0.25); padding:5px 8px; border-radius:4px">
+            <b>Recommended DBA Fix (Read-Only Advice):</b> ${spEscapeHtmlDb(meta.fix)}
+        </div>
+    `;
+    drawer.setAttribute('data-open-risk', riskCode);
+    drawer.style.display = 'block';
+}
+
+function spRenderDbInstances(containerId, countBadgeId, instances, options) {
     const box = document.getElementById(containerId);
     const badge = countBadgeId ? document.getElementById(countBadgeId) : null;
     const list = Array.isArray(instances) ? instances : [];
+    const opts = options || {};
+    const dbCtxId = opts.ctxId || (containerId === 'detail-db-instances-list' ? 'detail' : 'modal');
     if (badge) {
         badge.textContent = String(list.length);
     }
@@ -848,6 +985,12 @@ function spRenderDbInstances(containerId, countBadgeId, instances) {
     }
     if (!box) return;
 
+    if (!window._spDbContextState[dbCtxId]) {
+        window._spDbContextState[dbCtxId] = {};
+    }
+    window._spDbContextState[dbCtxId].instances = list;
+    spPopulateDbAlertsPortOptions(dbCtxId, list);
+
     if (list.length === 0) {
         box.innerHTML = `<div style="text-align:center; padding:22px; color:var(--text2); font-size:12px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.1); border-radius:6px">
             No database instances discovered on this host yet.<br>
@@ -856,7 +999,10 @@ function spRenderDbInstances(containerId, countBadgeId, instances) {
         return;
     }
 
-    box.innerHTML = list.map((inst) => {
+    box.innerHTML = list.map((inst, idx) => {
+        const cardDomId = `${containerId}-card-${idx}`;
+        window._spDbInstancesByDomId[cardDomId] = inst;
+
         const eng = spEscapeHtmlDb((inst.db_engine || 'unknown').toUpperCase());
         const port = inst.port ? spEscapeHtmlDb(inst.port) : 'N/A';
         const ver = inst.version ? `v${spEscapeHtmlDb(inst.version)}` : 'v?';
@@ -864,6 +1010,7 @@ function spRenderDbInstances(containerId, countBadgeId, instances) {
         const user = spEscapeHtmlDb(inst.user || 'unknown');
         const pstatus = String(inst.parser_status || '').toLowerCase();
         const isQueued = pstatus === 'adapter_queued';
+        const isContainerStdout = pstatus === 'container_stdout';
         const isReady = Boolean(inst.audit_ready);
 
         let statusColor = 'var(--amber)';
@@ -873,6 +1020,10 @@ function spRenderDbInstances(containerId, countBadgeId, instances) {
             statusColor = '#38bdf8';
             statusBg = 'rgba(56,189,248,0.16)';
             statusLabel = 'ADAPTER QUEUED (INVENTORY ONLY)';
+        } else if (isContainerStdout) {
+            statusColor = '#38bdf8';
+            statusBg = 'rgba(56,189,248,0.16)';
+            statusLabel = 'CONTAINER (STDOUT LOG)';
         } else if (isReady) {
             statusColor = 'var(--green)';
             statusBg = 'rgba(16,185,129,0.16)';
@@ -883,19 +1034,32 @@ function spRenderDbInstances(containerId, countBadgeId, instances) {
         const risksHtml = risks.length > 0
             ? `<div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:6px; align-items:center">
                 <span style="font-size:10.5px; color:#f87171; font-weight:700">pg_hba Posture Risks:</span>
-                ${risks.map(r => `<span style="background:rgba(239,68,68,0.18); color:#fca5a5; border:1px solid rgba(239,68,68,0.4); font-size:10px; padding:1px 6px; border-radius:4px; font-family:monospace">${spEscapeHtmlDb(r)}</span>`).join('')}
-               </div>`
+                ${risks.map(r => `<button type="button" onclick="spToggleHbaRiskPanel(this, '${_spEscJsStr(cardDomId)}', '${_spEscJsStr(r)}')" title="Click to inspect exact pg_hba.conf lines &amp; remediation" style="background:rgba(239,68,68,0.18); color:#fca5a5; border:1px solid rgba(239,68,68,0.45); font-size:10px; padding:2px 7px; border-radius:4px; font-family:monospace; cursor:pointer; display:inline-flex; align-items:center; gap:4px">${spEscapeHtmlDb(r)} <span style="opacity:0.75; font-size:9px">▾</span></button>`).join('')}
+                <span style="font-size:9.5px; color:#94a3b8">(click risk for line details)</span>
+               </div>
+               <div id="${cardDomId}-hba-drawer" data-open-risk="" style="display:none; margin-top:8px; background:rgba(239,68,68,0.08); border:1px solid rgba(239,68,68,0.35); border-radius:5px; padding:9px 11px"></div>`
             : '';
 
         const issues = Array.isArray(inst.readiness_issues) ? inst.readiness_issues : [];
-        const issuesHtml = (!isQueued && issues.length > 0)
-            ? `<div style="margin-top:8px; background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.28); border-radius:4px; padding:7px 10px; font-size:11px; color:#fcd34d">
+        let issuesHtml = '';
+        if (isContainerStdout) {
+            issuesHtml = `<div style="margin-top:8px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.28); border-radius:4px; padding:7px 10px; font-size:11px; color:#bae6fd">
+                <b>Container Runtime Mode:</b> ${spEscapeHtmlDb(issues[0] || 'Logs are written to Docker/container stdout rather than a host file.')}
+            </div>`;
+        } else if (!isQueued && issues.length > 0) {
+            const sqlParts = [];
+            if (issues.some(x => String(x).includes('logging_collector'))) sqlParts.push("ALTER SYSTEM SET logging_collector='on';");
+            if (issues.some(x => String(x).includes('log_connections'))) sqlParts.push("ALTER SYSTEM SET log_connections='on';");
+            if (issues.some(x => String(x).includes('log_disconnections'))) sqlParts.push("ALTER SYSTEM SET log_disconnections='on';");
+            if (issues.some(x => String(x).includes('log_statement'))) sqlParts.push("ALTER SYSTEM SET log_statement='ddl';");
+            const dbaSql = sqlParts.length ? `${sqlParts.join(' ')} SELECT pg_reload_conf();` : "ALTER SYSTEM SET log_connections='on'; ALTER SYSTEM SET log_disconnections='on'; ALTER SYSTEM SET log_statement='ddl'; SELECT pg_reload_conf();";
+            issuesHtml = `<div style="margin-top:8px; background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.28); border-radius:4px; padding:7px 10px; font-size:11px; color:#fcd34d">
                 <b>Missing Audit Settings:</b> ${issues.map(i => spEscapeHtmlDb(i)).join(' · ')}
                 <div style="margin-top:4px; font-family:monospace; font-size:10px; color:#cbd5e1; background:rgba(0,0,0,0.35); padding:4px 6px; border-radius:3px; overflow-x:auto">
-                    DBA Read-Only Guidance: ALTER SYSTEM SET logging_collector='on'; ALTER SYSTEM SET log_connections='on'; ALTER SYSTEM SET log_disconnections='on'; ALTER SYSTEM SET log_statement='ddl'; SELECT pg_reload_conf();
+                    DBA Read-Only Guidance: ${spEscapeHtmlDb(dbaSql)}
                 </div>
-               </div>`
-            : '';
+               </div>`;
+        }
 
         const pgMeta = (inst.db_engine || '').toLowerCase() === 'postgresql'
             ? `<div style="display:flex; flex-wrap:wrap; gap:10px; font-size:11px; color:var(--text2); margin-top:6px">
@@ -908,6 +1072,9 @@ function spRenderDbInstances(containerId, countBadgeId, instances) {
                </div>`
             : '';
 
+        const portNumAttr = inst.port ? Number(inst.port) : '';
+        const alertsBtnHtml = `<button type="button" onclick="event.stopPropagation(); spOpenDbAlertsForInstance('${_spEscJsStr(dbCtxId)}', '${portNumAttr}', '${_spEscJsStr(inst.instance_id || '')}')" title="Open DB Alerts filtered to ${inst.port ? 'Port ' + inst.port : 'this instance'}" style="background:rgba(168,85,247,0.16); color:#d8b4fe; border:1px solid rgba(168,85,247,0.45); font-size:10px; font-weight:700; padding:2px 8px; border-radius:4px; cursor:pointer">🚨 DB Alerts</button>`;
+
         return `<div style="background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-left:3px solid ${statusColor}; border-radius:6px; padding:12px 14px; margin-bottom:10px">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px">
                 <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap">
@@ -916,11 +1083,14 @@ function spRenderDbInstances(containerId, countBadgeId, instances) {
                     <span style="font-size:11px; color:var(--text2)">(${pid} · User: ${user})</span>
                     <span style="background:rgba(16,185,129,0.12); color:#6ee7b7; border:1px solid rgba(16,185,129,0.3); font-size:9.5px; font-weight:700; padding:1px 5px; border-radius:3px">100% READ-ONLY</span>
                 </div>
-                <span style="background:${statusBg}; color:${statusColor}; border:1px solid ${statusColor}55; font-size:10px; font-weight:700; padding:2px 8px; border-radius:4px">${statusLabel}</span>
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap">
+                    ${alertsBtnHtml}
+                    <span style="background:${statusBg}; color:${statusColor}; border:1px solid ${statusColor}55; font-size:10px; font-weight:700; padding:2px 8px; border-radius:4px">${statusLabel}</span>
+                </div>
             </div>
             <div style="margin-top:6px; font-size:11px; font-family:monospace; color:var(--text2)">
                 <div><b>Data Dir:</b> <span style="color:var(--text)">${spEscapeHtmlDb(inst.data_dir || 'N/A')}</span></div>
-                <div><b>Active Log:</b> <span style="color:var(--text)">${spEscapeHtmlDb(inst.active_log_file || 'None detected')}</span></div>
+                <div><b>Active Log:</b> <span style="color:var(--text)">${spEscapeHtmlDb(inst.active_log_file || (isContainerStdout ? 'Container stdout/stderr (no host log)' : 'None detected'))}</span></div>
             </div>
             ${pgMeta}
             ${risksHtml}
@@ -929,8 +1099,14 @@ function spRenderDbInstances(containerId, countBadgeId, instances) {
     }).join('');
 }
 
-async function spRefreshDbInstances(serverId, containerId = 'i3t-databases-list', countBadgeId = 'i3-db-count', sessionsContainerId = 'i3t-db-sessions-list', sessionsBadgeId = 'i3-db-sessions-count') {
+async function spRefreshDbInstances(serverId, containerId = 'i3t-databases-list', countBadgeId = 'i3-db-count', sessionsContainerId = 'i3t-db-sessions-list', sessionsBadgeId = 'i3-db-sessions-count', alertsMountId = null) {
     if (!serverId) return;
+    const dbCtxId = containerId === 'detail-db-instances-list' ? 'detail' : 'modal';
+    const resolvedAlertsMount = alertsMountId || (dbCtxId === 'detail' ? 'detail-db-alerts-panel' : 'i3t-db-alerts-panel');
+    if (!window._spDbContextState[dbCtxId]) window._spDbContextState[dbCtxId] = {};
+    window._spDbContextState[dbCtxId].serverId = serverId;
+    window._spDbContextState[dbCtxId].alertsMountId = resolvedAlertsMount;
+
     try {
         const [instRes, sessRes] = await Promise.all([
             apiFetch(`/api/servers/${serverId}/db-instances`),
@@ -938,12 +1114,550 @@ async function spRefreshDbInstances(serverId, containerId = 'i3t-databases-list'
                 ? apiFetch(`/api/servers/${serverId}/db-sessions?limit=100`).catch(() => ({ sessions: [] }))
                 : Promise.resolve(null),
         ]);
-        spRenderDbInstances(containerId, countBadgeId, (instRes && instRes.instances) || []);
+        spRenderDbInstances(containerId, countBadgeId, (instRes && instRes.instances) || [], { ctxId: dbCtxId });
         if (sessRes && document.getElementById(sessionsContainerId)) {
             spRenderDbSessions(sessionsContainerId, sessionsBadgeId, sessRes.sessions || []);
         }
+        if (document.getElementById(resolvedAlertsMount)) {
+            spEnsureDbAlertsMounted(dbCtxId, resolvedAlertsMount, serverId);
+            spLoadDbAlerts(dbCtxId, { silent: true });
+        }
     } catch (e) {
         console.warn('Failed to load DB SIEM inventory:', e);
+    }
+}
+
+function spSwitchDbSubView(ctxId, viewName) {
+    const invEl = document.getElementById(`${ctxId}-db-subview-inventory`);
+    const alEl = document.getElementById(`${ctxId}-db-subview-alerts`);
+    const btnInv = document.getElementById(`${ctxId}-db-tab-inventory`);
+    const btnAl = document.getElementById(`${ctxId}-db-tab-alerts`);
+    const showAlerts = viewName === 'alerts';
+    if (invEl) invEl.style.display = showAlerts ? 'none' : 'block';
+    if (alEl) alEl.style.display = showAlerts ? 'block' : 'none';
+    if (btnInv) {
+        btnInv.style.background = showAlerts ? 'transparent' : 'rgba(0,229,255,0.16)';
+        btnInv.style.color = showAlerts ? 'var(--text2, #94a3b8)' : 'var(--cyan, #22d3ee)';
+        btnInv.style.borderColor = showAlerts ? 'rgba(255,255,255,0.12)' : 'rgba(0,229,255,0.45)';
+    }
+    if (btnAl) {
+        btnAl.style.background = showAlerts ? 'rgba(168,85,247,0.24)' : 'transparent';
+        btnAl.style.color = showAlerts ? '#e9d5ff' : 'var(--text2, #94a3b8)';
+        btnAl.style.borderColor = showAlerts ? 'rgba(168,85,247,0.55)' : 'rgba(255,255,255,0.12)';
+    }
+    if (showAlerts) {
+        const st = (window._spDbContextState && window._spDbContextState[ctxId]) || {};
+        if (st.alertsMountId && st.serverId) {
+            spEnsureDbAlertsMounted(ctxId, st.alertsMountId, st.serverId);
+            spLoadDbAlerts(ctxId);
+        }
+    }
+}
+
+function spOpenDbAlertsForInstance(ctxId, port, instanceId) {
+    const st = (window._spDbContextState && window._spDbContextState[ctxId]) || {};
+    if (st.alertsMountId && st.serverId) {
+        spEnsureDbAlertsMounted(ctxId, st.alertsMountId, st.serverId);
+    }
+    const portSel = document.getElementById(`${ctxId}-db-al-port`);
+    if (portSel) {
+        if (port && Array.from(portSel.options).some(o => o.value === String(port))) {
+            portSel.value = String(port);
+        } else {
+            portSel.value = '';
+        }
+    }
+    spSwitchDbSubView(ctxId, 'alerts');
+}
+
+function spPopulateDbAlertsPortOptions(ctxId, instances, availablePorts) {
+    const portSel = document.getElementById(`${ctxId}-db-al-port`);
+    if (!portSel) return;
+    const prev = portSel.value;
+    const portMap = {};
+    (Array.isArray(instances) ? instances : []).forEach(inst => {
+        if (inst && inst.port) {
+            const eng = String(inst.db_engine || 'pg').toUpperCase();
+            const ver = inst.version ? ` v${inst.version}` : '';
+            portMap[String(inst.port)] = `PORT ${inst.port} (${eng}${ver})`;
+        }
+    });
+    (Array.isArray(availablePorts) ? availablePorts : []).forEach(p => {
+        if (p && !portMap[String(p)]) {
+            portMap[String(p)] = `PORT ${p}`;
+        }
+    });
+    const keys = Object.keys(portMap).sort((a, b) => Number(a) - Number(b));
+    portSel.innerHTML = `<option value="">All DB Ports</option>` + keys.map(k => `<option value="${spEscapeHtmlDb(k)}">${spEscapeHtmlDb(portMap[k])}</option>`).join('');
+    if (prev && portMap[prev]) portSel.value = prev;
+}
+
+function spEnsureDbAlertsMounted(ctxId, mountId, serverId) {
+    const box = document.getElementById(mountId);
+    if (!box) return;
+    if (!window._spDbContextState[ctxId]) window._spDbContextState[ctxId] = {};
+    const ctxState = window._spDbContextState[ctxId];
+    const switchedServer = Boolean(ctxState.mountedServerId && ctxState.mountedServerId !== serverId);
+    ctxState.serverId = serverId;
+    ctxState.mountedServerId = serverId;
+    ctxState.alertsMountId = mountId;
+    if (!ctxState.selectedIds || switchedServer) ctxState.selectedIds = new Set();
+    if (!ctxState.density) ctxState.density = 'compact';
+    if (!ctxState.page || switchedServer) ctxState.page = 1;
+
+    if (box.getAttribute('data-mounted') === '1') {
+        if (switchedServer) {
+            const pEl = document.getElementById(`${ctxId}-db-al-port`);
+            const rEl = document.getElementById(`${ctxId}-db-al-rule`);
+            if (pEl) pEl.value = '';
+            if (rEl) rEl.value = '';
+        }
+        spPopulateDbAlertsPortOptions(ctxId, ctxState.instances || [], ctxState.availablePorts || []);
+        return;
+    }
+    box.setAttribute('data-mounted', '1');
+    box.innerHTML = `
+        <div style="background:rgba(255,255,255,0.02); border:1px solid rgba(168,85,247,0.28); border-radius:8px; padding:12px 14px; margin-bottom:12px">
+            <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; justify-content:space-between">
+                <div style="display:flex; gap:9px; flex:1; flex-wrap:wrap; align-items:center">
+                    <div style="min-width:118px">
+                        <label style="display:block; margin-bottom:3px; font-size:10px; color:var(--text2); text-transform:uppercase">Status</label>
+                        <select id="${ctxId}-db-al-status" class="sp-filter-select" style="width:100%" onchange="spResetDbAlertsPageAndLoad('${ctxId}')">
+                            <option value="open" selected>Open (Default)</option>
+                            <option value="closed">Closed / Resolved</option>
+                            <option value="all">All Statuses</option>
+                        </select>
+                    </div>
+                    <div style="min-width:118px">
+                        <label style="display:block; margin-bottom:3px; font-size:10px; color:var(--text2); text-transform:uppercase">Read State</label>
+                        <select id="${ctxId}-db-al-read" class="sp-filter-select" style="width:100%" onchange="spResetDbAlertsPageAndLoad('${ctxId}')">
+                            <option value="all" selected>All Read/Unread</option>
+                            <option value="unread">Unread Only</option>
+                            <option value="read">Read Only</option>
+                        </select>
+                    </div>
+                    <div style="min-width:118px">
+                        <label style="display:block; margin-bottom:3px; font-size:10px; color:var(--text2); text-transform:uppercase">Severity</label>
+                        <select id="${ctxId}-db-al-sev" class="sp-filter-select" style="width:100%" onchange="spResetDbAlertsPageAndLoad('${ctxId}')">
+                            <option value="">All Severities</option>
+                            <option value="critical">Critical</option>
+                            <option value="high">High</option>
+                            <option value="warning">Warning</option>
+                            <option value="info">Info</option>
+                        </select>
+                    </div>
+                    <div style="min-width:126px">
+                        <label style="display:block; margin-bottom:3px; font-size:10px; color:var(--text2); text-transform:uppercase">Time Period</label>
+                        <select id="${ctxId}-db-al-days" class="sp-filter-select" style="width:100%" onchange="spResetDbAlertsPageAndLoad('${ctxId}')">
+                            <option value="90" selected>Last 90 Days (All)</option>
+                            <option value="1">Last 24 Hours</option>
+                            <option value="3">Last 3 Days</option>
+                            <option value="7">Last 7 Days</option>
+                            <option value="15">Last 15 Days</option>
+                            <option value="30">Last 30 Days</option>
+                        </select>
+                    </div>
+                    <div style="min-width:130px">
+                        <label style="display:block; margin-bottom:3px; font-size:10px; color:var(--text2); text-transform:uppercase">DB Port</label>
+                        <select id="${ctxId}-db-al-port" class="sp-filter-select" style="width:100%" onchange="spResetDbAlertsPageAndLoad('${ctxId}')">
+                            <option value="">All DB Ports</option>
+                        </select>
+                    </div>
+                    <div style="min-width:140px">
+                        <label style="display:block; margin-bottom:3px; font-size:10px; color:var(--text2); text-transform:uppercase">DB Rule</label>
+                        <select id="${ctxId}-db-al-rule" class="sp-filter-select" style="width:100%" onchange="spResetDbAlertsPageAndLoad('${ctxId}')">
+                            <option value="">All DB Rules</option>
+                        </select>
+                    </div>
+                    <div style="flex:1; min-width:165px">
+                        <label style="display:block; margin-bottom:3px; font-size:10px; color:var(--text2); text-transform:uppercase">Search DB Alerts</label>
+                        <input type="text" id="${ctxId}-db-al-search" placeholder="Rule, DB user, db, IP, port..." style="width:100%; background:var(--bg2, #0f172a); border:1px solid rgba(255,255,255,0.14); color:var(--text, #f8fafc); padding:5px 9px; border-radius:6px; font-size:11.5px; height:28px; box-sizing:border-box" onkeyup="spDebounceDbAlerts('${ctxId}')">
+                    </div>
+                </div>
+                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap">
+                    <div style="display:flex; background:rgba(0,0,0,0.3); border:1px solid rgba(255,255,255,0.1); border-radius:4px; padding:2px">
+                        <button type="button" id="${ctxId}-db-al-dens-compact" onclick="spSetDbAlertsDensity('${ctxId}', 'compact')" style="background:var(--cyan, #22d3ee); color:#000; border:none; padding:2px 7px; border-radius:3px; font-size:10.5px; font-weight:700; cursor:pointer">Compact</button>
+                        <button type="button" id="${ctxId}-db-al-dens-comfortable" onclick="spSetDbAlertsDensity('${ctxId}', 'comfortable')" style="background:transparent; color:var(--text2, #94a3b8); border:none; padding:2px 7px; border-radius:3px; font-size:10.5px; cursor:pointer">Comfortable</button>
+                    </div>
+                    <button type="button" class="btn btn-glass" style="font-size:11px; padding:4px 9px; height:28px" onclick="spLoadDbAlerts('${ctxId}')">🔄 Refresh</button>
+                    <button type="button" class="sp-filter-reset" style="height:28px" onclick="spResetDbAlertsFilters('${ctxId}')">↺ Reset</button>
+                </div>
+            </div>
+            <div id="${ctxId}-db-al-summary" style="margin-top:8px; font-size:11px; color:var(--text2); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px">
+                <span>Loading DB SIEM alerts...</span>
+            </div>
+        </div>
+        <div id="${ctxId}-db-al-bulk" class="sp-modal-bulk-bar" style="display:none; margin-bottom:8px">
+            <div class="sp-modal-bulk-left">
+                <label class="sp-select-all-label">
+                    <input type="checkbox" id="${ctxId}-db-al-select-all" class="inc-checkbox" onchange="spToggleDbAlertsSelectAll('${ctxId}', this)">
+                    <span>Select All</span>
+                </label>
+                <span id="${ctxId}-db-al-sel-count" class="sp-sel-count-pill">0 selected</span>
+            </div>
+            <div class="sp-modal-bulk-actions">
+                <button type="button" class="sp-bulk-btn sp-bulk-btn-close" onclick="spBulkDbAlertsAction('${ctxId}', 'close')" disabled>✓ Close Selected</button>
+                <button type="button" class="sp-bulk-btn sp-bulk-btn-fp" onclick="spBulkDbAlertsAction('${ctxId}', 'false_positive')" disabled>False Positive</button>
+                <button type="button" class="sp-bulk-btn sp-bulk-btn-tp" onclick="spBulkDbAlertsAction('${ctxId}', 'true_positive')" disabled>True Positive</button>
+                <button type="button" class="sp-bulk-btn" onclick="spBulkDbAlertsAction('${ctxId}', 'reopen')" disabled>Reopen</button>
+                <button type="button" class="sp-bulk-btn" onclick="spClearDbAlertsSelection('${ctxId}')" disabled>Clear</button>
+            </div>
+        </div>
+        <div id="${ctxId}-db-al-list" class="density-compact" style="display:flex; flex-direction:column; gap:5px"></div>
+    `;
+    spPopulateDbAlertsPortOptions(ctxId, ctxState.instances || [], ctxState.availablePorts || []);
+}
+
+let _spDbAlertSearchTimers = {};
+function spDebounceDbAlerts(ctxId) {
+    clearTimeout(_spDbAlertSearchTimers[ctxId]);
+    _spDbAlertSearchTimers[ctxId] = setTimeout(() => spResetDbAlertsPageAndLoad(ctxId), 260);
+}
+
+function spResetDbAlertsPageAndLoad(ctxId) {
+    if (window._spDbContextState && window._spDbContextState[ctxId]) {
+        window._spDbContextState[ctxId].page = 1;
+    }
+    spLoadDbAlerts(ctxId);
+}
+
+function spResetDbAlertsFilters(ctxId) {
+    const ids = {
+        [`${ctxId}-db-al-status`]: 'open',
+        [`${ctxId}-db-al-read`]: 'all',
+        [`${ctxId}-db-al-sev`]: '',
+        [`${ctxId}-db-al-days`]: '90',
+        [`${ctxId}-db-al-port`]: '',
+        [`${ctxId}-db-al-rule`]: '',
+        [`${ctxId}-db-al-search`]: '',
+    };
+    Object.entries(ids).forEach(([id, val]) => {
+        const el = document.getElementById(id);
+        if (el) el.value = val;
+    });
+    spResetDbAlertsPageAndLoad(ctxId);
+}
+
+function spSetDbAlertsDensity(ctxId, mode) {
+    const st = window._spDbContextState[ctxId];
+    if (!st) return;
+    st.density = mode === 'comfortable' ? 'comfortable' : 'compact';
+    const listEl = document.getElementById(`${ctxId}-db-al-list`);
+    if (listEl) listEl.className = `density-${st.density}`;
+    const btnC = document.getElementById(`${ctxId}-db-al-dens-compact`);
+    const btnF = document.getElementById(`${ctxId}-db-al-dens-comfortable`);
+    if (btnC && btnF) {
+        const isC = st.density === 'compact';
+        btnC.style.background = isC ? 'var(--cyan, #22d3ee)' : 'transparent';
+        btnC.style.color = isC ? '#000' : 'var(--text2, #94a3b8)';
+        btnF.style.background = !isC ? 'var(--cyan, #22d3ee)' : 'transparent';
+        btnF.style.color = !isC ? '#000' : 'var(--text2, #94a3b8)';
+    }
+}
+
+async function spLoadDbAlerts(ctxId, opts) {
+    const st = window._spDbContextState && window._spDbContextState[ctxId];
+    if (!st || !st.serverId) return;
+    const silent = opts && opts.silent;
+    const listEl = document.getElementById(`${ctxId}-db-al-list`);
+    const summaryEl = document.getElementById(`${ctxId}-db-al-summary`);
+    if (listEl && !silent) {
+        listEl.innerHTML = `<div style="text-align:center; padding:26px; color:var(--text2); font-size:12px">Loading DB SIEM alerts...</div>`;
+    }
+
+    const status = document.getElementById(`${ctxId}-db-al-status`)?.value || 'open';
+    const read = document.getElementById(`${ctxId}-db-al-read`)?.value || 'all';
+    const sev = document.getElementById(`${ctxId}-db-al-sev`)?.value || '';
+    const days = document.getElementById(`${ctxId}-db-al-days`)?.value || '90';
+    const port = document.getElementById(`${ctxId}-db-al-port`)?.value || '';
+    const rule = document.getElementById(`${ctxId}-db-al-rule`)?.value || '';
+    const q = (document.getElementById(`${ctxId}-db-al-search`)?.value || '').trim();
+
+    let url = `/api/servers/${st.serverId}/db-alerts?limit=100&status=${encodeURIComponent(status)}&read=${encodeURIComponent(read)}`;
+    if (sev) url += `&severity=${encodeURIComponent(sev)}`;
+    if (days) url += `&days=${encodeURIComponent(days)}`;
+    if (port) url += `&port=${encodeURIComponent(port)}`;
+    if (rule) url += `&alert_type=${encodeURIComponent(rule)}`;
+    if (q) url += `&q=${encodeURIComponent(q)}`;
+
+    try {
+        const res = await apiFetch(url);
+        const items = Array.isArray(res.items) ? res.items : [];
+        st.items = items;
+        st.availablePorts = res.available_ports || [];
+        spPopulateDbAlertsPortOptions(ctxId, st.instances || [], st.availablePorts);
+
+        const ruleSel = document.getElementById(`${ctxId}-db-al-rule`);
+        if (ruleSel && Array.isArray(res.available_rules)) {
+            const curRule = ruleSel.value;
+            const rules = Array.from(new Set(res.available_rules)).sort();
+            ruleSel.innerHTML = `<option value="">All DB Rules</option>` + rules.map(r => `<option value="${spEscapeHtmlDb(r)}">${spEscapeHtmlDb(r)}</option>`).join('');
+            if (curRule && rules.includes(curRule)) ruleSel.value = curRule;
+        }
+
+        const tabOpenBadge = document.getElementById(`${ctxId}-db-alerts-tab-badge`);
+        if (tabOpenBadge) {
+            tabOpenBadge.textContent = String(res.open_count ?? items.length);
+        }
+        if (summaryEl) {
+            summaryEl.innerHTML = `<span>Showing <strong style="color:var(--text)">${items.length}</strong> of <strong>${res.total ?? items.length}</strong> DB alert(s) &middot; Open: <strong style="color:#f59e0b">${res.open_count ?? 0}</strong> &middot; Unread: <strong style="color:var(--cyan)">${res.unread_count ?? 0}</strong></span>`;
+        }
+        spRenderDbAlertsList(ctxId, items);
+    } catch (e) {
+        if (listEl) {
+            listEl.innerHTML = `<div style="text-align:center; padding:22px; color:#f87171; font-size:12px">Failed to load DB alerts: ${spEscapeHtmlDb(e.message || 'Error')}</div>`;
+        }
+    }
+}
+
+function spSyncDbAlertsBulkBar(ctxId) {
+    const st = window._spDbContextState && window._spDbContextState[ctxId];
+    if (!st) return;
+    const bulkBar = document.getElementById(`${ctxId}-db-al-bulk`);
+    if (!bulkBar) return;
+    const items = st.items || [];
+    bulkBar.style.display = items.length > 0 ? 'flex' : 'none';
+    const visibleIds = new Set(items.filter(x => x.row_kind !== 'alert').map(x => Number(x.id)));
+    const selCount = Array.from(st.selectedIds || []).filter(id => visibleIds.has(id)).length;
+    const countPill = document.getElementById(`${ctxId}-db-al-sel-count`);
+    if (countPill) countPill.textContent = `${selCount} selected`;
+    bulkBar.querySelectorAll('.sp-bulk-btn').forEach(b => { b.disabled = selCount === 0; });
+    const master = document.getElementById(`${ctxId}-db-al-select-all`);
+    if (master) {
+        master.checked = visibleIds.size > 0 && selCount === visibleIds.size;
+        master.indeterminate = selCount > 0 && selCount < visibleIds.size;
+    }
+}
+
+function spToggleDbAlertSelect(ctxId, incId, cb, ev) {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    const st = window._spDbContextState[ctxId];
+    if (!st) return;
+    if (!st.selectedIds) st.selectedIds = new Set();
+    if (cb && cb.checked) st.selectedIds.add(Number(incId));
+    else st.selectedIds.delete(Number(incId));
+    spSyncDbAlertsBulkBar(ctxId);
+}
+
+function spToggleDbAlertsSelectAll(ctxId, master) {
+    const st = window._spDbContextState[ctxId];
+    if (!st) return;
+    if (!st.selectedIds) st.selectedIds = new Set();
+    const items = st.items || [];
+    items.forEach(it => {
+        if (it.row_kind !== 'alert') {
+            if (master && master.checked) st.selectedIds.add(Number(it.id));
+            else st.selectedIds.delete(Number(it.id));
+        }
+    });
+    const listEl = document.getElementById(`${ctxId}-db-al-list`);
+    if (listEl) {
+        listEl.querySelectorAll('.db-al-cb').forEach(c => {
+            c.checked = st.selectedIds.has(Number(c.dataset.id));
+        });
+    }
+    spSyncDbAlertsBulkBar(ctxId);
+}
+
+function spClearDbAlertsSelection(ctxId) {
+    const st = window._spDbContextState[ctxId];
+    if (!st || !st.selectedIds) return;
+    st.selectedIds.clear();
+    const listEl = document.getElementById(`${ctxId}-db-al-list`);
+    if (listEl) listEl.querySelectorAll('.db-al-cb').forEach(c => { c.checked = false; });
+    spSyncDbAlertsBulkBar(ctxId);
+}
+
+function spToggleDbAlertExpand(ctxId, cardId, evObj) {
+    if (evObj && evObj.target && (evObj.target.closest('input[type="checkbox"]') || evObj.target.closest('button'))) {
+        if (!evObj.target.closest('.inc-expand-btn')) return;
+    }
+    const card = document.getElementById(cardId);
+    if (!card) return;
+    const wasOpen = card.classList.contains('expanded');
+    const listEl = document.getElementById(`${ctxId}-db-al-list`);
+    if (listEl) {
+        listEl.querySelectorAll('.inc-row-container.expanded').forEach(el => el.classList.remove('expanded'));
+    }
+    if (!wasOpen) card.classList.add('expanded');
+}
+
+function spRenderDbEvidenceBoxHtml(inc, ev) {
+    if (!ev || typeof ev !== 'object' || Object.keys(ev).length === 0) return '';
+    const descText = (inc.message || inc.description || '').trim();
+    const titleText = inc.title || inc.alert_type || 'DB Security Alert';
+    const hbaDetails = Array.isArray(ev.hba_risk_details) ? ev.hba_risk_details : [];
+
+    return `<div class="inc-evidence-box">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
+            <span style="font-weight:700; color:#c084fc; letter-spacing:0.5px; font-size:11px">
+                DB SIEM EVIDENCE &amp; ATTRIBUTION <span style="color:var(--muted, #94a3b8); font-weight:normal; font-size:10px;">(Rule ${spEscapeHtmlDb(ev.rule_id || inc.alert_type || 'DB-SIEM')})</span>
+            </span>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap">
+                ${ev.mitre ? `<span class="badge" style="font-size:9.5px; background:rgba(168,85,247,0.16); color:#e9d5ff; border:1px solid rgba(168,85,247,0.4)">${spEscapeHtmlDb(ev.mitre)}</span>` : ''}
+                ${ev.network_zone ? `<span style="font-size:10.5px; color:var(--text2)">Zone: <b style="color:${ev.network_zone === 'INTERNAL' ? 'var(--green)' : '#f87171'}">${spEscapeHtmlDb(ev.network_zone)}</b></span>` : ''}
+            </div>
+        </div>
+        <div class="inc-attr-bar" style="display:flex; flex-wrap:wrap; gap:10px">
+            ${ev.db_engine ? `<span><b>Engine:</b> <code style="color:#c084fc">${spEscapeHtmlDb(String(ev.db_engine).toUpperCase())}</code></span>` : ''}
+            ${ev.port ? `<span><b>Port:</b> <code class="inc-code-blue">${spEscapeHtmlDb(ev.port)}</code></span>` : ''}
+            ${ev.db_user ? `<span><b>DB User:</b> <code class="inc-code-blue">${spEscapeHtmlDb(ev.db_user)}</code></span>` : ''}
+            ${ev.db_name ? `<span><b>Database:</b> <code style="color:#6ee7b7">${spEscapeHtmlDb(ev.db_name)}</code></span>` : ''}
+            ${ev.public_ip ? `<span><b>Public IP:</b> <code class="inc-code-green">${spEscapeHtmlDb(ev.public_ip)}</code></span>` : ''}
+            ${(ev.source_ip && ev.source_ip !== ev.public_ip) ? `<span><b>Client IP:</b> <code class="inc-code-amber">${spEscapeHtmlDb(ev.source_ip)}</code></span>` : ''}
+            ${ev.log_source ? `<span><b>Log Source:</b> <code style="color:#94a3b8">${spEscapeHtmlDb(ev.log_source)}</code></span>` : ''}
+        </div>
+        <div style="color:var(--text); margin-top:6px; margin-bottom:4px; font-size:11.5px"><b>Why it fired:</b> ${spEscapeHtmlDb(ev.why_it_fired || descText || titleText)}</div>
+        ${ev.matched_value ? `<div style="font-size:11px; color:var(--green-1, #34d399); margin:3px 0"><b>Matched Pattern:</b> <code style="color:var(--text); background:rgba(0,0,0,0.3); padding:1px 5px; border-radius:3px">${spEscapeHtmlDb(ev.matched_value)}</code></div>` : ''}
+        ${ev.raw_log_redacted ? `<div class="inc-raw-log" style="margin-top:6px"><b>Redacted Log Excerpt:</b> ${spEscapeHtmlDb(ev.raw_log_redacted)}</div>` : ''}
+        ${hbaDetails.length > 0 ? `<div style="margin-top:6px; font-size:10.5px; font-family:monospace; color:#cbd5e1; background:rgba(0,0,0,0.3); padding:6px 8px; border-radius:4px">
+            <b style="color:#fca5a5">pg_hba.conf Offending Entries:</b>
+            ${hbaDetails.slice(0, 8).map(d => `<div>:${spEscapeHtmlDb(d.line)} — type=${spEscapeHtmlDb(d.type)} scope=${spEscapeHtmlDb(d.scope)} auth=${spEscapeHtmlDb(d.auth)} <span style="color:#f87171">[${spEscapeHtmlDb((d.risks || []).join(', '))}]</span></div>`).join('')}
+        </div>` : ''}
+    </div>`;
+}
+
+function spRenderDbAlertsList(ctxId, items) {
+    const listEl = document.getElementById(`${ctxId}-db-al-list`);
+    const st = window._spDbContextState && window._spDbContextState[ctxId];
+    if (!listEl || !st) return;
+
+    if (!items || items.length === 0) {
+        listEl.innerHTML = `<div style="text-align:center; padding:28px; color:var(--text2); font-size:12px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.1); border-radius:6px">
+            ✅ No DB SIEM alerts match the current filters.
+        </div>`;
+        spSyncDbAlertsBulkBar(ctxId);
+        return;
+    }
+
+    listEl.className = `density-${st.density || 'compact'}`;
+    listEl.innerHTML = items.map((inc) => {
+        const cardId = `${ctxId}-db-al-card-${inc.id}`;
+        const sev = String(inc.severity || 'warning').toLowerCase();
+        let sevBg = 'var(--blue-tint, rgba(59,130,246,0.16))';
+        let sevFg = 'var(--blue, #60a5fa)';
+        let sevLabel = 'INFO';
+        if (sev === 'critical') {
+            sevBg = 'var(--red-tint, rgba(239,68,68,0.18))';
+            sevFg = 'var(--red, #f87171)';
+            sevLabel = 'CRITICAL';
+        } else if (sev === 'high') {
+            sevBg = 'rgba(249,115,22,0.16)';
+            sevFg = '#fb923c';
+            sevLabel = 'HIGH';
+        } else if (sev === 'warning' || sev === 'medium' || sev === 'warn') {
+            sevBg = 'var(--amber-tint, rgba(245,158,11,0.16))';
+            sevFg = 'var(--amber, #fbbf24)';
+            sevLabel = 'WARNING';
+        }
+
+        const stStr = String(inc.status || (inc.is_resolved ? 'closed' : 'open')).toLowerCase();
+        const isClosed = stStr === 'closed' || stStr === 'resolved';
+        const stBg = isClosed ? 'var(--green-tint, rgba(16,185,129,0.16))' : 'var(--red-tint, rgba(239,68,68,0.16))';
+        const stFg = isClosed ? 'var(--green, #34d399)' : 'var(--red, #f87171)';
+        const isRead = inc.is_read === true;
+        const occ = parseInt(inc.occurrences, 10) || 1;
+        const ev = (typeof inc.evidence_data === 'object' && inc.evidence_data) ? inc.evidence_data : {};
+        const portTag = inc.db_port || ev.port ? `PORT ${inc.db_port || ev.port}` : (ev.db_user ? `User: ${ev.db_user}` : '');
+        const timeRef = inc.last_seen || inc.created_at;
+        const fullDate = timeRef ? new Date(timeRef).toLocaleString() : 'recently';
+        const ageLabel = inc.last_seen_ago || inc.created_at_ago || fullDate;
+        const titleText = inc.title || inc.alert_type || 'Database Security Alert';
+        const descText = (inc.description || inc.message || '').trim();
+        const isSel = st.selectedIds && st.selectedIds.has(Number(inc.id));
+        const canBulk = inc.row_kind !== 'alert';
+        const aiHtml = (canBulk && window.AiAnalysisComponent) ? window.AiAnalysisComponent.renderPanelHtml(inc.id, 'incident', inc.severity) : '';
+
+        return `
+        <div class="inc-row-container" id="${cardId}" style="background:rgba(168,85,247,0.05); border:1px solid rgba(168,85,247,0.18); border-radius:6px">
+            <div class="inc-compact-row" style="border-left-color:#a855f7" onclick="spToggleDbAlertExpand('${ctxId}', '${cardId}', event)">
+                <input type="checkbox" class="inc-checkbox db-al-cb" data-id="${inc.id}" ${isSel ? 'checked' : ''} ${canBulk ? '' : 'disabled'} onclick="spToggleDbAlertSelect('${ctxId}', ${inc.id}, this, event)">
+                <span class="unread-dot ${isRead ? 'read-placeholder' : ''}" title="${isRead ? 'Read' : 'Unread'}"></span>
+                <span class="badge" style="background:${sevBg}; color:${sevFg}; font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px; border:1px solid ${sevFg}40">${sevLabel}</span>
+                <span class="badge" style="background:${stBg}; color:${stFg}; font-size:10px; font-weight:600; padding:2px 6px; border-radius:4px">${stStr.toUpperCase()}</span>
+                <span class="badge" style="background:rgba(168,85,247,0.18); color:#c084fc; border:1px solid rgba(168,85,247,0.45); font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:4px">🗄️ DB SIEM</span>
+                ${occ > 1 ? `<span class="badge" style="background:rgba(255,255,255,0.06); color:var(--text); border:1px solid rgba(255,255,255,0.15); font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; font-family:monospace">x${occ}</span>` : ''}
+                <span style="font-size:11px; color:var(--text2); font-family:monospace; flex-shrink:0">#${canBulk ? 'INC' : 'ALT'}-${inc.id}</span>
+                <div class="inc-title-col" title="${spEscapeHtmlDb(titleText)}">
+                    <span class="${isRead ? 'inc-title-normal' : 'inc-title-bold'}">${spEscapeHtmlDb(titleText)}</span>
+                    ${descText ? `<span class="inc-desc-muted"> &mdash; ${spEscapeHtmlDb(descText)}</span>` : ''}
+                </div>
+                ${portTag ? `<span style="font-size:10.5px; color:#d8b4fe; font-family:monospace; white-space:nowrap; flex-shrink:0">${spEscapeHtmlDb(portTag)}</span>` : ''}
+                <span style="font-size:11px; color:var(--text2); font-family:monospace; white-space:nowrap; flex-shrink:0" title="${spEscapeHtmlDb(fullDate)}">${spEscapeHtmlDb(ageLabel)}</span>
+                <button type="button" class="btn btn-glass inc-expand-btn" onclick="spToggleDbAlertExpand('${ctxId}', '${cardId}', event)" style="padding:3px 6px; border:none; background:transparent; color:var(--text2); cursor:pointer" title="Expand details">
+                    <svg class="chevron-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                </button>
+            </div>
+            <div class="inc-details-panel">
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; margin-bottom:10px">
+                    <div style="flex:1; min-width:220px">
+                        <div style="font-size:14px; font-weight:700; color:var(--text); margin-bottom:4px">${spEscapeHtmlDb(titleText)}</div>
+                        <div style="font-size:12px; color:var(--text2); line-height:1.5">${spEscapeHtmlDb(descText)}</div>
+                        ${occ > 1 ? `<div style="font-size:11px; color:#34d399; margin-top:5px; font-weight:600">🔄 Aggregated: ${occ} occurrences (${inc.first_seen ? spEscapeHtmlDb(new Date(inc.first_seen).toLocaleString()) : ''} – ${inc.last_seen ? spEscapeHtmlDb(new Date(inc.last_seen).toLocaleString()) : ''})</div>` : ''}
+                    </div>
+                    ${canBulk ? `<div style="display:flex; gap:6px; flex-wrap:wrap; flex-shrink:0">
+                        ${!isClosed
+                            ? `<button type="button" class="btn btn-glass" onclick="spSingleDbAlertAction('${ctxId}', ${inc.id}, 'close')" style="font-size:11px; padding:4px 10px; color:var(--green); border-color:var(--green)">✓ Mark Closed</button>
+                               <button type="button" class="btn btn-glass" onclick="spSingleDbAlertAction('${ctxId}', ${inc.id}, 'false_positive')" style="font-size:11px; padding:4px 10px">False Positive</button>
+                               <button type="button" class="btn btn-glass" onclick="spSingleDbAlertAction('${ctxId}', ${inc.id}, 'true_positive')" style="font-size:11px; padding:4px 10px; color:#f87171; border-color:#f87171">True Positive</button>`
+                            : `<button type="button" class="btn btn-glass" onclick="spSingleDbAlertAction('${ctxId}', ${inc.id}, 'reopen')" style="font-size:11px; padding:4px 10px; color:var(--cyan); border-color:var(--cyan)">Reopen</button>`}
+                    </div>` : ''}
+                </div>
+                ${spRenderDbEvidenceBoxHtml(inc, ev)}
+                <div style="display:flex; gap:18px; flex-wrap:wrap; font-size:11px; color:var(--text2); border-top:1px solid rgba(255,255,255,0.08); padding-top:8px; margin-top:8px">
+                    <span>Rule Type: <strong style="color:var(--text)">${spEscapeHtmlDb(inc.alert_type || 'DB_SIEM')}</strong></span>
+                    <span>Assigned: <strong style="color:var(--text)">${spEscapeHtmlDb(inc.assigned_to || 'Unassigned')}</strong></span>
+                    <span>Logged: <span style="font-family:monospace">${spEscapeHtmlDb(fullDate)}</span></span>
+                </div>
+                ${aiHtml}
+            </div>
+        </div>`;
+    }).join('');
+    spSyncDbAlertsBulkBar(ctxId);
+}
+
+async function spSingleDbAlertAction(ctxId, incId, action) {
+    let reason = '';
+    if (action === 'false_positive' || action === 'true_positive') {
+        const promptMsg = action === 'false_positive' ? 'Enter reason for False Positive:' : 'Enter notes for True Positive investigation:';
+        const val = prompt(promptMsg);
+        if (val === null) return;
+        reason = val;
+    }
+    try {
+        await apiFetch('/api/alerts/bulk-action', {
+            method: 'POST',
+            body: JSON.stringify({ ids: [incId], action, reason, note: reason || 'Updated from DB SIEM panel' }),
+        });
+        if (typeof showToast === 'function') showToast(`DB Alert updated (${action.replace('_', ' ')})`, 'success');
+        await spLoadDbAlerts(ctxId, { silent: true });
+        if (typeof loadServers === 'function') loadServers({ silent: true });
+    } catch (e) {
+        if (typeof showToast === 'function') showToast('Action failed: ' + (e.message || 'Error'), 'error');
+    }
+}
+
+async function spBulkDbAlertsAction(ctxId, action) {
+    const st = window._spDbContextState && window._spDbContextState[ctxId];
+    if (!st || !st.selectedIds || st.selectedIds.size === 0) return;
+    const ids = Array.from(st.selectedIds);
+    let reason = '';
+    if (action === 'false_positive' || action === 'true_positive') {
+        const val = prompt(action === 'false_positive' ? `False Positive reason for ${ids.length} alert(s):` : `True Positive note for ${ids.length} alert(s):`);
+        if (val === null) return;
+        reason = val;
+    }
+    try {
+        await apiFetch('/api/alerts/bulk-action', {
+            method: 'POST',
+            body: JSON.stringify({ ids, action, reason, note: reason || 'Bulk DB SIEM triage' }),
+        });
+        st.selectedIds.clear();
+        if (typeof showToast === 'function') showToast(`Updated ${ids.length} DB alert(s)`, 'success');
+        await spLoadDbAlerts(ctxId, { silent: true });
+        if (typeof loadServers === 'function') loadServers({ silent: true });
+    } catch (e) {
+        if (typeof showToast === 'function') showToast('Bulk action failed: ' + (e.message || 'Error'), 'error');
     }
 }
 
@@ -981,19 +1695,22 @@ function spRenderAssetCardDbStrip(s) {
     const dotTitle = allQueued ? 'Inventory only (read-only adapter queued)' : (allReady ? 'DB Audit Ready (100% Read-Only)' : 'DB Audit Config Needed (check Databases tab)');
 
     const dbAlerts = Number(s.db_alert_count || 0);
+    const sid = Number(s.id || 0);
     const alertBg = dbAlerts > 0 ? 'rgba(168,85,247,0.22)' : 'rgba(148,163,184,0.12)';
     const alertFg = dbAlerts > 0 ? '#c084fc' : '#94a3b8';
     const alertBdr = dbAlerts > 0 ? 'rgba(168,85,247,0.45)' : 'rgba(148,163,184,0.25)';
     const alertTxt = dbAlerts > 0 ? `${dbAlerts} DB Alert${dbAlerts > 1 ? 's' : ''}` : '0 DB';
+    const stripClick = sid ? `event.stopPropagation(); if (typeof openImage3Modal === 'function') openImage3Modal(${sid}, { initialTab: 'databases' });` : '';
+    const alertClick = sid ? `event.stopPropagation(); if (typeof openImage3Modal === 'function') openImage3Modal(${sid}, { initialTab: 'databases', dbSection: 'alerts' });` : '';
 
-    return `<div class="sp-card-db-strip" style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:7px; padding:4px 8px; border-radius:5px; background:rgba(168,85,247,0.08); border:1px solid rgba(168,85,247,0.26); font-size:10px; font-family:var(--font-mono, monospace);">
+    return `<div class="sp-card-db-strip" ${stripClick ? `onclick="${stripClick}"` : ''} style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:7px; padding:4px 8px; border-radius:5px; background:rgba(168,85,247,0.08); border:1px solid rgba(168,85,247,0.26); font-size:10px; font-family:var(--font-mono, monospace); cursor:pointer;">
         <div style="display:flex; align-items:center; gap:5px; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;" title="${_spEsc(dotTitle)}">
             <span style="width:7px; height:7px; border-radius:50%; background:${dotColor}; flex-shrink:0; display:inline-block;"></span>
             <span style="color:#c084fc; font-weight:700;">${_spEsc(engTag + verStr)}</span>
             <span style="color:var(--text-sub, #94a3b8); overflow:hidden; text-overflow:ellipsis;">${_spEsc(portLabel)}</span>
             ${list.length > 1 ? `<span style="color:#a78bfa; font-weight:700;">(${list.length})</span>` : ''}
         </div>
-        <span style="background:${alertBg}; color:${alertFg}; border:1px solid ${alertBdr}; padding:1px 5px; border-radius:4px; font-weight:700; flex-shrink:0;">${alertTxt}</span>
+        <button type="button" ${alertClick ? `onclick="${alertClick}"` : ''} title="Open DB SIEM alerts for this asset" style="background:${alertBg}; color:${alertFg}; border:1px solid ${alertBdr}; padding:1px 6px; border-radius:4px; font-weight:700; flex-shrink:0; font-size:10px; font-family:inherit; cursor:pointer;">${alertTxt}</button>
     </div>`;
 }
 
