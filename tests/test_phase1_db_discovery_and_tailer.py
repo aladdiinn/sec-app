@@ -653,6 +653,44 @@ class TestPhase1DbDiscoveryAndTailer(unittest.TestCase):
         self.assertIn("hba_open_cidr", risks_i)
         self.assertEqual(len(details_i), 2)
 
+    def test_bracketed_prefix_timestamp_and_per_user_connection_isolation(self):
+        c_dir = os.path.join(self.tmpdir, "bracket_pg")
+        log_f = _create_mock_pg_cluster(c_dir, "14", 6412, 3178)
+        _reset_agent_db_state(agent_extracted, os.path.join(self.tmpdir, "br_chk.json"))
+        fake_procs = {
+            os.path.normpath(c_dir): {"pid": 3178, "user": "postgres", "data_dir": c_dir, "config_file": "", "port": 6412, "containerized": False}
+        }
+        with patch.object(agent_extracted, "DB_PG_DATA_GLOBS", ()), \
+             patch.object(agent_extracted, "_scan_proc_for_databases", return_value=(fake_procs, [])):
+            agent_extracted.collect_db_siem_telemetry(force_discovery=True)
+            agent_extracted.commit_db_checkpoint()
+
+            # Write 110 mdm_deployment connection lines (+ connection received noise) AND 1 postgres admin session
+            with open(log_f, "a", encoding="utf-8") as f:
+                for i in range(60):
+                    f.write(f"[2026-12-17 17:47:10.000 IST]mdm_deployment@[local]->meter:[unknown] [{1000+i}] LOG:  connection received: host=[local]\n")
+                    f.write(f"[2026-12-17 17:47:10.050 IST]mdm_deployment@[local]->meter:[unknown] [{1000+i}] LOG:  connection authorized: user=mdm_deployment database=meterdata_bescom\n")
+                    f.write(f"[2026-12-17 17:47:39.050 IST]mdm_deployment@[local]->meter:app [{1000+i}] LOG:  disconnection: session time: 0:00:29.000 user=mdm_deployment database=meterdata_bescom host=[local]\n")
+                f.write('[2026-12-17 17:47:36.492 IST]root@[local]->root:[unknown] [3178393] FATAL:  role "root" does not exist\n')
+                f.write('[2026-12-17 17:47:46.428 IST]postgres@[local]->postgres:[unknown] [3178435] LOG:  connection authorized: user=postgres database=postgres application_name=psql\n')
+                f.write('[2026-12-17 17:50:33.309 IST]postgres@[local]->postgres:psql [3178435] LOG:  disconnection: session time: 0:02:46.881 user=postgres database=postgres host=[local]\n')
+
+            res = agent_extracted.collect_db_siem_telemetry(force_discovery=True)
+            evts = res["db_logs"]
+            # Must NOT contain connection received noise
+            self.assertFalse(any("connection received:" in e["excerpt"] for e in evts))
+            # postgres login & disconnect MUST survive despite mdm_deployment exceeding 100/min PG_CONNECTION limit, WITH exact bracketed timestamps!
+            pg_authz = [e for e in evts if "user=postgres database=postgres" in e["excerpt"] and "connection authorized" in e["excerpt"]]
+            self.assertEqual(len(pg_authz), 1)
+            self.assertEqual(pg_authz[0]["timestamp"], "2026-12-17 17:47:46.428 IST")
+            self.assertEqual(pg_authz[0]["priority"], 1)
+            # Inline agent regex parity check on bracketed timestamp
+            m_inline = self.inline_ns["_PG_RECORD_LEVEL_RE"].match(
+                '[2026-12-17 17:47:46.428 IST]postgres@[local]->postgres:[unknown] [3178435] LOG:  connection authorized: user=postgres database=postgres'
+            )
+            self.assertIsNotNone(m_inline)
+            self.assertEqual(m_inline.group(1), "2026-12-17 17:47:46.428 IST")
+
 
 if __name__ == "__main__":
     unittest.main()

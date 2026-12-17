@@ -12349,7 +12349,7 @@ _db_rate_counters = {{}}
 _db_siem_managed_paths = set()
 
 _PG_RECORD_LEVEL_RE = re.compile(
-    r'^(?:(\\d{{4}}-\\d{{2}}-\\d{{2}}[ T]\\d{{2}}:\\d{{2}}:\\d{{2}}(?:[.,]\\d+)?(?:\\s+[A-Z0-9:+-]{{2,8}})?)\\s+)?'
+    r'^(?:\\[?(\\d{{4}}-\\d{{2}}-\\d{{2}}[ T]\\d{{2}}:\\d{{2}}:\\d{{2}}(?:[.,]\\d+)?(?:\\s+[A-Z0-9:+-]{{2,8}})?)\\]?\\s*)?'
     r'(?:[^\\n]*?\\[(\\d+)\\](?:\\s+\\[[^\\]]*\\])?\\s+)?'
     r'(?:[^\\s:]{{1,64}}@[^\\s:]{{1,64}}\\s+)?'
     r'(?:\\[[^\\]]{{1,48}}\\]\\s+)?'
@@ -12380,7 +12380,10 @@ _PG_CRIT_AUTH_EXEC_RE = re.compile(
     r'copy\\b[^\\n]*\\bprogram\\b|alter\\s+system\\b',
     re.I,
 )
-_PG_CONNECTION_RE = re.compile(r'^(?:connection authorized:|connection received:|disconnection:)', re.I)
+_PG_CONNECTION_RE = re.compile(r'^(?:connection authorized:|disconnection:)', re.I)
+_PG_CONN_USER_RE = re.compile(r'\\buser=([^\\s,]+)', re.I)
+_PG_CONN_HOST_RE = re.compile(r'\\bhost=([^\\s,]+)', re.I)
+_PG_PRIV_CONN_USERS = {{"postgres", "root", "admin", "dba", "rdsadmin", "superuser"}}
 
 _DB_SCRUB_DOLLAR_QUOTE_RE = re.compile(r'(\\$[A-Za-z_0-9]{{0,24}}\\$).*?\\1', re.S)
 _DB_SCRUB_WITH_PASS_RE = re.compile(
@@ -13072,7 +13075,13 @@ def _is_pg_noise_and_classify(level, block_text):
         after_lvl = block_text[lvl_idx + len(level) + 1:].lstrip()
 
     if _PG_CONNECTION_RE.match(after_lvl):
-        return False, "PG_CONNECTION", 2
+        um = _PG_CONN_USER_RE.search(after_lvl)
+        hm = _PG_CONN_HOST_RE.search(after_lvl)
+        cu = um.group(1).strip().lower() if um else ""
+        ch = hm.group(1).strip("[]").lower() if hm else ""
+        is_remote = bool(ch and ch not in ("local", "localhost", "127.0.0.1", "::1"))
+        conn_prio = 1 if (cu in _PG_PRIV_CONN_USERS or is_remote) else 2
+        return False, "PG_CONNECTION", conn_prio
 
     if dur_m:
         return False, "PG_SLOW_QUERY", 2
@@ -13086,9 +13095,13 @@ def _is_pg_noise_and_classify(level, block_text):
     return True, "", 9
 
 
-def _check_db_rate_limit(instance_id, category):
+def _check_db_rate_limit(instance_id, category, sub_key=""):
     now = time.time()
-    key = (instance_id, category)
+    key = (instance_id, category, sub_key) if sub_key else (instance_id, category)
+    if len(_db_rate_counters) > 256:
+        stale = [k for k, v in _db_rate_counters.items() if (now - v[0]) >= 60.0]
+        for k in stale:
+            _db_rate_counters.pop(k, None)
     entry = _db_rate_counters.get(key)
     if not entry or (now - entry[0]) >= 60.0:
         _db_rate_counters[key] = [now, 1, 0]
@@ -13176,10 +13189,15 @@ def _read_and_parse_pg_chunk(target_path, seek_pos, chunk_cap, inst, inst_id):
         drop, category, priority = _is_pg_noise_and_classify(blk["level"], raw_text)
         if drop:
             continue
-        rl_action, _ = _check_db_rate_limit(inst_id, category)
+        rl_sub = ""
+        if category == "PG_CONNECTION":
+            um_rl = _PG_CONN_USER_RE.search(raw_text)
+            rl_sub = um_rl.group(1).strip().lower()[:48] if um_rl else ""
+        rl_action, _ = _check_db_rate_limit(inst_id, category, sub_key=rl_sub)
         if rl_action == "suppress":
             continue
         if rl_action == "emit_throttle":
+            rl_tag = f" ({{rl_sub}})" if rl_sub else ""
             events.append({{
                 "db_engine": "postgresql",
                 "instance_id": inst_id,
@@ -13190,7 +13208,7 @@ def _read_and_parse_pg_chunk(target_path, seek_pos, chunk_cap, inst, inst_id):
                 "level": "WARNING",
                 "category": "DB_LOG_THROTTLED",
                 "priority": 1,
-                "excerpt": f"DB_LOG_THROTTLED: >{{DB_KEY_THROTTLE_PER_MIN}}/min {{category}} events suppressed on {{inst_id}}",
+                "excerpt": f"DB_LOG_THROTTLED: >{{DB_KEY_THROTTLE_PER_MIN}}/min {{category}}{{rl_tag}} events suppressed on {{inst_id}}",
             }})
             continue
         scrubbed = _scrub_db_block(raw_text)
