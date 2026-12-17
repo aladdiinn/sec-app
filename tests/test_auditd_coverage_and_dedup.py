@@ -1382,6 +1382,146 @@ exit 0
             finally:
                 os.unlink(tf_path)
 
+    def test_incident_dedup_update_and_postgres_percent_safety(self):
+        """
+        Verify db.log_alert() updates existing open incidents cleanly (both when
+        evidence_data changes and when upgrading weak 'root' attribution) without
+        unescaped '%' SQL literals, and verify DictRowWrapper rejects unescaped '%'.
+        """
+        old_ts = "2026-12-15 10:56:12"
+        with db.get_db_connection() as conn:
+            with conn.cursor() as cur:
+                # 1. Confirm DictRowWrapper catches unescaped '%' in parameterized SQL just like psycopg2
+                with self.assertRaises(ValueError):
+                    cur.execute("SELECT * FROM servers WHERE name ILIKE '%unverified%' AND id = %s;", (14,))
+
+                # 2. Seed an existing open incident from the previous day (#7945 pattern)
+                cur.execute(
+                    """
+                    INSERT INTO incidents (
+                        id, title, severity, description, status, assigned_to,
+                        server_id, dedup_key, occurrences, evidence_data,
+                        first_seen, last_seen, created_at, updated_at
+                    ) VALUES (
+                        7945, 'Perm Mod Alert — root', 'warning',
+                        'Detection Rule [Kernel Audit]: perm_mod event triggered by user ''root'' (AUID: 0) using ''less'' (/usr/bin/less) on file ''(null)''.',
+                        'open', 'Unassigned', 14, '14:AUDIT_PERM_MOD', 1, %s,
+                        %s, %s, %s, %s
+                    );
+                    """,
+                    (json.dumps({"private_ip": "10.0.0.11", "public_ip": "13.235.141.208"}), old_ts, old_ts, old_ts, old_ts),
+                )
+
+        # Trigger duplicate AUDIT_PERM_MOD with new human actor & updated public_ip (ev_changed=True)
+        db.log_alert(
+            14,
+            "AUDIT_PERM_MOD",
+            "Detection Rule [Kernel Audit]: perm_mod event triggered by user 'mannan' (AUID: 1002) using 'chmod' (/usr/bin/chmod) on file 'test.sh'.",
+            severity="warning",
+            title="Perm Mod Alert by mannan",
+            evidence_data={"public_ip": "13.235.141.209", "login_user": "mannan", "target_path": "test.sh"},
+        )
+        # Trigger a third occurrence without changing IP (ev_changed=False)
+        db.log_alert(
+            14,
+            "AUDIT_PERM_MOD",
+            "Detection Rule [Kernel Audit]: perm_mod event triggered by user 'mannan' (AUID: 1002) using 'chmod' (/usr/bin/chmod) on file 'test2.sh'.",
+            severity="warning",
+            title="Perm Mod Alert by mannan",
+            evidence_data={"public_ip": "13.235.141.209", "login_user": "mannan", "target_path": "test2.sh"},
+        )
+
+        incs = self._fetch_open_incidents(14)
+        self.assertEqual(len(incs), 1)
+        inc = incs[0]
+        self.assertEqual(inc["occurrences"], 3, f"Expected occurrences=3 after dedup updates, got {inc}")
+        self.assertNotEqual(str(inc["updated_at"]), old_ts)
+        self.assertEqual(inc["title"], "Perm Mod Alert by mannan")
+        self.assertIn("user 'mannan'", inc["description"])
+        ev_loaded = json.loads(inc["evidence_data"]) if isinstance(inc["evidence_data"], str) else inc["evidence_data"]
+        self.assertEqual(ev_loaded.get("public_ip"), "13.235.141.209")
+
+    def test_get_server_incidents_filtered_preserves_alerts_beyond_80_chars_and_log_endpoints(self):
+        """
+        Verify get_server_incidents_filtered() does not drop alerts sharing an identical
+        80-char prefix with an existing incident, sorts open rows ahead of closed rows,
+        and audit-health / log endpoints work cleanly with db.is_postgres() and parameterized LIKE.
+        """
+        old_ts = "2026-12-15 10:56:12"
+        new_ts = "2026-12-16 12:52:47"
+        prefix = "Detection Rule [Kernel Audit]: perm_mod event triggered by user 'mannan' (AUID: 1002) "
+        self.assertGreaterEqual(len(prefix), 80)
+
+        with db.get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO incidents (
+                        id, title, severity, description, status, assigned_to,
+                        server_id, dedup_key, occurrences, first_seen, last_seen, created_at, updated_at
+                    ) VALUES
+                    (8001, 'Perm Mod Alert by mannan', 'warning', %s, 'open', 'Unassigned', 14, '14:AUDIT_PERM_MOD', 1, %s, %s, %s, %s),
+                    (8002, 'Service Stopped — Old', 'warning', 'Old closed alert', 'closed', 'Unassigned', 14, '14:service_stopped', 1, %s, %s, %s, %s);
+                    """,
+                    (
+                        prefix + "using 'less' (/usr/bin/less) on file '(null)'.", old_ts, old_ts, old_ts, old_ts,
+                        new_ts, new_ts, new_ts, new_ts,
+                    ),
+                )
+                # Raw alert 1: identical description to incident 8001 -> must still deduplicate
+                cur.execute(
+                    "INSERT INTO alerts (server_id, alert_type, severity, title, message, is_resolved, created_at) VALUES (14, 'AUDIT_PERM_MOD', 'warning', 'Perm Mod Alert by mannan', %s, 0, %s);",
+                    (prefix + "using 'less' (/usr/bin/less) on file '(null)'.", old_ts),
+                )
+                # Raw alert 2: identical first 80+ chars but different command/file -> must NOT be dropped
+                cur.execute(
+                    "INSERT INTO alerts (server_id, alert_type, severity, title, message, is_resolved, created_at) VALUES (14, 'AUDIT_PERM_MOD', 'warning', 'Perm Mod Alert by mannan', %s, 0, %s);",
+                    (prefix + "using 'chmod' (/usr/bin/chmod) on file 'test.sh'.", new_ts),
+                )
+                cur.execute(
+                    "INSERT INTO pushed_logs (server_id, source, log_type, log_level, message) VALUES (14, '/var/log/auth.log', 'os', 'INFO', 'chmod +x /tmp/test.sh');"
+                )
+
+        items = db.get_server_incidents_filtered(14, status="all", severity="warning", days=30, limit=500)
+        descs = [it.get("description") or "" for it in items]
+        self.assertEqual(len(items), 3, f"Expected 2 open rows (inc + distinct chmod raw alert) + 1 closed row, got: {items}")
+        self.assertTrue(any("chmod" in d and "test.sh" in d for d in descs))
+        self.assertEqual(items[-1]["status"], "closed")
+
+        health = db.get_server_audit_health(14)
+        self.assertEqual(health["unverified_attributions"], 0)
+
+        class _FakeReq:
+            def __init__(self, qp=None):
+                self.session = {"user_id": 1, "role": "admin", "user_role": "admin"}
+                self.query_params = qp or {}
+
+            async def json(self):
+                return {}
+
+        alerts_res = app_module.api_get_alerts(request=_FakeReq(), server_id=14, log_type="postgres")
+        self.assertIn("items", alerts_res)
+
+        for lt in ("os", "tomcat", "postgres", "soar", "userdel"):
+            coro = app_module.api_log_streams(_FakeReq({"server_id": "14", "log_type": lt}))
+            try:
+                coro.send(None)
+                rows = []
+            except StopIteration as exc:
+                rows = exc.value
+            self.assertIsInstance(rows, list)
+            if lt == "os":
+                self.assertEqual(len(rows), 1)
+
+        coro_files = app_module.api_server_log_files(14)
+        try:
+            coro_files.send(None)
+            files_res = {}
+        except StopIteration as exc:
+            files_res = exc.value
+        self.assertEqual(len(files_res.get("files") or []), 1)
+        self.assertEqual(files_res["files"][0]["source"], "/var/log/auth.log")
+
 
 
 if __name__ == "__main__":

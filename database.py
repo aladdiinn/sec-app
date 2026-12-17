@@ -339,9 +339,15 @@ class DictRowWrapper:
     def rowcount(self):
         return getattr(self.cursor, 'rowcount', 0)
     def execute(self, query, params=None):
+        if params is not None and '%' in re.sub(r'%%|%s', '', query):
+            raise ValueError("Unsupported unescaped '%' in parameterized SQL query")
         query_sql = re.sub(r"(?:NOW\(\)|CURRENT_TIMESTAMP)\s*-\s*INTERVAL\s*'(\d+)\s*([a-zA-Z]+)'", r"datetime('now', '-\1 \2')", query, flags=re.IGNORECASE)
         query_sql = re.sub(r"(?:NOW\(\)|CURRENT_TIMESTAMP)\s*\+\s*INTERVAL\s*'(\d+)\s*([a-zA-Z]+)'", r"datetime('now', '+\1 \2')", query_sql, flags=re.IGNORECASE)
-        query_sql = query_sql.replace("%s", "?").replace("NOW()", "CURRENT_TIMESTAMP").replace("INTERVAL '60 minutes'", "'-60 minutes'").replace("INTERVAL '24 hours'", "'-24 hours'").replace("INTERVAL '45 seconds'", "'-45 seconds'").replace("INTERVAL '30 seconds'", "'-30 seconds'").replace("INTERVAL '15 seconds'", "'-15 seconds'").replace("TRUE", "1").replace("FALSE", "0").replace("BOOLEAN", "INTEGER").replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT").replace("TIMESTAMP WITH TIME ZONE", "TIMESTAMP").replace("TIMESTAMPTZ", "TIMESTAMP").replace("ADD COLUMN IF NOT EXISTS", "ADD COLUMN").replace("ILIKE", "LIKE").replace("JSONB", "TEXT")
+        if params is not None:
+            query_sql = re.sub(r'%%|%s', lambda m: '?' if m.group(0) == '%s' else '%', query_sql)
+        else:
+            query_sql = query_sql.replace("%s", "?")
+        query_sql = query_sql.replace("NOW()", "CURRENT_TIMESTAMP").replace("INTERVAL '60 minutes'", "'-60 minutes'").replace("INTERVAL '24 hours'", "'-24 hours'").replace("INTERVAL '45 seconds'", "'-45 seconds'").replace("INTERVAL '30 seconds'", "'-30 seconds'").replace("INTERVAL '15 seconds'", "'-15 seconds'").replace("TRUE", "1").replace("FALSE", "0").replace("BOOLEAN", "INTEGER").replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT").replace("TIMESTAMP WITH TIME ZONE", "TIMESTAMP").replace("TIMESTAMPTZ", "TIMESTAMP").replace("ADD COLUMN IF NOT EXISTS", "ADD COLUMN").replace("ILIKE", "LIKE").replace("JSONB", "TEXT")
         query_sql = re.sub(r'::[a-zA-Z0-9_]+', '', query_sql)
         query_sql = re.sub(r"INTERVAL\s*'(\d+)\s*([a-zA-Z]+)'", r"'\1 \2'", query_sql, flags=re.IGNORECASE)
         if "ADD COLUMN" in query_sql and "DEFAULT CURRENT_TIMESTAMP" in query_sql:
@@ -468,6 +474,13 @@ def _is_sqlite_cursor(cur) -> bool:
     """Return True if cursor is backed by sqlite3 rather than PostgreSQL."""
     raw = getattr(cur, "cursor", cur)
     return "sqlite" in type(raw).__module__.lower()
+
+
+def is_postgres(cur=None) -> bool:
+    """Return True when backed by PostgreSQL rather than SQLite."""
+    if cur is not None:
+        return not _is_sqlite_cursor(cur)
+    return os.getenv("TESTING") != "1"
 
 
 def _row_first_val(row, default=None):
@@ -3567,7 +3580,7 @@ def log_alert(
                 # Standard deduplication check if not merged via cross-signal correlation above
                 if not existing_inc:
                     cur.execute("""
-                        SELECT id, occurrences, first_seen, severity, evidence_data FROM incidents 
+                        SELECT id, occurrences, first_seen, severity, evidence_data, title, description FROM incidents 
                         WHERE server_id = %s 
                           AND (dedup_key = %s OR (title = %s AND (description = %s OR description ILIKE %s)))
                           AND LOWER(COALESCE(status, 'open')) IN ('open', 'investigating', 'active')
@@ -3592,7 +3605,15 @@ def log_alert(
                         ))
                         logger.info(f"[CORRELATION MERGE] Merged occurrence #{new_occ} into incident #{inc_id} for server #{valid_server_id} ({final_title}).")
                     else:
-                        existing_ev_raw = existing_inc.get("evidence_data") if isinstance(existing_inc, dict) else (existing_inc[4] if len(existing_inc) > 4 else None)
+                        if isinstance(existing_inc, dict):
+                            existing_ev_raw = existing_inc.get("evidence_data")
+                            existing_title = existing_inc.get("title") or ""
+                            existing_desc = existing_inc.get("description") or ""
+                        else:
+                            existing_ev_raw = existing_inc[4] if len(existing_inc) > 4 else None
+                            existing_title = (existing_inc[5] if len(existing_inc) > 5 else None) or ""
+                            existing_desc = (existing_inc[6] if len(existing_inc) > 6 else None) or ""
+
                         merged_ev = _parse_json_dict(existing_ev_raw)
                         ev_changed = False
                         for _ip_k in ("public_ip", "private_ip", "source_ip", "server_public_ip", "ip_resolution_source", "login_user"):
@@ -3602,23 +3623,35 @@ def log_alert(
                         if ev_dict.get("public_ip") and merged_ev.get("public_ip") != ev_dict.get("public_ip"):
                             merged_ev["public_ip"] = ev_dict.get("public_ip")
                             ev_changed = True
-                        ev_param = json.dumps(merged_ev) if ev_changed else None
-                        cur.execute("""
-                            UPDATE incidents 
-                            SET occurrences = %s, last_seen = NOW(), updated_at = NOW(), dedup_key = %s,
-                                evidence_data = COALESCE(%s, evidence_data),
-                                title = CASE 
-                                    WHEN (title ILIKE '%ΓÇö root%' OR title ILIKE '%ΓÇö Unknown%') AND %s NOT ILIKE '%ΓÇö root%' AND %s NOT ILIKE '%ΓÇö Unknown%' 
-                                    THEN %s 
-                                    ELSE title 
-                                END,
-                                description = CASE 
-                                    WHEN (description ILIKE '%by user ''root''%' OR description ILIKE '%by user ''Unknown''%') AND %s NOT ILIKE '%by user ''root''%' AND %s NOT ILIKE '%by user ''Unknown''%' 
-                                    THEN %s 
-                                    ELSE description 
-                                END
-                            WHERE id = %s;
-                        """, (new_occ, canonical_dedup_key, ev_param, final_title, final_title, final_title, message, message, message, inc_id))
+
+                        ex_title_low = existing_title.lower()
+                        ft_low = (final_title or "").lower()
+                        _weak_title_markers = ("— root", "— unknown", "ΓÇö root".lower(), "ΓÇö unknown".lower())
+                        has_weak_title = any(m in ex_title_low for m in _weak_title_markers)
+                        new_has_weak_title = any(m in ft_low for m in _weak_title_markers)
+                        updated_title = final_title if (has_weak_title and not new_has_weak_title) else (existing_title or final_title)
+
+                        ex_desc_low = existing_desc.lower()
+                        msg_low = (message or "").lower()
+                        _weak_desc_markers = ("by user 'root'", "by user 'unknown'")
+                        has_weak_desc = any(m in ex_desc_low for m in _weak_desc_markers)
+                        new_has_weak_desc = any(m in msg_low for m in _weak_desc_markers)
+                        updated_desc = message if (has_weak_desc and not new_has_weak_desc) else (existing_desc or message)
+
+                        if ev_changed:
+                            cur.execute("""
+                                UPDATE incidents
+                                SET occurrences = %s, last_seen = NOW(), updated_at = NOW(), dedup_key = %s,
+                                    evidence_data = %s, title = %s, description = %s
+                                WHERE id = %s;
+                            """, (new_occ, canonical_dedup_key, json.dumps(merged_ev), updated_title, updated_desc, inc_id))
+                        else:
+                            cur.execute("""
+                                UPDATE incidents
+                                SET occurrences = %s, last_seen = NOW(), updated_at = NOW(), dedup_key = %s,
+                                    title = %s, description = %s
+                                WHERE id = %s;
+                            """, (new_occ, canonical_dedup_key, updated_title, updated_desc, inc_id))
                         logger.info(f"[INCIDENT DEDUP] Aggregated occurrence #{new_occ} into open incident #{inc_id} for server #{valid_server_id} ({final_title}). Suppressed duplicate incident row.")
                 else:
                     try:
@@ -3633,7 +3666,7 @@ def log_alert(
                         """, (final_title, severity, message, valid_server_id, canonical_dedup_key))
                     is_new_incident = True
             except Exception as ex_inc:
-                logger.debug(f"Incident insert error: {ex_inc}")
+                logger.warning(f"Incident dedup/insert error: {ex_inc}")
                 is_new_incident = True
 
             # --- NEW: SES Smart Email Integration ---
@@ -5860,11 +5893,28 @@ def get_server_incidents_filtered(server_id, status="all", severity=None, days=N
     )
     inc_items = inc_data.get("items") or []
 
+    def _incident_row_sig(row: dict) -> tuple:
+        title_norm = (row.get("title") or row.get("alert_type") or "").strip().lower()
+        desc_norm = " ".join((row.get("description") or "").split()).lower()
+        return (title_norm, desc_norm)
+
+    def _row_sort_ts(row: dict) -> float:
+        for col in ("last_seen", "updated_at", "created_at"):
+            val = row.get(col)
+            if isinstance(val, datetime):
+                return (val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val).timestamp()
+            if isinstance(val, str) and val.strip():
+                try:
+                    parsed = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+                    return (parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed).timestamp()
+                except Exception:
+                    pass
+        return 0.0
+
     seen_sigs = set()
     combined_alerts = []
     for inc in inc_items:
-        sig = ((inc.get("title") or "").strip().lower(), (inc.get("description") or "")[:80].strip().lower())
-        seen_sigs.add(sig)
+        seen_sigs.add(_incident_row_sig(inc))
         combined_alerts.append(inc)
 
     conn = get_db_connection()
@@ -5910,7 +5960,7 @@ def get_server_incidents_filtered(server_id, status="all", severity=None, days=N
             raw_alerts = [dict(r) for r in (cur.fetchall() or [])]
 
         for al in raw_alerts:
-            al_sig = ((al.get("title") or al.get("alert_type") or "").strip().lower(), (al.get("description") or "")[:80].strip().lower())
+            al_sig = _incident_row_sig(al)
             if al_sig not in seen_sigs:
                 al["status"] = "closed" if al.get("is_resolved") else "open"
                 al["created_at_ago"] = format_time_ago(al.get("created_at"))
@@ -5922,6 +5972,13 @@ def get_server_incidents_filtered(server_id, status="all", severity=None, days=N
     finally:
         conn.close()
 
+    combined_alerts.sort(
+        key=lambda row: (
+            0 if str(row.get("status") or ("closed" if row.get("is_resolved") else "open")).lower() in ("open", "investigating", "active") else 1,
+            1 if str(row.get("severity") or "").lower() == "critical" else (2 if str(row.get("severity") or "").lower() in ("warning", "high") else 3),
+            -_row_sort_ts(row),
+        )
+    )
     return combined_alerts[:inc_limit]
 
 
@@ -14091,8 +14148,8 @@ def get_server_audit_health(server_id: int) -> dict:
                 try:
                     cur.execute("""
                         SELECT COUNT(*) FROM incidents 
-                        WHERE server_id = %s AND (description ILIKE '%unverified%' OR title ILIKE '%unverified%');
-                    """, (server_id,))
+                        WHERE server_id = %s AND (description ILIKE %s OR title ILIKE %s);
+                    """, (server_id, "%unverified%", "%unverified%"))
                     r2 = cur.fetchone()
                     unverified_count = (r2["count"] if isinstance(r2, dict) else r2[0]) if r2 else 0
                 except Exception:

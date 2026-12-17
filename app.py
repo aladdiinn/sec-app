@@ -8314,11 +8314,14 @@ def api_get_alerts(request: Request = None, limit: int = 100, severity: str = No
             if req_log_type:
                 rlt = req_log_type.lower()
                 if rlt in ("postgres", "pgsql"):
-                    query += " AND (a.alert_type IN ('PG_DB_DELETED', 'PG_PRIVILEGE_CHANGE', 'PG_ACCESS_DENIED', 'PG_AUTH_FAILURE') OR a.title ILIKE '%postgres%')"
+                    query += " AND (a.alert_type IN ('PG_DB_DELETED', 'PG_PRIVILEGE_CHANGE', 'PG_ACCESS_DENIED', 'PG_AUTH_FAILURE') OR a.title ILIKE %s)"
+                    params.append("%postgres%")
                 elif rlt in ("tomcat", "nohup", "catalina"):
-                    query += " AND (a.alert_type IN ('TOMCAT_CRITICAL_ERROR', 'TOMCAT_APP_ERROR') OR a.title ILIKE '%tomcat%')"
+                    query += " AND (a.alert_type IN ('TOMCAT_CRITICAL_ERROR', 'TOMCAT_APP_ERROR') OR a.title ILIKE %s)"
+                    params.append("%tomcat%")
                 elif rlt == "os":
-                    query += " AND (a.alert_type IN ('USER_DELETED', 'INSECURE_PERM_CHANGE') OR a.title ILIKE '%user deletion%' OR a.title ILIKE '%insecure permission%')"
+                    query += " AND (a.alert_type IN ('USER_DELETED', 'INSECURE_PERM_CHANGE') OR a.title ILIKE %s OR a.title ILIKE %s)"
+                    params.extend(["%user deletion%", "%insecure permission%"])
 
             # Support log_only: strictly include only log-based security detections
             # (Excludes sudo su, interactive command history, and SSH brute force noise)
@@ -14893,13 +14896,15 @@ async def api_log_streams(request: Request):
                     params.extend(p_params)
             else:
                 linked_ids = db.get_linked_server_ids(server_id)
-                if db.is_postgres():
+                if db.is_postgres(cur):
                     query += " AND pl.server_id = ANY(%s)"
                     params.append(linked_ids)
-                else:
-                    placeholders = ",".join(["?"] * len(linked_ids)) if linked_ids else "NULL"
+                elif linked_ids:
+                    placeholders = ",".join(["%s"] * len(linked_ids))
                     query += f" AND pl.server_id IN ({placeholders})"
                     params.extend(linked_ids)
+                else:
+                    query += " AND pl.server_id IN (NULL)"
 
             if source and source.strip():
                 src_val = source.strip()
@@ -14917,56 +14922,74 @@ async def api_log_streams(request: Request):
 
             if log_type and log_type.lower() != 'all':
                 lt = log_type.lower()
+
+                def _append_ilike_clauses(col_name: str, terms: tuple, out_clauses: list, out_params: list):
+                    for term in terms:
+                        out_clauses.append(f"{col_name} ILIKE %s")
+                        out_params.append(f"%{term}%")
+
                 if lt == 'os':
-                    query += """ AND (
-                        pl.log_type IN ('os', 'auth', 'syslog', 'kernel', 'audit', 'journal')
-                        OR pl.source ILIKE '%auth%' OR pl.source ILIKE '%syslog%' OR pl.source ILIKE '%secure%'
-                        OR pl.source ILIKE '%audit%' OR pl.source ILIKE '%journal%' OR pl.source ILIKE '%kern%'
-                        OR pl.message ILIKE '%systemd[%' OR pl.message ILIKE '%sshd[%' OR pl.message ILIKE '%kernel:%'
-                        OR pl.message ILIKE '%cron[%' OR pl.message ILIKE '%sudo:%' OR pl.message ILIKE '%pam_unix%'
-                        OR pl.message ILIKE '%session opened%' OR pl.message ILIKE '%session closed%'
-                        OR pl.message ILIKE '%useradd%' OR pl.message ILIKE '%userdel%' OR pl.message ILIKE '%chmod%'
-                        OR (pl.log_type IS NULL AND pl.source NOT ILIKE '%postgres%' AND pl.source NOT ILIKE '%tomcat%')
-                    )"""
+                    or_parts = ["pl.log_type IN ('os', 'auth', 'syslog', 'kernel', 'audit', 'journal')"]
+                    _append_ilike_clauses("pl.source", ("auth", "syslog", "secure", "audit", "journal", "kern"), or_parts, params)
+                    _append_ilike_clauses(
+                        "pl.message",
+                        ("systemd[", "sshd[", "kernel:", "cron[", "sudo:", "pam_unix", "session opened", "session closed", "useradd", "userdel", "chmod"),
+                        or_parts,
+                        params,
+                    )
+                    or_parts.append("(pl.log_type IS NULL AND pl.source NOT ILIKE %s AND pl.source NOT ILIKE %s)")
+                    params.extend(["%postgres%", "%tomcat%"])
+                    query += " AND (" + " OR ".join(or_parts) + ")"
                 elif lt == 'tomcat':
-                    query += """ AND (
-                        pl.log_type IN ('tomcat', 'app', 'nohup', 'catalina', 'java', 'spring')
-                        OR pl.source ILIKE '%tomcat%' OR pl.source ILIKE '%catalina%' OR pl.source ILIKE '%nohup%' OR pl.source ILIKE '%java%' OR pl.source ILIKE '%mdm%'
-                        OR pl.message ILIKE '%catalina%' OR pl.message ILIKE '%org.apache%'
-                        OR pl.message ILIKE '%coyote%' OR pl.message ILIKE '%protocolhandler%'
-                        OR pl.message ILIKE '%outofmemory%' OR pl.message ILIKE '%java.lang%'
-                        OR pl.message ILIKE '%spring%' OR pl.message ILIKE '%hibernate%' OR pl.message ILIKE '%jdbc%' OR pl.message ILIKE '%hikari%' OR pl.message ILIKE '%mdm%'
-                    )"""
+                    or_parts = ["pl.log_type IN ('tomcat', 'app', 'nohup', 'catalina', 'java', 'spring')"]
+                    _append_ilike_clauses("pl.source", ("tomcat", "catalina", "nohup", "java", "mdm"), or_parts, params)
+                    _append_ilike_clauses(
+                        "pl.message",
+                        ("catalina", "org.apache", "coyote", "protocolhandler", "outofmemory", "java.lang", "spring", "hibernate", "jdbc", "hikari", "mdm"),
+                        or_parts,
+                        params,
+                    )
+                    query += " AND (" + " OR ".join(or_parts) + ")"
                 elif lt == 'postgres':
-                    query += """ AND (
-                        pl.source NOT ILIKE '%tomcat%' AND pl.source NOT ILIKE '%catalina%' AND pl.source NOT ILIKE '%apache%'
-                        AND (
-                            pl.log_type IN ('postgres', 'pgsql')
-                            OR (
-                                pl.log_type NOT IN ('tomcat', 'app', 'os')
-                                AND (
-                                    pl.source ILIKE '%postgres%' OR pl.source ILIKE '%pgsql%'
-                                    OR pl.message ILIKE '%postgres%' OR pl.message ILIKE '%pgsql%'
-                                    OR pl.message ILIKE '%statement:%' OR pl.message ILIKE '%checkpoint%'
-                                    OR pl.message ILIKE '%pg_hba%' OR pl.message ILIKE '%autovacuum%'
-                                    OR pl.message ILIKE '%database system%'
-                                )
-                            )
-                        )
-                    )"""
+                    inner_or = []
+                    _append_ilike_clauses("pl.source", ("postgres", "pgsql"), inner_or, params)
+                    _append_ilike_clauses(
+                        "pl.message",
+                        ("postgres", "pgsql", "statement:", "checkpoint", "pg_hba", "autovacuum", "database system"),
+                        inner_or,
+                        params,
+                    )
+                    query += (
+                        " AND (pl.source NOT ILIKE %s AND pl.source NOT ILIKE %s AND pl.source NOT ILIKE %s"
+                        " AND (pl.log_type IN ('postgres', 'pgsql') OR (pl.log_type NOT IN ('tomcat', 'app', 'os')"
+                        " AND (" + " OR ".join(inner_or) + "))))"
+                    )
+                    # Note: prepend the 3 NOT ILIKE params before inner_or params
+                    params = params[:-len(inner_or)] + ["%tomcat%", "%catalina%", "%apache%"] + params[-len(inner_or):]
                 elif lt == 'soar':
-                    query += """ AND (
-                        pl.message ILIKE '%drop database%' OR pl.message ILIKE '%drop table%' OR pl.message ILIKE '%truncate%'
-                        OR pl.message ILIKE '%drop schema%' OR pl.message ILIKE '%dropdb%' OR pl.message ILIKE '%dropuser%'
-                        OR pl.message ILIKE '%alter user%' OR pl.message ILIKE '%alter role%' OR pl.message ILIKE '%grant all%'
-                        OR pl.message ILIKE '%userdel%' OR pl.message ILIKE '%deluser%' OR pl.message ILIKE '%chmod 777%'
-                        OR pl.message ILIKE '%chmod %+s%' OR pl.message ILIKE '%chown %root%'
-                        OR pl.message ILIKE '%usermod%sudo%' OR pl.message ILIKE '%outofmemory%' OR pl.message ILIKE '%soar%'
-                    )"""
+                    soar_or = []
+                    _append_ilike_clauses(
+                        "pl.message",
+                        (
+                            "drop database", "drop table", "truncate", "drop schema", "dropdb", "dropuser",
+                            "alter user", "alter role", "grant all", "userdel", "deluser", "chmod 777",
+                            "chmod %+s", "chown %root", "usermod%sudo", "outofmemory", "soar",
+                        ),
+                        soar_or,
+                        params,
+                    )
+                    query += " AND (" + " OR ".join(soar_or) + ")"
                 elif lt == 'errors':
                     query += " AND (pl.log_level IN ('ERROR', 'CRITICAL', 'FATAL') OR pl.message ~* '\\y(error|fatal|exception|fail|severe|denied|crit|panic)\\y')"
                 elif lt == 'userdel':
-                    query += " AND (pl.message ILIKE '%userdel%' OR pl.message ILIKE '%deluser%' OR pl.message ILIKE '%chmod%' OR pl.message ILIKE '%chown%' OR pl.message ILIKE '%usermod%' OR pl.message ILIKE '%useradd%' OR pl.message ILIKE '%adduser%' OR pl.message ILIKE '%sudo:%' OR pl.message ILIKE '%su:%')"
+                    userdel_or = []
+                    _append_ilike_clauses(
+                        "pl.message",
+                        ("userdel", "deluser", "chmod", "chown", "usermod", "useradd", "adduser", "sudo:", "su:"),
+                        userdel_or,
+                        params,
+                    )
+                    query += " AND (" + " OR ".join(userdel_or) + ")"
 
             # Increase global limit because the DB is now strictly capped at 500 lines per file
             # This allows the frontend to receive the full 500 lines for each file in the category
@@ -15000,7 +15023,7 @@ async def api_server_log_files(server_id: int):
     try:
         with conn.cursor() as cur:
             linked_ids = db.get_linked_server_ids(server_id)
-            if db.is_postgres():
+            if db.is_postgres(cur):
                 cur.execute("""
                     SELECT source, COALESCE(log_type, 'os') as log_type, COUNT(*) as count
                     FROM pushed_logs
@@ -15010,8 +15033,8 @@ async def api_server_log_files(server_id: int):
                     ORDER BY count DESC
                     LIMIT 100;
                 """, (linked_ids,))
-            else:
-                placeholders = ",".join(["?"] * len(linked_ids)) if linked_ids else "NULL"
+            elif linked_ids:
+                placeholders = ",".join(["%s"] * len(linked_ids))
                 cur.execute(f"""
                     SELECT source, COALESCE(log_type, 'os') as log_type, COUNT(*) as count
                     FROM pushed_logs
@@ -15021,6 +15044,16 @@ async def api_server_log_files(server_id: int):
                     ORDER BY count DESC
                     LIMIT 100;
                 """, tuple(linked_ids))
+            else:
+                cur.execute("""
+                    SELECT source, COALESCE(log_type, 'os') as log_type, COUNT(*) as count
+                    FROM pushed_logs
+                    WHERE server_id IN (NULL)
+                      AND source IS NOT NULL AND source != ''
+                    GROUP BY source, log_type
+                    ORDER BY count DESC
+                    LIMIT 100;
+                """)
             rows = [dict(r) for r in cur.fetchall()]
 
             deduped = {}
