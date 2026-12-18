@@ -14693,34 +14693,162 @@ def get_fleet_db_audit_sessions(
                 empty_res["timeframe_label"] = tf_label
                 return empty_res
 
-            where_srv = ""
-            srv_params = ()
+            u_filter = (db_user or "").strip()
+            ip_filter = (client_ip or "").strip()
+            st_filter = (status or "all").strip().lower()
+            q_clean = (q or "").strip().lower()
+            port_int = None
+            if port is not None and str(port).strip() and str(port).lower() != "all":
+                try:
+                    port_int = int(port)
+                except (ValueError, TypeError):
+                    port_int = None
+
+            where_srv_parts = []
+            srv_params = []
             if scoped_ids is not None:
                 ph = ",".join(["%s"] * len(scoped_ids))
-                where_srv = f"WHERE d.server_id IN ({ph})"
-                srv_params = tuple(scoped_ids)
+                where_srv_parts.append(f"d.server_id IN ({ph})")
+                srv_params.extend(scoped_ids)
+            where_srv = f"WHERE {' AND '.join(where_srv_parts)}" if where_srv_parts else ""
+
+            # 1. Real SQL GROUP BY facets across ALL rows in scope (never truncated by 3,000-row pool floods)
+            cur.execute(
+                f"""SELECT COALESCE(NULLIF(TRIM(d.db_user), ''), 'unknown') AS db_user,
+                           COUNT(*) AS session_count,
+                           MAX(d.login_time) AS last_seen
+                    FROM db_audit_sessions d
+                    {where_srv}
+                    GROUP BY COALESCE(NULLIF(TRIM(d.db_user), ''), 'unknown')
+                    ORDER BY COUNT(*) DESC, db_user ASC
+                    LIMIT 300;""",
+                tuple(srv_params),
+            )
+            agg_users_rows = [dict(r) for r in (cur.fetchall() or [])]
 
             cur.execute(
-                f"""SELECT d.id, d.server_id, d.db_engine, d.instance_id, d.port, d.db_user, d.db_name,
-                           d.client_ip, d.pid, d.auth_method, d.login_time, d.logout_time,
-                           d.duration_seconds, d.status, d.raw_excerpt,
-                           COALESCE(s.hostname, s.name) AS hostname,
-                           COALESCE(s.ip, s.ip_address, '') AS server_ip,
-                           s.project_id,
-                           COALESCE(p.name, '') AS project_name
+                f"""SELECT COALESCE(NULLIF(TRIM(d.client_ip), ''), 'local') AS client_ip,
+                           COUNT(*) AS session_count,
+                           MAX(d.login_time) AS last_seen
                     FROM db_audit_sessions d
-                    LEFT JOIN servers s ON d.server_id = s.id
-                    LEFT JOIN projects p ON s.project_id = p.id
                     {where_srv}
-                    ORDER BY d.login_time DESC, d.id DESC
-                    LIMIT 3000;""",
-                srv_params,
+                    GROUP BY COALESCE(NULLIF(TRIM(d.client_ip), ''), 'local')
+                    ORDER BY COUNT(*) DESC, client_ip ASC
+                    LIMIT 100;""",
+                tuple(srv_params),
             )
+            agg_ip_rows = [dict(r) for r in (cur.fetchall() or [])]
+
+            port_clauses = list(where_srv_parts) + ["d.port IS NOT NULL"]
+            cur.execute(
+                f"""SELECT d.port, MAX(d.login_time) AS last_seen
+                    FROM db_audit_sessions d
+                    WHERE {' AND '.join(port_clauses)}
+                    GROUP BY d.port
+                    ORDER BY d.port ASC;""",
+                tuple(srv_params),
+            )
+            agg_port_rows = [dict(r) for r in (cur.fetchall() or [])]
+
+            # 2. Fetch sessions via SQL pushdown + Priority DBA/Interactive tier so human sessions survive heavy pool floods
+            sub_clauses = list(where_srv_parts)
+            sub_params = list(srv_params)
+            has_explicit_user_or_ip = False
+            if u_filter and u_filter.lower() not in ("all", "all users"):
+                sub_clauses.append("LOWER(COALESCE(d.db_user, '')) = LOWER(%s)")
+                sub_params.append(u_filter)
+                has_explicit_user_or_ip = True
+            if ip_filter and ip_filter.lower() != "all":
+                sub_clauses.append("LOWER(COALESCE(NULLIF(TRIM(d.client_ip), ''), 'local')) = LOWER(%s)")
+                sub_params.append(ip_filter)
+                has_explicit_user_or_ip = True
+            if port_int is not None:
+                sub_clauses.append("d.port = %s")
+                sub_params.append(port_int)
+            if st_filter in ("active", "closed"):
+                sub_clauses.append("LOWER(COALESCE(d.status, 'active')) = %s")
+                sub_params.append(st_filter)
+
+            base_select = """SELECT d.id, d.server_id, d.db_engine, d.instance_id, d.port, d.db_user, d.db_name,
+                                    d.client_ip, d.pid, d.auth_method, d.login_time, d.logout_time,
+                                    d.duration_seconds, d.status, d.raw_excerpt,
+                                    COALESCE(s.hostname, s.name) AS hostname,
+                                    COALESCE(s.ip, s.ip_address, '') AS server_ip,
+                                    s.project_id,
+                                    COALESCE(p.name, '') AS project_name
+                             FROM db_audit_sessions d
+                             LEFT JOIN servers s ON d.server_id = s.id
+                             LEFT JOIN projects p ON s.project_id = p.id"""
+
+            raw_fetched = []
+            seen_fetched_ids = set()
+
+            def _ingest_fetched(rows_list):
+                for r in (rows_list or []):
+                    rd = dict(r)
+                    rid = rd.get("id")
+                    if rid in seen_fetched_ids:
+                        continue
+                    seen_fetched_ids.add(rid)
+                    if not rd.get("hostname"):
+                        rd["hostname"] = f"server-{rd.get('server_id') or '?'}"
+                    raw_fetched.append(rd)
+
+            if has_explicit_user_or_ip:
+                w_sql = f"WHERE {' AND '.join(sub_clauses)}" if sub_clauses else ""
+                cur.execute(
+                    f"""{base_select}
+                        {w_sql}
+                        ORDER BY d.login_time DESC, d.id DESC
+                        LIMIT 2000;""",
+                    tuple(sub_params),
+                )
+                _ingest_fetched(cur.fetchall())
+            else:
+                # Tier 1A: Privileged DBA / >=180s / Interactive tools never drowned out by automated pool floods
+                prio_pred = """(
+                    LOWER(COALESCE(d.db_user, '')) IN ('postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser')
+                    OR COALESCE(d.duration_seconds, 0) >= 180
+                    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=psql%%'
+                    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=navicat%%'
+                    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=pgadmin%%'
+                    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=dbeaver%%'
+                    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=datagrip%%'
+                )"""
+                prio_clauses = list(sub_clauses) + [prio_pred]
+                cur.execute(
+                    f"""{base_select}
+                        WHERE {' AND '.join(prio_clauses)}
+                        ORDER BY d.login_time DESC, d.id DESC
+                        LIMIT 1000;""",
+                    tuple(sub_params),
+                )
+                _ingest_fetched(cur.fetchall())
+
+                # Tier 1B: Currently ACTIVE sessions
+                act_clauses = list(sub_clauses) + ["LOWER(COALESCE(d.status, 'active')) = 'active'"]
+                cur.execute(
+                    f"""{base_select}
+                        WHERE {' AND '.join(act_clauses)}
+                        ORDER BY d.login_time DESC, d.id DESC
+                        LIMIT 500;""",
+                    tuple(sub_params),
+                )
+                _ingest_fetched(cur.fetchall())
+
+                # Tier 2: Recent window scan
+                w_sql = f"WHERE {' AND '.join(sub_clauses)}" if sub_clauses else ""
+                cur.execute(
+                    f"""{base_select}
+                        {w_sql}
+                        ORDER BY d.login_time DESC, d.id DESC
+                        LIMIT 2000;""",
+                    tuple(sub_params),
+                )
+                _ingest_fetched(cur.fetchall())
+
             base_rows = []
-            for r in (cur.fetchall() or []):
-                rd = dict(r)
-                if not rd.get("hostname"):
-                    rd["hostname"] = f"server-{rd.get('server_id') or '?'}"
+            for rd in raw_fetched:
                 lt_dt = _parse_db_dt(rd.get("login_time"))
                 if start_dt and lt_dt and lt_dt < start_dt:
                     continue
@@ -14734,7 +14862,7 @@ def get_fleet_db_audit_sessions(
                 f"""SELECT s.id, COALESCE(s.hostname, s.name) AS hostname, s.db_instances
                     FROM servers s
                     {inst_where};""",
-                srv_params,
+                tuple(srv_params),
             )
             unconfigured_clusters = []
             for sr in (cur.fetchall() or []):
@@ -14756,47 +14884,41 @@ def get_fleet_db_audit_sessions(
                             "recommended_sql": _build_db_audit_guidance_sql(inst),
                         })
 
-        # Compute user/IP/port suggestions across window BEFORE sub-filtering
-        user_counts = {}
-        user_last_seen = {}
-        ip_counts = {}
-        ports_set = set()
-        for r in base_rows:
+        automated_users = _classify_automated_db_users(base_rows)
+        distinct_users = []
+        seen_u_low = set()
+        for r in agg_users_rows:
             uname = str(r.get("db_user") or "unknown").strip() or "unknown"
-            user_counts[uname] = user_counts.get(uname, 0) + 1
-            lt_iso = (_parse_db_dt(r.get("login_time")) or datetime.min.replace(tzinfo=timezone.utc)).isoformat()
-            if uname not in user_last_seen or lt_iso > user_last_seen[uname]:
-                user_last_seen[uname] = lt_iso
+            ls_dt = _parse_db_dt(r.get("last_seen"))
+            if start_dt and ls_dt and ls_dt < start_dt:
+                continue
+            u_low = uname.lower()
+            if u_low in seen_u_low:
+                continue
+            seen_u_low.add(u_low)
+            is_auto = (u_low not in _PRIV_DB_USERS) and (u_low in automated_users or bool(_AUTOMATED_DB_USER_RE.match(u_low)))
+            distinct_users.append({
+                "db_user": uname,
+                "session_count": int(r.get("session_count") or 0),
+                "last_seen": ls_dt.isoformat() if ls_dt else None,
+                "is_automated": is_auto,
+            })
+
+        distinct_ips = []
+        for r in agg_ip_rows:
             cip = str(r.get("client_ip") or "local").strip() or "local"
-            ip_counts[cip] = ip_counts.get(cip, 0) + 1
+            ls_dt = _parse_db_dt(r.get("last_seen"))
+            if start_dt and ls_dt and ls_dt < start_dt:
+                continue
+            distinct_ips.append({"client_ip": cip, "session_count": int(r.get("session_count") or 0)})
+
+        ports_set = set()
+        for r in agg_port_rows:
+            ls_dt = _parse_db_dt(r.get("last_seen"))
+            if start_dt and ls_dt and ls_dt < start_dt:
+                continue
             if r.get("port"):
                 ports_set.add(int(r["port"]))
-
-        automated_users = _classify_automated_db_users(base_rows)
-        distinct_users = [
-            {
-                "db_user": u,
-                "session_count": cnt,
-                "last_seen": user_last_seen.get(u),
-                "is_automated": u.lower() in automated_users,
-            }
-            for u, cnt in sorted(user_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
-        ]
-        distinct_ips = [
-            {"client_ip": ip, "session_count": cnt}
-            for ip, cnt in sorted(ip_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:40]
-        ]
-
-        u_filter = (db_user or "").strip()
-        ip_filter = (client_ip or "").strip()
-        st_filter = (status or "all").strip().lower()
-        q_clean = (q or "").strip().lower()
-        port_int = None
-        if port is not None and str(port).strip() and str(port).lower() != "all":
-            try:
-                port_int = int(port)
-            except (ValueError, TypeError):
-                port_int = None
 
         matched_rows = []
         primary_rows = []
@@ -14837,9 +14959,25 @@ def get_fleet_db_audit_sessions(
             else:
                 primary_rows.append(fmt)
 
-        # When include_automated is False AND user did not explicitly pick a single automated user, focus on primary rows
+        # Parse include_automated safely across bool & query-string variants ('false'/'0' -> False)
+        if isinstance(include_automated, str):
+            inc_auto_flag = include_automated.strip().lower() not in ("0", "false", "no", "off", "")
+        else:
+            inc_auto_flag = bool(include_automated)
+
         explicit_single_user = bool(u_filter and u_filter.lower() not in ("all", "all users"))
-        visible_pool = matched_rows if (include_automated or explicit_single_user) else primary_rows
+        if not inc_auto_flag and not explicit_single_user:
+            visible_pool = list(primary_rows)
+        elif (not explicit_single_user) and len(matched_rows) > safe_limit and primary_rows:
+            # Reserve priority slots so DBA/interactive logins survive large automated floods even in All/Report mode
+            prio_sorted = sorted(primary_rows, key=lambda item: (item.get("_sort_ts", 0.0), item.get("id") or 0), reverse=True)
+            auto_sorted = sorted(automated_rows, key=lambda item: (item.get("_sort_ts", 0.0), item.get("id") or 0), reverse=True)
+            prio_slots = prio_sorted[:max(50, safe_limit // 2)]
+            rem_slots = max(0, safe_limit - len(prio_slots))
+            visible_pool = prio_slots + auto_sorted[:rem_slots] + prio_sorted[len(prio_slots):]
+        else:
+            visible_pool = list(matched_rows)
+
         visible_pool.sort(key=lambda item: (item.get("_sort_ts", 0.0), item.get("id") or 0), reverse=True)
         for item in visible_pool:
             item.pop("_sort_ts", None)

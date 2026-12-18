@@ -157,12 +157,16 @@
                 <!-- Client IP Search + Autocomplete -->
                 <div style="position:relative; flex:0.9; min-width:170px;">
                     <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Client IP / Socket</label>
-                    <input type="text" id="dbs-ip-input" class="dbs-input" autocomplete="off"
-                        placeholder="All IPs (e.g. local, 10.0.0.27)"
-                        style="width:100%;"
-                        onfocus="dbsShowIpSuggestions(this.value)"
-                        oninput="dbsShowIpSuggestions(this.value)"
-                        onkeydown="if(event.key==='Enter'){event.preventDefault(); dbsApplySessionFilters();}">
+                    <div style="position:relative; display:flex; align-items:center;">
+                        <input type="text" id="dbs-ip-input" class="dbs-input" autocomplete="off"
+                            placeholder="All IPs (e.g. local, 10.0.0.27)"
+                            style="width:100%; padding-right:26px;"
+                            onfocus="dbsShowIpSuggestions(this.value)"
+                            oninput="dbsShowIpSuggestions(this.value)"
+                            onkeydown="if(event.key==='Enter'){event.preventDefault(); dbsApplySessionFilters();}">
+                        <button type="button" id="dbs-ip-clear" onclick="dbsSelectIp('')"
+                            style="display:none; position:absolute; right:7px; background:none; border:none; color:var(--text3); cursor:pointer; font-size:14px;">&times;</button>
+                    </div>
                     <div id="dbs-ip-dropdown" class="dbs-suggest-box"></div>
                 </div>
 
@@ -208,8 +212,15 @@
 
                 <div style="display:flex; gap:6px;">
                     <button type="button" class="btn btn-primary" onclick="dbsApplySessionFilters()" style="padding:7px 14px; font-size:11.5px;">Apply</button>
+                    <button type="button" id="dbs-sess-clear-btn" class="btn btn-glass" onclick="dbsClearSessionFilters()" title="Reset user, IP, port, status, and keyword filters" style="padding:7px 12px; font-size:11.5px; color:#fca5a5; border-color:rgba(248,113,113,0.35);">Clear</button>
                     <button type="button" class="btn btn-glass" onclick="dbsExportSessionsCsv()" style="padding:7px 12px; font-size:11.5px; color:var(--cyan); border-color:rgba(6,182,212,0.4);">Export CSV</button>
                 </div>
+            </div>
+
+            <!-- Active Session Filters Pill Bar -->
+            <div id="dbs-sess-active-filters" style="display:none; margin-bottom:10px; padding:6px 10px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.28); border-radius:6px; font-size:11px; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+                <span id="dbs-sess-active-summary" style="color:#bae6fd;"></span>
+                <button type="button" onclick="dbsClearSessionFilters()" style="background:rgba(248,113,113,0.16); color:#fca5a5; border:1px solid rgba(248,113,113,0.4); border-radius:4px; padding:2px 9px; font-size:10.5px; font-weight:700; cursor:pointer;">&times; Clear Filters</button>
             </div>
 
             <!-- Interactive Top Observed Users & IPs Chips -->
@@ -475,8 +486,10 @@
 
     window.dbsShowUserSuggestions = function(query) {
         const dd = document.getElementById('dbs-user-dropdown');
-        if (!dd) return;
+        const clr = document.getElementById('dbs-user-clear');
         const q = String(query || '').trim().toLowerCase();
+        if (clr) clr.style.display = q ? 'block' : 'none';
+        if (!dd) return;
         const users = (state.distinctUsers || []).filter(u => !q || String(u.db_user || '').toLowerCase().includes(q)).slice(0, 20);
         let html = `<div class="dbs-suggest-item" onclick="dbsSelectUser('')" style="color:var(--cyan); font-weight:700;">
             <span>All DB Users</span>
@@ -504,8 +517,10 @@
 
     window.dbsShowIpSuggestions = function(query) {
         const dd = document.getElementById('dbs-ip-dropdown');
-        if (!dd) return;
+        const clr = document.getElementById('dbs-ip-clear');
         const q = String(query || '').trim().toLowerCase();
+        if (clr) clr.style.display = q ? 'block' : 'none';
+        if (!dd) return;
         const ips = (state.distinctIps || []).filter(i => !q || String(i.client_ip || '').toLowerCase().includes(q)).slice(0, 15);
         if (ips.length === 0) { dd.style.display = 'none'; return; }
         let html = `<div class="dbs-suggest-item" onclick="dbsSelectIp('')" style="color:var(--cyan); font-weight:700;"><span>All Client IPs</span></div>`;
@@ -520,11 +535,33 @@
     window.dbsSelectIp = function(ipVal) {
         document.getElementById('dbs-ip-dropdown').style.display = 'none';
         const inp = document.getElementById('dbs-ip-input');
+        const clr = document.getElementById('dbs-ip-clear');
         if (inp) inp.value = ipVal || '';
+        if (clr) clr.style.display = ipVal ? 'block' : 'none';
         dbsLoadSessions();
     };
 
     window.dbsApplySessionFilters = function() {
+        dbsLoadSessions();
+    };
+
+    window.dbsClearSessionFilters = function() {
+        const uInp = document.getElementById('dbs-user-input');
+        const uClr = document.getElementById('dbs-user-clear');
+        const ipInp = document.getElementById('dbs-ip-input');
+        const ipClr = document.getElementById('dbs-ip-clear');
+        const portSel = document.getElementById('dbs-sess-port');
+        const stSel = document.getElementById('dbs-sess-status');
+        const qInp = document.getElementById('dbs-sess-q');
+        if (uInp) uInp.value = '';
+        if (uClr) uClr.style.display = 'none';
+        if (ipInp) ipInp.value = '';
+        if (ipClr) ipClr.style.display = 'none';
+        if (portSel) portSel.value = '';
+        if (stSel) stSel.value = 'all';
+        if (qInp) qInp.value = '';
+        document.getElementById('dbs-user-dropdown').style.display = 'none';
+        document.getElementById('dbs-ip-dropdown').style.display = 'none';
         dbsLoadSessions();
     };
 
@@ -717,6 +754,25 @@
 
         const clrBtn = document.getElementById('dbs-user-clear');
         if (clrBtn) clrBtn.style.display = dbUser ? 'block' : 'none';
+        const ipClrBtn = document.getElementById('dbs-ip-clear');
+        if (ipClrBtn) ipClrBtn.style.display = clientIp ? 'block' : 'none';
+
+        const activeParts = [];
+        if (dbUser) activeParts.push(`DB User: <b>${esc(dbUser)}</b>`);
+        if (clientIp) activeParts.push(`Client IP: <b>${esc(clientIp)}</b>`);
+        if (port) activeParts.push(`Port: <b>:${esc(port)}</b>`);
+        if (status && status !== 'all') activeParts.push(`Status: <b>${esc(status.toUpperCase())}</b>`);
+        if (q) activeParts.push(`Keyword: <b>${esc(q)}</b>`);
+        const activeBar = document.getElementById('dbs-sess-active-filters');
+        const activeSum = document.getElementById('dbs-sess-active-summary');
+        if (activeBar && activeSum) {
+            if (activeParts.length > 0) {
+                activeSum.innerHTML = `Active Filters: ${activeParts.join(' · ')}`;
+                activeBar.style.display = 'flex';
+            } else {
+                activeBar.style.display = 'none';
+            }
+        }
 
         let url = `/api/db-siem/sessions?project_id=${encodeURIComponent(state.projectId)}&server_id=${encodeURIComponent(state.serverId)}&status=${encodeURIComponent(status)}&timeframe=${encodeURIComponent(tf)}&include_automated=${state.showAutomated ? 'true' : 'false'}&limit=150`;
         if (dbUser) url += `&db_user=${encodeURIComponent(dbUser)}`;

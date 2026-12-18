@@ -457,7 +457,10 @@
             </div>
             <div style="position:relative; z-index:54">
                 <label class="text-meta" style="display:block; margin-bottom:6px">DB User (Optional)</label>
-                <input id="db-sess-report-user-search" type="text" class="mono" placeholder="All DB Users" style="width:100%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:8px 12px; border-radius:4px; font-size:12px" autocomplete="off">
+                <div style="position:relative; display:flex; align-items:center;">
+                    <input id="db-sess-report-user-search" type="text" class="mono" placeholder="All DB Users" style="width:100%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:8px 26px 8px 12px; border-radius:4px; font-size:12px" autocomplete="off">
+                    <button type="button" id="db-sess-report-user-clear" title="Clear DB User filter" style="display:none; position:absolute; right:7px; background:none; border:none; color:var(--text-meta); cursor:pointer; font-size:14px;">&times;</button>
+                </div>
                 <input type="hidden" id="db-sess-report-user-val" value="all">
                 <div id="db-sess-report-user-autocomplete" style="display:none; position:absolute; top:100%; left:0; right:0; background:var(--bg2); border:1px solid var(--border); border-top:none; z-index:9999; max-height:240px; overflow-y:auto; border-bottom-left-radius:6px; border-bottom-right-radius:6px; box-shadow:0 8px 24px rgba(0,0,0,0.35);"></div>
             </div>
@@ -2708,8 +2711,22 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
         const usrInp = document.getElementById('db-sess-report-user-search');
         const usrHid = document.getElementById('db-sess-report-user-val');
         const usrDrop = document.getElementById('db-sess-report-user-autocomplete');
+        const usrClr = document.getElementById('db-sess-report-user-clear');
         if (usrInp && usrDrop) {
+            function syncUsrClearBtn() {
+                if (usrClr) usrClr.style.display = usrInp.value.trim() ? 'block' : 'none';
+            }
+            if (usrClr) {
+                usrClr.addEventListener('click', ev => {
+                    ev.stopPropagation();
+                    if (usrHid) usrHid.value = 'all';
+                    usrInp.value = '';
+                    usrDrop.style.display = 'none';
+                    syncUsrClearBtn();
+                });
+            }
             function renderDbUserDrop(q) {
+                syncUsrClearBtn();
                 const query = (q || '').trim().toLowerCase();
                 const list = !query ? _dbSessScopedUsers : _dbSessScopedUsers.filter(u => String(u.db_user || '').toLowerCase().includes(query));
                 let html = `<div class="dbs-rep-usr-opt" data-user="all" style="padding:9px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--cyan); font-weight:600;">All DB Users</div>`;
@@ -2723,6 +2740,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
                         if (usrHid) usrHid.value = uname;
                         usrInp.value = uname === 'all' ? '' : uname;
                         usrDrop.style.display = 'none';
+                        syncUsrClearBtn();
                     });
                 });
             }
