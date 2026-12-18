@@ -157,7 +157,9 @@ Nice=10
 IOSchedulingClass=idle
 CPUAccounting=yes
 CPUQuota=10%
+MemoryAccounting=yes
 MemoryMax=200M
+MemorySwapMax=0
 TasksMax=50
 
 # Security Hardening

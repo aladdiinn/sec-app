@@ -1367,8 +1367,10 @@ exit 0
             "IOSchedulingClass=idle",
             "CPUAccounting=yes",
             "CPUQuota=10%",
+            "MemoryAccounting=yes",
             "MemoryHigh=200M",
             "MemoryMax=256M",
+            "MemorySwapMax=0",
             "TasksMax=50",
         )
         for label, content in (
@@ -1388,9 +1390,13 @@ exit 0
         self.assertIn("CPUQuota=10%", auditd_cap_block)
         self.assertIn("Nice=5", auditd_cap_block)
         self.assertNotIn("MemoryMax", auditd_cap_block, "Must NEVER set MemoryMax on auditd daemon")
+        self.assertNotIn("MemorySwapMax", auditd_cap_block, "Must NEVER set MemorySwapMax on auditd daemon")
         self.assertIn("systemctl set-property auditd CPUQuota=10% Nice=5", snippet)
         self.assertIn("SP_CAP_EOF", snippet)
+        sp_cap_block = snippet.split("SP_CAP_EOF", 2)[1]
+        self.assertIn("MemorySwapMax=0", sp_cap_block)
         self.assertIn("CPUQuota=10% MemoryHigh=200M MemoryMax=256M TasksMax=50", snippet)
+        self.assertIn('systemctl set-property "$sp_unit" MemorySwapMax=0', snippet)
         self.assertIn("for sp_unit in securepulse securepulse-agent; do", snippet)
 
         # 3. Verify /uninstall_agent.sh removes only SecurePulse files and never calls bare auditctl -D

@@ -63,7 +63,7 @@ class TestAgentResourceGuardrails(unittest.TestCase):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(repo_root, "app_collector", "install_app_collector.sh"), "r", encoding="utf-8") as fh:
             col_sh = fh.read()
-        for directive in ("Nice=10", "IOSchedulingClass=idle", "CPUAccounting=yes", "CPUQuota=10%", "MemoryMax=200M", "TasksMax=50"):
+        for directive in ("Nice=10", "IOSchedulingClass=idle", "CPUAccounting=yes", "CPUQuota=10%", "MemoryAccounting=yes", "MemoryMax=200M", "MemorySwapMax=0", "TasksMax=50"):
             self.assertIn(directive, col_sh)
 
     def test_bounded_log_reads_cut_at_newline_and_catch_up_without_skip(self):
