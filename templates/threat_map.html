@@ -128,16 +128,84 @@
 .threat-feed-search {
     padding: 8px 14px;
     border-bottom: 1px solid var(--border);
+    position: relative;
+}
+.threat-feed-search-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
 }
 .threat-feed-search input {
     width: 100%;
     background: var(--input);
     border: 1px solid var(--border2);
     border-radius: 6px;
-    padding: 7px 10px;
+    padding: 7px 28px 7px 10px;
     color: var(--navy);
     font-size: 11.5px;
     outline: none;
+}
+.threat-suggest-box {
+    display: none;
+    position: absolute;
+    top: calc(100% + 2px);
+    left: 14px;
+    right: 14px;
+    background: var(--card, #0f172a);
+    border: 1px solid var(--border2);
+    border-radius: 8px;
+    max-height: 230px;
+    overflow-y: auto;
+    z-index: 60;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+}
+.threat-suggest-item {
+    padding: 8px 11px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    font-size: 11px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+}
+.threat-suggest-item:hover {
+    background: var(--tint);
+}
+.sev-pill-bar {
+    padding: 6px 14px;
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    border-bottom: 1px solid var(--border);
+    background: var(--card-2);
+    flex-wrap: wrap;
+}
+.sev-pill-btn {
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    color: var(--muted);
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    cursor: pointer;
+    transition: all 0.15s;
+}
+.sev-pill-btn.active {
+    background: var(--red-tint);
+    border-color: var(--red);
+    color: var(--red);
+}
+.sev-pill-btn.active.sev-high {
+    background: rgba(249, 115, 22, 0.16);
+    border-color: #f97316;
+    color: #fb923c;
+}
+.sev-pill-btn.active.sev-all {
+    background: var(--tint);
+    border-color: var(--green-1);
+    color: var(--green-1);
 }
 .threat-feed-search input:focus {
     border-color: var(--green-1);
@@ -265,18 +333,19 @@
                 ↻ Fit All Alerts
             </button>
             <div style="position:absolute; bottom:12px; left:12px; z-index:1000; background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:7px 12px; font-size:11px; font-weight:600; display:flex; gap:14px; flex-wrap:wrap; box-shadow:var(--shadow-sm);">
-                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:#ef4444; display:inline-block"></span> Critical (External Origin)</div>
-                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:#f59e0b; display:inline-block"></span> Critical (Internal / Host Origin)</div>
+                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:#ef4444; display:inline-block"></span> Critical (External)</div>
+                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:#f97316; display:inline-block"></span> High Severity</div>
+                <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:#f59e0b; display:inline-block"></span> Internal / Host</div>
                 <div style="display:flex; align-items:center; gap:6px"><span style="width:10px; height:10px; border-radius:50%; background:var(--green-1); display:inline-block"></span> Selected Alert</div>
             </div>
         </div>
 
-        <!-- Live Threat & Origin Feed (Active Open Critical Alerts Only) -->
+        <!-- Live Threat & Origin Feed -->
         <div class="threat-feed-card">
             <div class="threat-feed-header">
                 <div style="display:flex; align-items:center; gap:8px; min-width:0">
                     <span style="font-weight:700; font-size:12px; color:var(--navy); letter-spacing:0.5px">LIVE THREAT & ORIGIN FEED</span>
-                    <span style="font-size:9px; font-weight:800; background:var(--red-tint); color:var(--red); border:1px solid rgba(220,38,38,0.35); padding:2px 6px; border-radius:4px">CRITICAL • OPEN</span>
+                    <span id="feed-sev-badge" style="font-size:9px; font-weight:800; background:var(--red-tint); color:var(--red); border:1px solid rgba(220,38,38,0.35); padding:2px 6px; border-radius:4px">CRITICAL • OPEN</span>
                 </div>
                 <span id="feed-live-indicator" style="font-size:10px; font-weight:700; color:var(--green); flex-shrink:0">● LIVE</span>
             </div>
@@ -285,18 +354,32 @@
                 <button type="button" class="feed-tab-btn tab-web" id="feed-tab-web" onclick="setFeedScope('web')">🌐 WEBSITES (<span id="cnt-web">0</span>)</button>
                 <button type="button" class="feed-tab-btn" id="feed-tab-server" onclick="setFeedScope('server')">🖥️ ASSETS (<span id="cnt-asset">0</span>)</button>
             </div>
+            <div class="sev-pill-bar">
+                <span style="font-size:9.5px; font-weight:700; color:var(--muted); text-transform:uppercase; margin-right:2px;">Severity:</span>
+                <button type="button" class="sev-pill-btn active" id="sev-btn-critical" onclick="setThreatSeverityScope('critical')">CRITICAL</button>
+                <button type="button" class="sev-pill-btn sev-high" id="sev-btn-high" onclick="setThreatSeverityScope('critical,high')">CRIT + HIGH</button>
+                <button type="button" class="sev-pill-btn sev-all" id="sev-btn-all" onclick="setThreatSeverityScope('all')">ALL OPEN</button>
+            </div>
             <div class="threat-feed-search">
-                <input type="text" id="threat-feed-filter" placeholder="Filter critical alerts by IP, title, host, location..." oninput="applyFeedFilter()">
+                <div class="threat-feed-search-wrap">
+                    <input type="text" id="threat-feed-filter" autocomplete="off"
+                        placeholder="Search website URL, IP, host, title (click for suggestions)..."
+                        onfocus="showThreatSuggestions(this.value)"
+                        oninput="onThreatFilterInput(this.value)">
+                    <button type="button" id="threat-feed-clear" onclick="clearThreatFilter()" title="Clear search"
+                        style="display:none; position:absolute; right:8px; background:none; border:none; color:var(--muted); cursor:pointer; font-size:15px; line-height:1;">&times;</button>
+                </div>
+                <div id="threat-suggest-dropdown" class="threat-suggest-box"></div>
             </div>
             <div class="threat-feed-list" id="threat-feed-container">
-                <div style="padding:40px 20px; text-align:center; color:var(--text3); font-size:12px">Loading active open critical alerts...</div>
+                <div style="padding:40px 20px; text-align:center; color:var(--text3); font-size:12px">Loading active open alerts...</div>
             </div>
         </div>
     </div>
 
-    <!-- Dedicated Selected Critical Alert Inspector -->
+    <!-- Dedicated Selected Alert Inspector -->
     <div id="critical-alert-detail-panel" class="alert-detail-card alert-detail-empty">
-        Click any active <strong>CRITICAL</strong> alert marker on the map or row in <strong>LIVE THREAT &amp; ORIGIN FEED</strong> to zoom to its location and inspect alert details.
+        Click any active alert marker on the map or row in <strong>LIVE THREAT &amp; ORIGIN FEED</strong> to zoom to its location and inspect alert details.
     </div>
 </div>
 {% endblock %}
@@ -306,10 +389,12 @@
 let threatMap = null;
 let threatMarkersLayer = null;
 let allCriticalAlerts = [];
+let allWebsitesCatalog = [];
 let filteredCriticalAlerts = [];
 let markerByKey = {};
 let selectedAlertKey = null;
 let activeFeedScope = 'all';
+let activeSevScope = 'critical';
 let lastPayloadSignature = '';
 let initialBoundsApplied = false;
 
@@ -342,16 +427,19 @@ function initThreatMap() {
     threatMarkersLayer = L.layerGroup().addTo(threatMap);
 }
 
-async function loadThreatMapData() {
+async function loadThreatMapData(forceFetch = false) {
     try {
-        const res = await fetch('/api/dashboard/geoip');
+        const qs = new URLSearchParams({ severities: activeSevScope });
+        const res = await fetch(`/api/dashboard/geoip?${qs.toString()}`);
         if (!res.ok) return;
         const data = await res.json();
         const items = Array.isArray(data) ? data : (data.items || []);
+        const websites = Array.isArray(data?.websites) ? data.websites : [];
         const summary = Array.isArray(data) ? null : (data.summary || null);
 
-        const sig = JSON.stringify(items.map(i => [i.key, i.occurrences, i.last_seen, i.status]));
-        if (sig === lastPayloadSignature) return;
+        allWebsitesCatalog = websites;
+        const sig = activeSevScope + '|' + JSON.stringify(items.map(i => [i.key, i.severity, i.occurrences, i.last_seen, i.status]));
+        if (!forceFetch && sig === lastPayloadSignature) return;
         lastPayloadSignature = sig;
 
         allCriticalAlerts = items;
@@ -359,7 +447,7 @@ async function loadThreatMapData() {
         applyFeedFilter(false);
         renderMapMarkers(filteredCriticalAlerts);
 
-        if (!initialBoundsApplied && items.length > 0) {
+        if ((!initialBoundsApplied || forceFetch) && filteredCriticalAlerts.length > 0) {
             initialBoundsApplied = true;
             fitMapToCriticalAlerts(filteredCriticalAlerts);
         }
@@ -416,12 +504,173 @@ function updateStatsBar(items, summary) {
     if (elCity) elCity.innerText = topOrigin || 'None';
 }
 
+function normalizeUrlSearch(str) {
+    return String(str || '').toLowerCase().trim()
+        .replace(/^https?:\/\//, '')
+        .replace(/^www\./, '')
+        .replace(/\/+$/, '');
+}
+
+function getMarkerColorForAlert(pt) {
+    if (pt.is_internal_origin) return '#f59e0b';
+    const sv = String(pt.severity || 'critical').toLowerCase();
+    if (sv === 'critical') return '#ef4444';
+    if (sv === 'high') return '#f97316';
+    return '#eab308';
+}
+
+function setThreatSeverityScope(sevScope, opts = {}) {
+    activeSevScope = sevScope || 'critical';
+    document.getElementById('sev-btn-critical')?.classList.toggle('active', activeSevScope === 'critical');
+    document.getElementById('sev-btn-high')?.classList.toggle('active', activeSevScope === 'critical,high');
+    document.getElementById('sev-btn-all')?.classList.toggle('active', activeSevScope === 'all');
+    const badge = document.getElementById('feed-sev-badge');
+    if (badge) {
+        badge.textContent = activeSevScope === 'critical'
+            ? 'CRITICAL • OPEN'
+            : (activeSevScope === 'critical,high' ? 'CRIT + HIGH • OPEN' : 'ALL OPEN ALERTS');
+    }
+    if (opts.fetchNow !== false) {
+        lastPayloadSignature = '';
+        loadThreatMapData(true);
+    }
+}
+
 function setFeedScope(scope) {
     activeFeedScope = scope || 'all';
     document.getElementById('feed-tab-all')?.classList.toggle('active', activeFeedScope === 'all');
     document.getElementById('feed-tab-web')?.classList.toggle('active', activeFeedScope === 'web');
     document.getElementById('feed-tab-server')?.classList.toggle('active', activeFeedScope === 'server');
+    const dd = document.getElementById('threat-suggest-dropdown');
+    if (dd && document.activeElement === document.getElementById('threat-feed-filter')) {
+        showThreatSuggestions(document.getElementById('threat-feed-filter').value);
+    }
     applyFeedFilter(true);
+}
+
+function onThreatFilterInput(val) {
+    const clr = document.getElementById('threat-feed-clear');
+    if (clr) clr.style.display = String(val || '').trim() ? 'block' : 'none';
+    showThreatSuggestions(val);
+    applyFeedFilter(true);
+}
+
+function clearThreatFilter() {
+    const inp = document.getElementById('threat-feed-filter');
+    const clr = document.getElementById('threat-feed-clear');
+    const dd = document.getElementById('threat-suggest-dropdown');
+    if (inp) inp.value = '';
+    if (clr) clr.style.display = 'none';
+    if (dd) dd.style.display = 'none';
+    applyFeedFilter(true);
+    fitMapToCriticalAlerts(filteredCriticalAlerts);
+}
+
+function showThreatSuggestions(rawQuery) {
+    const dd = document.getElementById('threat-suggest-dropdown');
+    if (!dd) return;
+    const qRaw = String(rawQuery || '').toLowerCase().trim();
+    const qNorm = normalizeUrlSearch(qRaw);
+
+    const webMatches = (allWebsitesCatalog || []).filter(w => {
+        if (!qRaw) return true;
+        const wNorm = normalizeUrlSearch(w.primary_url);
+        return (
+            String(w.name || '').toLowerCase().includes(qRaw) ||
+            String(w.primary_url || '').toLowerCase().includes(qRaw) ||
+            (qNorm && wNorm.includes(qNorm)) ||
+            String(w.project_name || '').toLowerCase().includes(qRaw)
+        );
+    }).slice(0, 12);
+
+    const assetTargetsMap = new Map();
+    if (activeFeedScope !== 'web') {
+        (allCriticalAlerts || []).filter(a => a.source_category !== 'web').forEach(a => {
+            const key = a.target_name || a.ip;
+            if (!key) return;
+            if (qRaw && !`${a.target_name} ${a.ip} ${a.target_url}`.toLowerCase().includes(qRaw)) return;
+            const prev = assetTargetsMap.get(key) || { name: a.target_name || key, ip: a.ip || '', count: 0 };
+            prev.count += 1;
+            assetTargetsMap.set(key, prev);
+        });
+    }
+    const assetMatches = Array.from(assetTargetsMap.values()).slice(0, 6);
+
+    if (webMatches.length === 0 && assetMatches.length === 0) {
+        dd.style.display = 'none';
+        return;
+    }
+
+    let html = '';
+    if (webMatches.length > 0) {
+        html += `<div style="padding:5px 10px; font-size:9.5px; font-weight:800; color:var(--green-1); text-transform:uppercase; background:var(--card-2); border-bottom:1px solid var(--border);">🌐 Monitored Websites (Select to view alerts)</div>`;
+        html += webMatches.map(w => {
+            const urlDisp = w.primary_url || w.name;
+            const safePick = (w.primary_url || w.name || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+            const countsBadge = `<span style="font-size:10px; font-family:monospace; white-space:nowrap;">
+                ${w.critical_count ? `<span style="color:#f87171; font-weight:700;">Crit:${w.critical_count}</span> ` : ''}
+                ${w.high_count ? `<span style="color:#fb923c; font-weight:700;">High:${w.high_count}</span> ` : ''}
+                ${(!w.critical_count && !w.high_count && w.open_count) ? `<span style="color:#facc15;">Open:${w.open_count}</span>` : ''}
+                ${(!w.open_count) ? '<span style="color:var(--muted);">0 open</span>' : ''}
+            </span>`;
+            return `<div class="threat-suggest-item" onclick="selectThreatWebsiteSuggestion('${safePick}', ${w.critical_count || 0}, ${w.high_count || 0}, ${w.open_count || 0})">
+                <div style="min-width:0; flex:1;">
+                    <div style="font-weight:700; color:var(--navy); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">🌐 ${escapeHtml(w.name)}</div>
+                    <div style="font-size:10px; color:var(--muted); font-family:monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(urlDisp)} · ${escapeHtml(w.project_name)}</div>
+                </div>
+                ${countsBadge}
+            </div>`;
+        }).join('');
+    }
+    if (assetMatches.length > 0 && activeFeedScope !== 'web') {
+        html += `<div style="padding:5px 10px; font-size:9.5px; font-weight:800; color:var(--amber); text-transform:uppercase; background:var(--card-2); border-bottom:1px solid var(--border);">🖥️ Active Asset Targets</div>`;
+        html += assetMatches.map(a => {
+            const safeAsset = String(a.name || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+            return `<div class="threat-suggest-item" onclick="selectThreatAssetSuggestion('${safeAsset}')">
+                <div style="min-width:0; flex:1;"><span style="font-weight:700; color:var(--navy);">🖥️ ${escapeHtml(a.name)}</span></div>
+                <span style="font-size:10px; color:var(--amber); font-family:monospace;">${a.count} alert(s)</span>
+            </div>`;
+        }).join('');
+    }
+    dd.innerHTML = html;
+    dd.style.display = 'block';
+}
+
+function selectThreatWebsiteSuggestion(filterVal, critCnt, highCnt, openCnt) {
+    const inp = document.getElementById('threat-feed-filter');
+    const clr = document.getElementById('threat-feed-clear');
+    const dd = document.getElementById('threat-suggest-dropdown');
+    if (inp) inp.value = filterVal || '';
+    if (clr) clr.style.display = filterVal ? 'block' : 'none';
+    if (dd) dd.style.display = 'none';
+
+    activeFeedScope = 'web';
+    document.getElementById('feed-tab-all')?.classList.remove('active');
+    document.getElementById('feed-tab-web')?.classList.add('active');
+    document.getElementById('feed-tab-server')?.classList.remove('active');
+
+    // If selected website has 0 CRITICAL alerts but has HIGH / Open alerts, auto-include HIGH/ALL so attacks show immediately
+    if (Number(critCnt || 0) === 0 && Number(highCnt || 0) > 0 && activeSevScope === 'critical') {
+        setThreatSeverityScope('critical,high', { fetchNow: true });
+        return;
+    }
+    if (Number(critCnt || 0) === 0 && Number(highCnt || 0) === 0 && Number(openCnt || 0) > 0 && activeSevScope !== 'all') {
+        setThreatSeverityScope('all', { fetchNow: true });
+        return;
+    }
+    applyFeedFilter(true);
+    fitMapToCriticalAlerts(filteredCriticalAlerts);
+}
+
+function selectThreatAssetSuggestion(assetName) {
+    const inp = document.getElementById('threat-feed-filter');
+    const clr = document.getElementById('threat-feed-clear');
+    const dd = document.getElementById('threat-suggest-dropdown');
+    if (inp) inp.value = assetName || '';
+    if (clr) clr.style.display = assetName ? 'block' : 'none';
+    if (dd) dd.style.display = 'none';
+    applyFeedFilter(true);
+    fitMapToCriticalAlerts(filteredCriticalAlerts);
 }
 
 function formatLocationName(pt) {
@@ -439,7 +688,8 @@ function renderMapMarkers(items) {
         if (pt.lat === null || pt.lat === undefined || pt.lon === null || pt.lon === undefined) return;
         const isSelected = (pt.key === selectedAlertKey);
         const isWeb = (pt.source_category === 'web');
-        const baseColor = pt.is_internal_origin ? '#f59e0b' : '#ef4444';
+        const sevUp = String(pt.severity || 'critical').toUpperCase();
+        const baseColor = getMarkerColorForAlert(pt);
         const marker = L.circleMarker([pt.lat, pt.lon], {
             radius: isSelected ? 12 : 8,
             color: isSelected ? '#38bdf8' : baseColor,
@@ -454,7 +704,7 @@ function renderMapMarkers(items) {
             : '';
         const popupHtml = `
             <div style="font-family:sans-serif; font-size:12px; color:#0f172a; min-width:220px; max-width:290px">
-                <div style="font-weight:800; color:${isWeb ? '#0284c7' : '#dc2626'}; font-size:10px; margin-bottom:2px">CRITICAL • ${isWeb ? 'WEBSITES' : 'ASSETS'}</div>
+                <div style="font-weight:800; color:${isWeb ? '#0284c7' : baseColor}; font-size:10px; margin-bottom:2px">${escapeHtml(sevUp)} • ${isWeb ? 'WEBSITES' : 'ASSETS'}</div>
                 <div style="font-weight:700; margin-bottom:5px; font-size:12.5px">${escapeHtml(pt.title)}</div>
                 <div>Location: <b>${pt.flag || '🌐'} ${escapeHtml(locName)}</b></div>
                 <div>${pt.public_ip ? 'Public / Origin IP' : 'Origin IP'}: <b style="font-family:monospace">${escapeHtml(pt.ip)}</b></div>
@@ -475,7 +725,7 @@ function updateMarkerStyles() {
         const pt = allCriticalAlerts.find(i => i.key === key);
         if (!pt) return;
         const isSelected = (key === selectedAlertKey);
-        const baseColor = pt.is_internal_origin ? '#f59e0b' : '#ef4444';
+        const baseColor = getMarkerColorForAlert(pt);
         marker.setStyle({
             radius: isSelected ? 12 : 8,
             color: isSelected ? '#38bdf8' : baseColor,
@@ -490,21 +740,30 @@ function updateMarkerStyles() {
 }
 
 function applyFeedFilter(rehighlight = true) {
-    const q = (document.getElementById('threat-feed-filter')?.value || '').toLowerCase().trim();
+    const rawQ = (document.getElementById('threat-feed-filter')?.value || '').toLowerCase().trim();
+    const normQ = normalizeUrlSearch(rawQ);
     filteredCriticalAlerts = allCriticalAlerts.filter(pt => {
         if (activeFeedScope === 'web' && pt.source_category !== 'web') return false;
         if (activeFeedScope === 'server' && pt.source_category === 'web') return false;
-        if (!q) return true;
+        if (!rawQ) return true;
+        const targetUrl = String(pt.target_url || '').toLowerCase();
+        const normTargetUrl = normalizeUrlSearch(targetUrl);
         return (
-            (pt.ip || '').toLowerCase().includes(q) ||
-            (pt.public_ip || '').toLowerCase().includes(q) ||
-            (pt.private_ip || '').toLowerCase().includes(q) ||
-            (pt.title || '').toLowerCase().includes(q) ||
-            (pt.target_name || '').toLowerCase().includes(q) ||
-            (pt.location_name || '').toLowerCase().includes(q) ||
-            (pt.city || '').toLowerCase().includes(q) ||
-            (pt.country || '').toLowerCase().includes(q) ||
-            (pt.message || '').toLowerCase().includes(q)
+            (pt.ip || '').toLowerCase().includes(rawQ) ||
+            (pt.public_ip || '').toLowerCase().includes(rawQ) ||
+            (pt.private_ip || '').toLowerCase().includes(rawQ) ||
+            (pt.title || '').toLowerCase().includes(rawQ) ||
+            (pt.target_name || '').toLowerCase().includes(rawQ) ||
+            targetUrl.includes(rawQ) ||
+            (normQ && normTargetUrl && normTargetUrl.includes(normQ)) ||
+            (pt.url_path || '').toLowerCase().includes(rawQ) ||
+            (pt.project_name || '').toLowerCase().includes(rawQ) ||
+            (pt.alert_type || '').toLowerCase().includes(rawQ) ||
+            (pt.user_name || '').toLowerCase().includes(rawQ) ||
+            (pt.location_name || '').toLowerCase().includes(rawQ) ||
+            (pt.city || '').toLowerCase().includes(rawQ) ||
+            (pt.country || '').toLowerCase().includes(rawQ) ||
+            (pt.message || '').toLowerCase().includes(rawQ)
         );
     });
     renderFeedList(filteredCriticalAlerts);
@@ -519,6 +778,10 @@ function renderFeedItemRow(pt) {
     const isWeb = (pt.source_category === 'web');
     const badgeColor = isWeb ? 'var(--green-1)' : 'var(--amber)';
     const sectionTag = isWeb ? 'WEBSITES' : 'ASSETS';
+    const sevLow = String(pt.severity || 'critical').toLowerCase();
+    const sevUp = sevLow.toUpperCase();
+    const sevFg = sevLow === 'critical' ? 'var(--red)' : (sevLow === 'high' ? '#fb923c' : '#facc15');
+    const sevBg = sevLow === 'critical' ? 'var(--red-tint)' : (sevLow === 'high' ? 'rgba(249,115,22,0.16)' : 'rgba(234,179,8,0.16)');
     const locName = formatLocationName(pt);
     const privHint = (pt.private_ip && pt.private_ip !== pt.ip) ? ` (${pt.private_ip})` : '';
     return `
@@ -527,14 +790,14 @@ function renderFeedItemRow(pt) {
             <div style="flex:1; min-width:0">
                 <div style="font-weight:700; color:var(--navy); white-space:nowrap; overflow:hidden; text-overflow:ellipsis">${escapeHtml(pt.title)}</div>
                 <div style="color:var(--text2); font-size:10.5px; font-family:monospace; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">
-                    ${escapeHtml(pt.ip)}${escapeHtml(privHint)} <span style="color:var(--muted)">→</span> ${escapeHtml(pt.target_name)}
+                    ${escapeHtml(pt.ip)}${escapeHtml(privHint)} <span style="color:var(--muted)">→</span> ${escapeHtml(pt.target_name)}${pt.target_url && isWeb ? ` (${escapeHtml(normalizeUrlSearch(pt.target_url))})` : ''}
                 </div>
                 <div style="color:var(--muted); font-size:10px; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">
                     ${escapeHtml(locName)}${pt.last_seen ? ` · ${escapeHtml(pt.last_seen)}` : ''}${pt.occurrences > 1 ? ` · ×${pt.occurrences}` : ''}
                 </div>
             </div>
             <div style="text-align:right; flex-shrink:0; display:flex; flex-direction:column; align-items:flex-end; gap:4px">
-                <span style="font-size:9px; font-weight:800; color:var(--red); background:var(--red-tint); padding:2px 6px; border-radius:4px; font-family:monospace">CRITICAL</span>
+                <span style="font-size:9px; font-weight:800; color:${sevFg}; background:${sevBg}; padding:2px 6px; border-radius:4px; font-family:monospace">${escapeHtml(sevUp)}</span>
                 <span style="font-size:8.5px; font-weight:700; color:${badgeColor}; font-family:monospace">${sectionTag}</span>
             </div>
         </div>
@@ -547,16 +810,38 @@ function renderFeedList(items) {
 
     const webAlerts = items.filter(i => i.source_category === 'web');
     const assetAlerts = items.filter(i => i.source_category !== 'web');
+    const sevHead = activeSevScope === 'critical' ? 'CRITICAL ALERTS' : (activeSevScope === 'critical,high' ? 'CRITICAL & HIGH ALERTS' : 'OPEN ALERTS');
+
+    // When a website search matches 0 items in CRITICAL mode, check if that website has High/Open alerts in allWebsitesCatalog
+    let emptyWebHtml = `<div style="padding:14px 16px; color:var(--muted); font-size:11px">No matching open alerts for Websites in <b>${escapeHtml(sevHead)}</b>.</div>`;
+    if (webAlerts.length === 0 && activeSevScope === 'critical') {
+        const rawQ = (document.getElementById('threat-feed-filter')?.value || '').toLowerCase().trim();
+        const normQ = normalizeUrlSearch(rawQ);
+        const matchedSite = (allWebsitesCatalog || []).find(w => {
+            if (!rawQ) return w.high_count > 0 || w.open_count > 0;
+            return (
+                String(w.name || '').toLowerCase().includes(rawQ) ||
+                String(w.primary_url || '').toLowerCase().includes(rawQ) ||
+                (normQ && normalizeUrlSearch(w.primary_url).includes(normQ))
+            ) && (w.high_count > 0 || w.open_count > 0);
+        });
+        if (matchedSite) {
+            emptyWebHtml = `<div style="padding:14px 16px; font-size:11.5px; color:var(--text2);">
+                <div>No <b>CRITICAL</b> alerts for <b>${escapeHtml(matchedSite.name)}</b>, but <b>${matchedSite.high_count} High / ${matchedSite.open_count} Open</b> website alert(s) exist.</div>
+                <button type="button" onclick="setThreatSeverityScope('${matchedSite.high_count > 0 ? 'critical,high' : 'all'}')" style="margin-top:8px; background:rgba(249,115,22,0.18); color:#fb923c; border:1px solid #f97316; border-radius:5px; padding:4px 10px; font-size:11px; font-weight:700; cursor:pointer;">Show Website High/Open Alerts on Map</button>
+            </div>`;
+        }
+    }
 
     let html = '';
     if (activeFeedScope === 'all' || activeFeedScope === 'web') {
         html += `
             <div id="feed-section-websites">
                 <div class="feed-section-header" style="color:var(--green-1)">
-                    <span>🌐 WEBSITES — CRITICAL ALERTS</span>
+                    <span>🌐 WEBSITES — ${sevHead}</span>
                     <span style="background:var(--tint); color:var(--green-1); padding:1px 7px; border-radius:10px">${webAlerts.length}</span>
                 </div>
-                ${webAlerts.length ? webAlerts.map(renderFeedItemRow).join('') : '<div style="padding:14px 16px; color:var(--muted); font-size:11px">No open critical alerts for Websites.</div>'}
+                ${webAlerts.length ? webAlerts.map(renderFeedItemRow).join('') : emptyWebHtml}
             </div>
         `;
     }
@@ -564,10 +849,10 @@ function renderFeedList(items) {
         html += `
             <div id="feed-section-assets">
                 <div class="feed-section-header" style="color:var(--amber)">
-                    <span>🖥️ ASSETS — CRITICAL ALERTS</span>
+                    <span>🖥️ ASSETS — ${sevHead}</span>
                     <span style="background:var(--amber-tint); color:var(--amber); padding:1px 7px; border-radius:10px">${assetAlerts.length}</span>
                 </div>
-                ${assetAlerts.length ? assetAlerts.map(renderFeedItemRow).join('') : '<div style="padding:14px 16px; color:var(--muted); font-size:11px">No open critical alerts for Assets.</div>'}
+                ${assetAlerts.length ? assetAlerts.map(renderFeedItemRow).join('') : `<div style="padding:14px 16px; color:var(--muted); font-size:11px">No open alerts for Assets in <b>${escapeHtml(sevHead)}</b>.</div>`}
             </div>
         `;
     }
@@ -641,13 +926,17 @@ function renderSelectedAlertDetails(pt) {
     panel.className = 'alert-detail-card';
     const geoText = formatLocationName(pt);
     const isWeb = (pt.source_category === 'web');
+    const sevLow = String(pt.severity || 'critical').toLowerCase();
+    const sevUp = sevLow.toUpperCase();
+    const sevFg = sevLow === 'critical' ? 'var(--red)' : (sevLow === 'high' ? '#fb923c' : '#facc15');
+    const sevBg = sevLow === 'critical' ? 'var(--red-tint)' : (sevLow === 'high' ? 'rgba(249,115,22,0.16)' : 'rgba(234,179,8,0.16)');
     const actionLabel = isWeb ? 'Open Websites SIEM →' : 'Open Alerts Queue →';
 
     panel.innerHTML = `
         <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px">
             <div>
                 <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px">
-                    <span style="font-size:10px; font-weight:800; background:var(--red-tint); color:var(--red); border:1px solid rgba(220,38,38,0.4); padding:2px 8px; border-radius:4px">CRITICAL</span>
+                    <span style="font-size:10px; font-weight:800; background:${sevBg}; color:${sevFg}; border:1px solid ${sevFg}55; padding:2px 8px; border-radius:4px">${escapeHtml(sevUp)}</span>
                     <span style="font-size:10px; font-weight:700; background:var(--tint); color:var(--green-1); border:1px solid var(--border); padding:2px 8px; border-radius:4px">${isWeb ? 'WEBSITES' : 'ASSETS'}</span>
                     <span style="font-size:10px; font-weight:700; color:var(--muted); font-family:monospace">${escapeHtml(pt.status)} • ${escapeHtml(pt.alert_type)}</span>
                 </div>
@@ -695,6 +984,14 @@ function renderSelectedAlertDetails(pt) {
         </div>
     `;
 }
+
+document.addEventListener('click', (ev) => {
+    const dd = document.getElementById('threat-suggest-dropdown');
+    const inp = document.getElementById('threat-feed-filter');
+    if (dd && inp && !dd.contains(ev.target) && ev.target !== inp) {
+        dd.style.display = 'none';
+    }
+});
 
 document.addEventListener('DOMContentLoaded', () => {
     initThreatMap();

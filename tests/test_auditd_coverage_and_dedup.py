@@ -970,6 +970,43 @@ class TestAuditdCoverageAndDedup(unittest.TestCase):
         self.assertEqual(len(incs_15), 7, f"Expected all 7 RCE backdoor + human + root SSH incidents, got {incs_15}")
         self.assertTrue(all(i["severity"] == "critical" for i in incs_15))
 
+    def test_system_daemon_benign_chmod_sudoers_suppressed_while_unsafe_still_alerts(self):
+        """Benign system daemon (auid=4294967295) chmod 0440 on /etc/sudoers must NOT alert, even via FIM path."""
+        ts = time.time() - 2.0
+        safe_chmod_hex = "chmod\x000440\x00/etc/sudoers".encode("utf-8").hex()
+        unsafe_chmod_hex = "chmod\x00777\x00/etc/sudoers".encode("utf-8").hex()
+
+        with patch.object(app_module, "_is_rule_enabled", return_value=True):
+            # Server 14: benign daemon chmod via BOTH audit_events AND file_changes FIM correlation -> 0 incidents
+            app_module._check_unified_fim(14, {
+                "audit_events": [
+                    {
+                        "serial": 9801, "epoch": ts, "key": "scope", "auid": "4294967295",
+                        "username": "root", "comm": "chmod", "exe": "/usr/bin/chmod", "path": "/etc/sudoers",
+                        "line": f'type=SYSCALL msg=audit({ts:.3f}:9801): syscall=53 auid=4294967295 comm="chmod" exe="/usr/bin/chmod" name="/etc/sudoers" key="scope" proctitle={safe_chmod_hex}',
+                    },
+                ],
+                "file_changes": [
+                    {"path": "/etc/sudoers", "type": "modified", "detail": "permissions refreshed"},
+                ],
+            })
+            self.assertEqual(len(self._fetch_open_incidents(14)), 0, f"Benign daemon chmod /etc/sudoers must produce 0 incidents, got {self._fetch_open_incidents(14)}")
+
+            # Server 15: daemon making /etc/sudoers world-writable (chmod 777) MUST still fire CRITICAL
+            app_module._check_unified_fim(15, {
+                "audit_events": [
+                    {
+                        "serial": 9802, "epoch": ts + 1, "key": "scope", "auid": "4294967295",
+                        "username": "root", "comm": "chmod", "exe": "/usr/bin/chmod", "path": "/etc/sudoers",
+                        "line": f'type=SYSCALL msg=audit({ts+1:.3f}:9802): syscall=53 auid=4294967295 comm="chmod" exe="/usr/bin/chmod" name="/etc/sudoers" key="scope" proctitle={unsafe_chmod_hex}',
+                    },
+                ],
+                "file_changes": [],
+            })
+            incs_15 = self._fetch_open_incidents(15)
+            self.assertEqual(len(incs_15), 1, f"Unsafe daemon chmod 777 /etc/sudoers should fire CRITICAL, got {incs_15}")
+            self.assertEqual(incs_15[0]["severity"], "critical")
+
     @staticmethod
     def _find_functional_bash():
         import shutil

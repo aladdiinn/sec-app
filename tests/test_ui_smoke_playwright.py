@@ -687,6 +687,14 @@ class TestPlaywrightUISmoke(unittest.TestCase):
             page.wait_for_function("() => document.body && document.body.innerText.trim().length > 20", timeout=8000)
             violations = page.evaluate("() => window.__cspViolations || []")
             self.assertEqual(violations, [], f"CSP violations detected on {route}: {violations}")
+            if route == "/threat-map":
+                has_tm_ui = page.evaluate("""() => !!(
+                    document.getElementById('threat-feed-filter') &&
+                    document.getElementById('threat-suggest-dropdown') &&
+                    document.getElementById('sev-btn-critical') &&
+                    document.getElementById('sev-btn-high')
+                )""")
+                self.assertTrue(has_tm_ui, "Website suggestions dropdown or severity pills missing on /threat-map")
             if route == "/db-siem":
                 has_order = page.evaluate("""() => {
                     const dbNav = document.querySelector('a[data-nav="db-siem"]');

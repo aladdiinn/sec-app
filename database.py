@@ -2661,6 +2661,41 @@ def _run_heavy_data_migrations(conn, cur, is_sqlite: bool = False):
                 except Exception: pass
             logger.debug(f"Rule migration notice: {ex_mig}")
 
+    if is_sqlite or not _has_migration_applied(cur, "20261218_close_daemon_chmod_sudoers_v1"):
+        try:
+            cur.execute("""
+                UPDATE incidents
+                SET status = 'closed',
+                    resolution = 'Auto-closed: Benign system daemon permission/ownership metadata maintenance (chmod/chown on protected file)',
+                    closed_at = NOW(),
+                    updated_at = NOW()
+                WHERE status IN ('open', 'investigating', 'active')
+                  AND (title ILIKE '%Alert by system daemon%' OR description ILIKE '%user ''system daemon''%')
+                  AND (description ILIKE '%AUID: 4294967295%' OR description ILIKE '%AUID: -1%' OR description ILIKE '%AUID: unset%')
+                  AND (description ILIKE '%using ''chmod''%' OR description ILIKE '%using ''chown''%' OR description ILIKE '%(/usr/bin/chmod)%' OR description ILIKE '%(/bin/chmod)%')
+                  AND (description ILIKE '%/etc/sudoers%' OR description ILIKE '%/etc/shadow%' OR description ILIKE '%/etc/gshadow%');
+
+                UPDATE alerts
+                SET is_resolved = TRUE,
+                    resolved_at = NOW(),
+                    status = 'closed',
+                    closed_note = 'Auto-closed: Benign system daemon chmod/chown metadata maintenance'
+                WHERE is_resolved IS NOT TRUE
+                  AND (title ILIKE '%Alert by system daemon%' OR message ILIKE '%user ''system daemon''%')
+                  AND (message ILIKE '%AUID: 4294967295%' OR message ILIKE '%AUID: -1%' OR message ILIKE '%AUID: unset%')
+                  AND (message ILIKE '%using ''chmod''%' OR message ILIKE '%using ''chown''%' OR message ILIKE '%(/usr/bin/chmod)%' OR message ILIKE '%(/bin/chmod)%')
+                  AND (message ILIKE '%/etc/sudoers%' OR message ILIKE '%/etc/shadow%' OR message ILIKE '%/etc/gshadow%');
+            """)
+            if hasattr(conn, "commit"):
+                conn.commit()
+            if not is_sqlite:
+                _mark_migration_applied(conn, cur, "20261218_close_daemon_chmod_sudoers_v1")
+        except Exception as ex_daemon_mig:
+            if hasattr(conn, "rollback"):
+                try: conn.rollback()
+                except Exception: pass
+            logger.debug(f"Daemon chmod cleanup notice: {ex_daemon_mig}")
+
     # 4. Historical domain user attribution backfill
     if is_sqlite or not _has_migration_applied(cur, "20261204_hist_audit_attr_v1"):
         try:
@@ -9532,13 +9567,91 @@ def clear_threat(ip: str):
     finally:
         conn.close()
 
-def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
-    """Fetch deduplicated active/open CRITICAL alerts across Website SIEM and Server SIEM."""
+def get_threat_map_websites(project_id=None) -> list:
+    """Return monitored websites in scope with open Critical / High / Total Website SIEM alert counts."""
+    conn = get_db_connection()
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cur:
+            app_pid_sql, app_pid_params = _build_pid_filter("a.project_id", project_id)
+            cur.execute(f"""
+                SELECT a.id, a.name, a.primary_url, a.project_id,
+                       COALESCE(p.name, 'Unassigned') AS project_name
+                FROM applications a
+                LEFT JOIN projects p ON p.id = a.project_id
+                WHERE 1=1 {app_pid_sql}
+                ORDER BY a.name ASC;
+            """, tuple(app_pid_params))
+            apps = [dict(r) for r in (cur.fetchall() or [])]
+            if not apps:
+                return []
+            app_ids = [int(a["id"]) for a in apps]
+            ph = ",".join(["%s"] * len(app_ids))
+            counts_by_app = {}
+            try:
+                cur.execute(f"""
+                    SELECT application_id, LOWER(COALESCE(severity, 'medium')) AS sev
+                    FROM app_incidents
+                    WHERE application_id IN ({ph})
+                      AND LOWER(COALESCE(status, 'open')) IN ('open', 'investigating', 'active', '');
+                """, tuple(app_ids))
+                for r in (cur.fetchall() or []):
+                    aid = int(r["application_id"])
+                    sv = str(r["sev"] or "medium")
+                    c = counts_by_app.setdefault(aid, {"critical_count": 0, "high_count": 0, "open_count": 0})
+                    c["open_count"] += 1
+                    if sv == "critical":
+                        c["critical_count"] += 1
+                    elif sv == "high":
+                        c["high_count"] += 1
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            out = []
+            for a in apps:
+                aid = int(a["id"])
+                cnt = counts_by_app.get(aid, {"critical_count": 0, "high_count": 0, "open_count": 0})
+                out.append({
+                    "id": aid,
+                    "name": a.get("name") or f"Website #{aid}",
+                    "primary_url": a.get("primary_url") or "",
+                    "project_id": a.get("project_id"),
+                    "project_name": a.get("project_name") or "Unassigned",
+                    **cnt,
+                })
+            out.sort(key=lambda w: (-w["critical_count"], -w["high_count"], -w["open_count"], w["name"].lower()))
+            return out
+    except Exception as e:
+        logger.debug(f"get_threat_map_websites error: {e}")
+        return []
+    finally:
+        conn.close()
+
+
+def _parse_threat_map_severities(severities=None) -> tuple:
+    """Normalize Threat Map severity filter ('critical' default, 'critical,high', or 'all') into allowed tokens."""
+    raw = str(severities or "critical").strip().lower()
+    if raw == "all":
+        allowed = ("critical", "high", "medium", "warning", "low")
+    else:
+        tokens = [t.strip() for t in raw.split(",") if t.strip()]
+        valid = {"critical", "high", "medium", "warning", "low", "info"}
+        allowed = tuple(t for t in tokens if t in valid) or ("critical",)
+    return allowed
+
+
+def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severities=None, app_id=None):
+    """Fetch deduplicated active/open threat alerts across Website SIEM and Server SIEM."""
     conn = get_db_connection()
     if not conn:
         return []
 
     cap = max(1, min(int(limit or 100), 200))
+    sev_tuple = _parse_threat_map_severities(severities)
+    sev_ph = ",".join(["%s"] * len(sev_tuple))
     web_items = []
     server_items = []
     seen_incident_ids = set()
@@ -9546,11 +9659,16 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
 
     try:
         with conn.cursor() as cur:
-            # 1. Website SIEM active open CRITICAL incidents (app_incidents)
+            # 1. Website SIEM active open incidents (app_incidents)
             app_details_map = {}
             raw_app_inc_rows = []
             try:
                 app_pid_sql, app_pid_params = _build_pid_filter("a.project_id", project_id)
+                app_filter_sql = ""
+                app_filter_params = []
+                if app_id is not None:
+                    app_filter_sql = " AND ai.application_id = %s"
+                    app_filter_params.append(int(app_id))
                 cur.execute(f"""
                     SELECT ai.id, ai.application_id, ai.title, ai.attacker_key, ai.client_ip, ai.user_name,
                            ai.severity, ai.status, ai.events_count, ai.stages_count, ai.mitre_tactics,
@@ -9560,12 +9678,13 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
                     FROM app_incidents ai
                     JOIN applications a ON a.id = ai.application_id
                     LEFT JOIN projects p ON p.id = a.project_id
-                    WHERE LOWER(COALESCE(ai.severity, '')) = 'critical'
+                    WHERE LOWER(COALESCE(ai.severity, '')) IN ({sev_ph})
                       AND LOWER(COALESCE(ai.status, 'open')) IN ('open', 'investigating', 'active', '')
                       {app_pid_sql}
+                      {app_filter_sql}
                     ORDER BY COALESCE(ai.last_event_at, ai.first_event_at) DESC
                     LIMIT %s;
-                """, tuple(app_pid_params + [cap]))
+                """, tuple(list(sev_tuple) + app_pid_params + app_filter_params + [cap]))
                 raw_app_inc_rows = cur.fetchall() or []
             except Exception:
                 try:
@@ -9582,12 +9701,12 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
                             SELECT application_id, client_ip, event_type, url_path, node, status_code, event_time
                             FROM app_events
                             WHERE application_id IN ({placeholders})
-                              AND severity = 'critical'
+                              AND LOWER(COALESCE(severity, '')) IN ({sev_ph})
                               AND event_time >= NOW() - INTERVAL '7 days'
                               AND (status IS NULL OR status IN ('open', 'investigating', 'active', ''))
                             ORDER BY event_time DESC
                             LIMIT %s;
-                        """, tuple(app_ids_needed + [cap * 2]))
+                        """, tuple(app_ids_needed + list(sev_tuple) + [cap * 2]))
                         for ev in (cur.fetchall() or []):
                             k = (ev.get("application_id"), str(ev.get("client_ip") or "").strip())
                             if k not in app_details_map:
@@ -9602,7 +9721,7 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
                 rec = dict(row)
                 det = app_details_map.get((rec.get("application_id"), str(rec.get("client_ip") or "").strip())) or {}
                 rec["source_category"] = "web"
-                rec["alert_type"] = det.get("event_type") or "WEB_CRITICAL_INCIDENT"
+                rec["alert_type"] = det.get("event_type") or ("WEB_CRITICAL_INCIDENT" if str(rec.get("severity") or "").lower() == "critical" else "WEB_INCIDENT")
                 rec["url_path"] = det.get("url_path") or ""
                 rec["node"] = det.get("node") or ""
                 rec["status_code"] = det.get("status_code")
@@ -9611,112 +9730,112 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100):
                 rec["occurrences"] = rec.get("events_count") or 1
                 web_items.append(rec)
 
-            # 2. Server SIEM active open CRITICAL incidents
+            # 2. Server SIEM active open incidents (skipped when filtering to a single website app_id)
             srv_pid_sql, srv_pid_params = _build_pid_filter("s.project_id", project_id)
             pub_ip_expr = _servers_public_ip_select_expr(cur, "s")
-            try:
-                cur.execute(f"""
-                    SELECT i.id, i.server_id, i.title, i.severity, i.description, i.status, i.assigned_to,
-                           i.occurrences, i.dedup_key, i.evidence_data,
-                           COALESCE(i.last_seen, i.updated_at, i.created_at) AS event_time,
-                           COALESCE(i.first_seen, i.created_at) AS first_seen,
-                           COALESCE(s.hostname, s.name) AS target_name,
-                           COALESCE(s.ip_address, s.ip) AS server_ip,
-                           {pub_ip_expr},
-                           s.project_id,
-                           COALESCE(p.name, 'Unassigned') AS project_name
-                    FROM incidents i
-                    LEFT JOIN servers s ON i.server_id = s.id
-                    LEFT JOIN projects p ON p.id = s.project_id
-                    WHERE LOWER(COALESCE(i.severity, '')) = 'critical'
-                      AND LOWER(COALESCE(i.status, 'open')) IN ('open', 'investigating', 'active', '')
-                      {srv_pid_sql}
-                    ORDER BY COALESCE(i.last_seen, i.updated_at, i.created_at) DESC
-                    LIMIT %s;
-                """, tuple(srv_pid_params + [cap]))
-                for row in (cur.fetchall() or []):
-                    rec = dict(row)
-                    seen_incident_ids.add(rec.get("id"))
-                    rec["source_category"] = "server_incident"
-                    rec["alert_type"] = "HOST_CRITICAL_INCIDENT"
-                    sid = rec.get("server_id")
-                    t_norm = str(rec.get("title") or "").strip().lower()
-                    dk_norm = str(rec.get("dedup_key") or "").strip().lower()
-                    if t_norm and (sid, "t", t_norm) in server_incident_index:
-                        continue
-                    if dk_norm and (sid, "d", dk_norm) in server_incident_index:
-                        continue
-                    server_items.append(rec)
-                    if t_norm:
-                        server_incident_index[(sid, "t", t_norm)] = rec
-                    if dk_norm:
-                        server_incident_index[(sid, "d", dk_norm)] = rec
-            except Exception:
+            if app_id is None:
                 try:
-                    conn.rollback()
+                    cur.execute(f"""
+                        SELECT i.id, i.server_id, i.title, i.severity, i.description, i.status, i.assigned_to,
+                               i.occurrences, i.dedup_key, i.evidence_data,
+                               COALESCE(i.last_seen, i.updated_at, i.created_at) AS event_time,
+                               COALESCE(i.first_seen, i.created_at) AS first_seen,
+                               COALESCE(s.hostname, s.name) AS target_name,
+                               COALESCE(s.ip_address, s.ip) AS server_ip,
+                               {pub_ip_expr},
+                               s.project_id,
+                               COALESCE(p.name, 'Unassigned') AS project_name
+                        FROM incidents i
+                        LEFT JOIN servers s ON i.server_id = s.id
+                        LEFT JOIN projects p ON p.id = s.project_id
+                        WHERE LOWER(COALESCE(i.severity, '')) IN ({sev_ph})
+                          AND LOWER(COALESCE(i.status, 'open')) IN ('open', 'investigating', 'active', '')
+                          {srv_pid_sql}
+                        ORDER BY COALESCE(i.last_seen, i.updated_at, i.created_at) DESC
+                        LIMIT %s;
+                    """, tuple(list(sev_tuple) + srv_pid_params + [cap]))
+                    for row in (cur.fetchall() or []):
+                        rec = dict(row)
+                        seen_incident_ids.add(rec.get("id"))
+                        rec["source_category"] = "server_incident"
+                        rec["alert_type"] = "HOST_CRITICAL_INCIDENT" if str(rec.get("severity") or "").lower() == "critical" else "HOST_INCIDENT"
+                        sid = rec.get("server_id")
+                        t_norm = str(rec.get("title") or "").strip().lower()
+                        dk_norm = str(rec.get("dedup_key") or "").strip().lower()
+                        if t_norm and (sid, "t", t_norm) in server_incident_index:
+                            continue
+                        if dk_norm and (sid, "d", dk_norm) in server_incident_index:
+                            continue
+                        server_items.append(rec)
+                        if t_norm:
+                            server_incident_index[(sid, "t", t_norm)] = rec
+                        if dk_norm:
+                            server_incident_index[(sid, "d", dk_norm)] = rec
                 except Exception:
-                    pass
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
 
-            # 3. Server SIEM unresolved open CRITICAL alerts (deduped against incidents by case_id, dedup_key, or server+title)
-            try:
-                cur.execute(f"""
-                    SELECT a.id, a.server_id, a.case_id, a.alert_type, a.severity, a.title, a.message,
-                           a.status, a.is_resolved, a.mitre_tactic, a.mitre_technique,
-                           a.occurrences, a.dedup_key, a.evidence_data,
-                           COALESCE(a.last_seen, a.created_at) AS event_time,
-                           COALESCE(a.first_seen, a.created_at) AS first_seen,
-                           COALESCE(s.hostname, s.name) AS target_name,
-                           COALESCE(s.ip_address, s.ip) AS server_ip,
-                           {pub_ip_expr},
-                           s.project_id,
-                           COALESCE(p.name, 'Unassigned') AS project_name
-                    FROM alerts a
-                    LEFT JOIN servers s ON a.server_id = s.id
-                    LEFT JOIN projects p ON p.id = s.project_id
-                    WHERE LOWER(COALESCE(a.severity, '')) = 'critical'
-                      AND a.is_resolved IS NOT TRUE
-                      AND LOWER(COALESCE(a.status, 'open')) IN ('open', 'investigating', 'active', '')
-                      {srv_pid_sql}
-                    ORDER BY COALESCE(a.last_seen, a.created_at) DESC
-                    LIMIT %s;
-                """, tuple(srv_pid_params + [cap]))
-                for row in (cur.fetchall() or []):
-                    rec = dict(row)
-                    cid = rec.get("case_id")
-                    sid = rec.get("server_id")
-                    t_norm = str(rec.get("title") or "").strip().lower()
-                    dk_norm = str(rec.get("dedup_key") or "").strip().lower()
-
-                    matched_inc = None
-                    if cid and cid in seen_incident_ids:
-                        matched_inc = next((x for x in server_items if x.get("source_category") == "server_incident" and x.get("id") == cid), None)
-                    elif dk_norm and (sid, "d", dk_norm) in server_incident_index:
-                        matched_inc = server_incident_index[(sid, "d", dk_norm)]
-                    elif t_norm and (sid, "t", t_norm) in server_incident_index:
-                        matched_inc = server_incident_index[(sid, "t", t_norm)]
-
-                    if matched_inc is not None or (cid and cid in seen_incident_ids):
-                        # Enrich matched incident with specific alert_type/MITRE instead of duplicating it
-                        if matched_inc is not None:
-                            if matched_inc.get("alert_type") == "HOST_CRITICAL_INCIDENT" and rec.get("alert_type"):
-                                matched_inc["alert_type"] = rec.get("alert_type")
-                            if not matched_inc.get("mitre_tactic") and rec.get("mitre_tactic"):
-                                matched_inc["mitre_tactic"] = rec.get("mitre_tactic")
-                            if not matched_inc.get("mitre_technique") and rec.get("mitre_technique"):
-                                matched_inc["mitre_technique"] = rec.get("mitre_technique")
-                        continue
-
-                    rec["source_category"] = "server_alert"
-                    server_items.append(rec)
-                    if t_norm:
-                        server_incident_index[(sid, "t", t_norm)] = rec
-                    if dk_norm:
-                        server_incident_index[(sid, "d", dk_norm)] = rec
-            except Exception:
+                # 3. Server SIEM unresolved open alerts (deduped against incidents)
                 try:
-                    conn.rollback()
+                    cur.execute(f"""
+                        SELECT a.id, a.server_id, a.case_id, a.alert_type, a.severity, a.title, a.message,
+                               a.status, a.is_resolved, a.mitre_tactic, a.mitre_technique,
+                               a.occurrences, a.dedup_key, a.evidence_data,
+                               COALESCE(a.last_seen, a.created_at) AS event_time,
+                               COALESCE(a.first_seen, a.created_at) AS first_seen,
+                               COALESCE(s.hostname, s.name) AS target_name,
+                               COALESCE(s.ip_address, s.ip) AS server_ip,
+                               {pub_ip_expr},
+                               s.project_id,
+                               COALESCE(p.name, 'Unassigned') AS project_name
+                        FROM alerts a
+                        LEFT JOIN servers s ON a.server_id = s.id
+                        LEFT JOIN projects p ON p.id = s.project_id
+                        WHERE LOWER(COALESCE(a.severity, '')) IN ({sev_ph})
+                          AND a.is_resolved IS NOT TRUE
+                          AND LOWER(COALESCE(a.status, 'open')) IN ('open', 'investigating', 'active', '')
+                          {srv_pid_sql}
+                        ORDER BY COALESCE(a.last_seen, a.created_at) DESC
+                        LIMIT %s;
+                    """, tuple(list(sev_tuple) + srv_pid_params + [cap]))
+                    for row in (cur.fetchall() or []):
+                        rec = dict(row)
+                        cid = rec.get("case_id")
+                        sid = rec.get("server_id")
+                        t_norm = str(rec.get("title") or "").strip().lower()
+                        dk_norm = str(rec.get("dedup_key") or "").strip().lower()
+
+                        matched_inc = None
+                        if cid and cid in seen_incident_ids:
+                            matched_inc = next((x for x in server_items if x.get("source_category") == "server_incident" and x.get("id") == cid), None)
+                        elif dk_norm and (sid, "d", dk_norm) in server_incident_index:
+                            matched_inc = server_incident_index[(sid, "d", dk_norm)]
+                        elif t_norm and (sid, "t", t_norm) in server_incident_index:
+                            matched_inc = server_incident_index[(sid, "t", t_norm)]
+
+                        if matched_inc is not None or (cid and cid in seen_incident_ids):
+                            if matched_inc is not None:
+                                if matched_inc.get("alert_type") in ("HOST_CRITICAL_INCIDENT", "HOST_INCIDENT") and rec.get("alert_type"):
+                                    matched_inc["alert_type"] = rec.get("alert_type")
+                                if not matched_inc.get("mitre_tactic") and rec.get("mitre_tactic"):
+                                    matched_inc["mitre_tactic"] = rec.get("mitre_tactic")
+                                if not matched_inc.get("mitre_technique") and rec.get("mitre_technique"):
+                                    matched_inc["mitre_technique"] = rec.get("mitre_technique")
+                            continue
+
+                        rec["source_category"] = "server_alert"
+                        server_items.append(rec)
+                        if t_norm:
+                            server_incident_index[(sid, "t", t_norm)] = rec
+                        if dk_norm:
+                            server_incident_index[(sid, "d", dk_norm)] = rec
                 except Exception:
-                    pass
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
 
         web_items.sort(key=lambda r: str(r.get("event_time") or ""), reverse=True)
         server_items.sort(key=lambda r: str(r.get("event_time") or ""), reverse=True)

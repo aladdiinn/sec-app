@@ -2816,11 +2816,12 @@ def _extract_critical_alert_origin_ip(raw_client_ip: str = "", evidence_data=Non
     )["ip"]
 
 
-def _build_critical_threat_map_payload(request: Request) -> dict:
-    """Return strictly active, open CRITICAL alerts across Web & Server SIEM with GeoIP and click details."""
+def _build_critical_threat_map_payload(request: Request, severities: Optional[str] = "critical", app_id: Optional[int] = None) -> dict:
+    """Return active open Threat Map alerts (default CRITICAL; supports critical,high / all) + Website facets."""
     import math
     pid = get_effective_project_id(request)
-    raw_items = db.get_active_critical_threat_alerts(project_id=pid, limit=100)
+    raw_items = db.get_active_critical_threat_alerts(project_id=pid, limit=100, severities=severities, app_id=app_id)
+    websites_meta = db.get_threat_map_websites(project_id=pid)
 
     coord_counts = {}
     enriched_items = []
@@ -2833,6 +2834,9 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
     for idx, row in enumerate(raw_items):
         src_cat = row.get("source_category") or "server_alert"
         is_web = (src_cat == "web")
+        row_sev = str(row.get("severity") or "critical").strip().lower()
+        if row_sev not in ("critical", "high", "medium", "warning", "low", "info"):
+            row_sev = "critical"
         text_blob = row.get("message") or row.get("description") or row.get("url_path") or ""
 
         ev_parsed = {}
@@ -2948,7 +2952,7 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
             "record_id": rec_id,
             "source_category": "web" if is_web else "server",
             "source_label": "Websites" if is_web else "Assets",
-            "severity": "critical",
+            "severity": row_sev,
             "status": str(row.get("status") or "OPEN").upper(),
             "title": row.get("title") or "Critical Security Alert",
             "alert_type": row.get("alert_type") or ("WEB_INCIDENT" if is_web else "HOST_ALERT"),
@@ -2989,10 +2993,15 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
         top_origin = "None"
     web_count = sum(1 for it in enriched_items if it["source_category"] == "web")
     asset_count = len(enriched_items) - web_count
+    crit_count = sum(1 for it in enriched_items if it.get("severity") == "critical")
+    high_count = sum(1 for it in enriched_items if it.get("severity") == "high")
     return {
         "items": enriched_items,
+        "websites": websites_meta,
         "summary": {
             "total_critical": len(enriched_items),
+            "critical_count": crit_count,
+            "high_count": high_count,
             "web_critical": web_count,
             "asset_critical": asset_count,
             "external_origins": external_origins,
@@ -3004,10 +3013,10 @@ def _build_critical_threat_map_payload(request: Request) -> dict:
 
 @app.get("/api/dashboard/geoip")
 @app.get("/api/dashboard/threat-map")
-def api_get_geoip(request: Request):
+def api_get_geoip(request: Request, severities: Optional[str] = "critical", app_id: Optional[int] = None):
     if not get_session_user(request):
         return JSONResponse(status_code=401, content={"ok": False, "message": "Unauthorized"})
-    return _build_critical_threat_map_payload(request)
+    return _build_critical_threat_map_payload(request, severities=severities, app_id=app_id)
 
 @app.get("/api/events")
 def api_get_events(server_id: Optional[int] = None, limit: int = 100):
@@ -4409,19 +4418,81 @@ def _is_benign_daemon_tar_extract(cmdline: str, raw_auid: str) -> bool:
     return False
 
 
-def _is_allowed_system_daemon_audit_event(key: str, filename_str: str) -> bool:
+_BENIGN_DAEMON_METADATA_BINS = frozenset({"chmod", "chown", "chgrp", "fchmod", "fchmodat", "fchown", "fchownat"})
+_BENIGN_PKG_MANAGER_BINS = frozenset({
+    "dpkg", "apt", "apt-get", "aptitude", "unattended-upgrade",
+    "systemd-tmpfiles", "systemd", "pam-auth-update", "rpm", "yum", "dnf",
+})
+_UNSAFE_CHMOD_MODE_RE = re.compile(r'(?:^|\s)(?:[0-7]*[2367][0-7]{0,1}|[oa]\+[rwx]*w|[uog]*\+s|4[0-7]{3})(?:\s|$)', re.IGNORECASE)
+
+
+def _is_benign_daemon_perm_maintenance(
+    key: str,
+    filename_str: str,
+    comm: str = "",
+    exe: str = "",
+    cmdline: str = "",
+    line: str = "",
+) -> bool:
+    """
+    Return True when a background `system daemon` (AUID 4294967295 / -1 / unset) event
+    is merely routine OS package maintenance or safe permission/ownership verification
+    (`chmod`/`chown` not granting world-write or SUID, e.g. apt-daily chmod on /etc/sudoers).
+    Actual file content writes (`tee`, `python`, `echo`, `sed`, `vi`) keep firing CRITICAL.
+    """
+    comm_low = (comm or "").strip().lower()
+    exe_low = (exe or "").strip().lower()
+    exe_base = os.path.basename(exe_low) if exe_low else ""
+    cmd_low = (cmdline or "").strip().lower()
+    line_low = (line or "").lower()
+
+    if any(p in exe_low or p in cmd_low for p in ("/tmp/", "/dev/shm/", "/var/tmp/")):
+        return False
+
+    is_perm_tool = (
+        comm_low in _BENIGN_DAEMON_METADATA_BINS
+        or exe_base in _BENIGN_DAEMON_METADATA_BINS
+        or any(tok in line_low for tok in ('syscall=fchmod', 'syscall=fchmodat', 'syscall=chmod', 'syscall=fchown', 'syscall=fchownat'))
+    )
+    if is_perm_tool:
+        # Block benign noise unless widening permissions dangerously (777/666/o+w/setuid)
+        if cmd_low and _UNSAFE_CHMOD_MODE_RE.search(cmd_low):
+            return False
+        # Require zero write/exec redirection signs
+        if not any(wr in line_low for wr in ("o_wronly", "o_creat", "o_trunc")):
+            return True
+
+    if comm_low in _BENIGN_PKG_MANAGER_BINS or exe_base in _BENIGN_PKG_MANAGER_BINS:
+        return True
+
+    return False
+
+
+def _is_allowed_system_daemon_audit_event(
+    key: str,
+    filename_str: str,
+    comm: str = "",
+    exe: str = "",
+    cmdline: str = "",
+    line: str = "",
+) -> bool:
     """
     Option 2 filter for `system daemon` (AUID 4294967295 / -1 / unset):
     Keep ONLY high-signal RCE/backdoor indicators (`nc`/`ncat` under `c2_tools`,
     `/root/.ssh/authorized_keys`, `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`)
-    while muting all routine background OS daemon activity.
+    while muting all routine background OS daemon activity and benign metadata
+    `chmod`/`chown` / package maintenance on those files.
     """
     if key == "c2_tools":
         return True
     f_low = (filename_str or "").strip().lower()
     if f_low.endswith("/.ssh/authorized_keys") or f_low == "/root/.ssh/authorized_keys":
+        if _is_benign_daemon_perm_maintenance(key, f_low, comm=comm, exe=exe, cmdline=cmdline, line=line):
+            return False
         return True
     if f_low in ("/etc/shadow", "/etc/gshadow", "/etc/sudoers") or f_low.startswith("/etc/sudoers.d/"):
+        if _is_benign_daemon_perm_maintenance(key, f_low, comm=comm, exe=exe, cmdline=cmdline, line=line):
+            return False
         return True
     return False
 
@@ -5566,11 +5637,22 @@ def _check_unified_fim(server_id, data):
                 continue
             if matched_key == "session" and not _is_rule_enabled('AUDIT_SESSION', default=False) and not _is_rule_enabled('session', default=False):
                 continue
+            c_m = re.search(r'comm="?([^"\s]+)"?', last_event.get("line", "")) if last_event else None
+            e_m = re.search(r'exe="?([^"\s]+)"?', last_event.get("line", "")) if last_event else None
+            fc_auid_low = str(auid_str or "").strip().lower()
+            if not fc_auid_low and last_event:
+                _am_fc = re.search(r'\bauid=(\d+|-1)', last_event.get("line", "") or "")
+                fc_auid_low = _am_fc.group(1).strip().lower() if _am_fc else ""
+            if fc_auid_low in ("4294967295", "-1", "unset") or str(actor or "").strip().lower() == "system daemon":
+                fc_line = last_event.get("line", "") if last_event else ""
+                fc_comm = (c_m.group(1) if c_m else (last_event.get("comm") if isinstance(last_event, dict) else "")) or ""
+                fc_exe = (e_m.group(1) if e_m else (last_event.get("exe") if isinstance(last_event, dict) else "")) or ""
+                fc_cmd = _extract_audit_cmdline(fc_line) or fc_comm
+                if not _is_allowed_system_daemon_audit_event(matched_key, path, comm=fc_comm, exe=fc_exe, cmdline=fc_cmd, line=fc_line):
+                    continue
             if matched_key == "delete":
-                c_m_pre = re.search(r'comm="?([^"\s]+)"?', last_event.get("line", "")) if last_event else None
-                e_m_pre = re.search(r'exe="?([^"\s]+)"?', last_event.get("line", "")) if last_event else None
-                comm_pre = (c_m_pre.group(1).lower() if c_m_pre else "")
-                exe_pre = (e_m_pre.group(1).lower() if e_m_pre else "")
+                comm_pre = (c_m.group(1).lower() if c_m else "")
+                exe_pre = (e_m.group(1).lower() if e_m else "")
                 if any(sd in exe_pre or sd in comm_pre for sd in ["systemd", "containerd", "dockerd", "journald", "logind", "udevd", "tmpfiles", "cron"]):
                     continue
                 if str(path).strip() in ("/", "", "//"):
@@ -5579,8 +5661,6 @@ def _check_unified_fim(server_id, data):
             display_key = matched_key.replace('_', ' ').title()
             title = f"{display_key} Alert by {actor}"
             
-            c_m = re.search(r'comm="?([^"\s]+)"?', last_event.get("line", "")) if last_event else None
-            e_m = re.search(r'exe="?([^"\s]+)"?', last_event.get("line", "")) if last_event else None
             tool_str = f" using '{c_m.group(1)}'" if c_m else ""
             exe_str = f" ({e_m.group(1)})" if e_m else ""
 
@@ -5686,8 +5766,16 @@ def _check_unified_fim(server_id, data):
             if not _raw_ev_auid:
                 _am_ev = re.search(r'\bauid=(\d+|-1)', line or "")
                 _raw_ev_auid = _am_ev.group(1).strip().lower() if _am_ev else ""
-            if _raw_ev_auid in ("4294967295", "-1", "unset") and not _is_allowed_system_daemon_audit_event(key, filename_str):
-                continue
+            if _raw_ev_auid in ("4294967295", "-1", "unset") or str(real_actor or "").strip().lower() == "system daemon":
+                if not _is_allowed_system_daemon_audit_event(
+                    key,
+                    filename_str,
+                    comm=comm_raw_low,
+                    exe=exe_str_val,
+                    cmdline=cmdline,
+                    line=line,
+                ):
+                    continue
 
             # Suppress internal SOC agent self-restarts, read-only pgrep, and redundant syscall=62 from pkill/killall
             if key == "process_kill":

@@ -448,6 +448,63 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
         self.assertIn("idx_audit_logs_action_timestamp", idx_names)
         self.assertEqual(len(srv_cfg_idx), 1)
 
+    def test_threat_map_website_suggestions_and_high_severity_filter(self):
+        """Threat Map returns monitored websites catalog and supports ?severities=critical,high without altering default CRITICAL filter."""
+        c = sqlite3.connect(self.db_path)
+        c.execute(
+            "INSERT INTO applications (id, name, primary_url, project_id) VALUES (55, 'JVVNL-Bijlimitra', 'https://www.bijlimitra.com', 2);"
+        )
+        c.execute(
+            "INSERT INTO app_incidents (id, application_id, title, attacker_key, client_ip, user_name, severity, status, events_count, stages_count, first_event_at, last_event_at) "
+            "VALUES (551, 55, 'API_KNO_ENUMERATION from 157.50.206.39', 'kno:157.50.206.39', '157.50.206.39', '', 'high', 'open', 137, 1, datetime('now', '-2 minutes'), datetime('now'));"
+        )
+        c.execute(
+            "INSERT INTO app_events (id, application_id, client_ip, event_type, url_path, node, status_code, severity, status, event_time) "
+            "VALUES (5501, 55, '157.50.206.39', 'API_KNO_ENUMERATION', '/getPaymentDetailsByKno', 'jaidcplcpncms02', 200, 'high', 'open', datetime('now'));"
+        )
+        c.commit()
+        c.close()
+
+        scoped_user = {"id": 10, "username": "jvvnl_op", "role": "normal", "is_admin": False}
+        req_default = Request({
+            "type": "http", "method": "GET", "path": "/api/dashboard/geoip",
+            "query_string": b"", "headers": [], "client": ("127.0.0.1", 50000),
+            "session": {"user_id": 10, "project_id": 2},
+        })
+        req_high = Request({
+            "type": "http", "method": "GET", "path": "/api/dashboard/geoip",
+            "query_string": b"severities=critical,high", "headers": [], "client": ("127.0.0.1", 50000),
+            "session": {"user_id": 10, "project_id": 2},
+        })
+
+        with patch.object(db, "get_db_connection", side_effect=lambda: _RowConn(self.db_path)), \
+             patch.object(app_module, "get_session_user", return_value=scoped_user), \
+             patch.object(app_module, "is_admin_user", return_value=False), \
+             patch.object(db, "get_user_allowed_project_ids", return_value=[2]):
+            res_def = _run_async(app_module.api_get_geoip(req_default))
+            res_high = _run_async(app_module.api_get_geoip(req_high, severities="critical,high"))
+
+        # Default mode still strictly excludes high alerts, while websites catalog surfaces high_count for suggestions
+        self.assertFalse(any(it.get("title", "").startswith("API_KNO_ENUMERATION") for it in res_def["items"]))
+        bij = next((w for w in (res_def.get("websites") or []) if w["name"] == "JVVNL-Bijlimitra"), None)
+        self.assertIsNotNone(bij)
+        self.assertEqual(bij["primary_url"], "https://www.bijlimitra.com")
+        self.assertEqual(bij["high_count"], 1)
+
+        # critical,high mode includes the HIGH website attack with GeoIP + target_url
+        bij_alert = next((it for it in res_high["items"] if it.get("target_name") == "JVVNL-Bijlimitra"), None)
+        self.assertIsNotNone(bij_alert)
+        self.assertEqual(bij_alert["severity"], "high")
+        self.assertEqual(bij_alert["target_url"], "https://www.bijlimitra.com")
+        self.assertEqual(bij_alert["ip"], "157.50.206.39")
+        self.assertIn("Bengaluru", bij_alert["location_name"])
+
+        root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        with open(os.path.join(root_dir, "templates", "threat_map.html"), "r", encoding="utf-8") as f:
+            tm_html = f.read()
+        for tok in ("threat-suggest-dropdown", "normalizeUrlSearch", "setThreatSeverityScope", "sev-btn-high"):
+            self.assertIn(tok, tm_html)
+
 
 if __name__ == "__main__":
     unittest.main()
