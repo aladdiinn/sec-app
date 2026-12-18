@@ -1736,12 +1736,12 @@ const _SP_AUTOMATED_DB_USER_RE = /^(?:monitoring(?:_user)?|.*_exporter|pgbouncer
 
 function _spIsAutomatedServiceCandidate(r) {
     if (!r) return false;
-    const st = String(r.status || 'active').toUpperCase();
-    if (st !== 'CLOSED') return false;
     const u = String(r.db_user || '').trim().toLowerCase();
     if (_SP_PRIV_DB_USERS.has(u)) return false;
     const ex = String(r.raw_excerpt || '').toLowerCase();
     if (_SP_INTERACTIVE_APPS.some(tag => ex.includes(tag))) return false;
+    const st = String(r.status || 'active').toUpperCase();
+    if (st === 'ACTIVE') return true;
     const dur = r.duration_seconds;
     return dur === null || dur === undefined || Number(dur) < 120;
 }
@@ -1770,18 +1770,22 @@ function spRenderDbSessions(containerId, countBadgeId, sessions) {
         return;
     }
 
-    const serviceCounts = {};
+    const closedServiceCounts = {};
+    const totalServiceCounts = {};
     for (const r of list) {
         if (_spIsAutomatedServiceCandidate(r)) {
             const u = String(r.db_user || 'unknown').trim().toLowerCase();
-            serviceCounts[u] = (serviceCounts[u] || 0) + 1;
+            totalServiceCounts[u] = (totalServiceCounts[u] || 0) + 1;
+            if (String(r.status || 'active').toUpperCase() === 'CLOSED') {
+                closedServiceCounts[u] = (closedServiceCounts[u] || 0) + 1;
+            }
         }
     }
     const collapsedUsers = new Set();
     const isPoolChurnRow = (r) => {
         if (!_spIsAutomatedServiceCandidate(r)) return false;
         const u = String(r.db_user || 'unknown').trim().toLowerCase();
-        if ((serviceCounts[u] || 0) >= 3 || _SP_AUTOMATED_DB_USER_RE.test(u)) {
+        if ((closedServiceCounts[u] || 0) >= 3 || (totalServiceCounts[u] || 0) >= 4 || _SP_AUTOMATED_DB_USER_RE.test(u)) {
             collapsedUsers.add(u);
             return true;
         }

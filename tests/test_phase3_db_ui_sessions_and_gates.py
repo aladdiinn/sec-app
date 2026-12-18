@@ -353,7 +353,7 @@ if (!nonDbCard.includes('LINUX SERVER')) {
                 { db_engine: 'postgresql', port: 6412, db_user: 'monitoring_user', db_name: 'postgres', client_ip: 'local', login_time: '2026-12-17T12:41:00+00:00', logout_time: '2026-12-17T12:41:00+00:00', duration_seconds: 0, status: 'closed' },
             ];
             for (let k = 0; k < 6; k++) {
-                sessSamples.unshift({ db_engine: 'postgresql', port: 6412, db_user: 'mdm_deployment', db_name: 'meterdata_bescom', client_ip: k % 2 === 0 ? '10.0.0.27' : '10.0.0.20', login_time: '2026-12-17T12:40:0' + k + '+00:00', logout_time: '2026-12-17T12:41:0' + k + '+00:00', duration_seconds: 62, status: 'closed' });
+                sessSamples.unshift({ db_engine: 'postgresql', port: 6412, db_user: 'mdm_deployment', db_name: 'meterdata_bescom', client_ip: k % 2 === 0 ? '10.0.0.27' : '10.0.0.20', login_time: '2026-12-17T12:40:0' + k + '+00:00', logout_time: k < 2 ? null : '2026-12-17T12:41:0' + k + '+00:00', duration_seconds: k < 2 ? null : 62, status: k < 2 ? 'active' : 'closed' });
             }
             sandbox.window._spDbSessShowPool = false;
             sandbox.spRenderDbSessions('i3t-db-sessions-list', 'i3t-db-sessions-count', sessSamples);
@@ -620,6 +620,20 @@ if (!nonDbCard.includes('LINUX SERVER')) {
                     cur.execute("SELECT login_time, logout_time, duration_seconds FROM db_audit_sessions WHERE server_id = %s AND pid = 8802;", (78,))
                     r8802 = cur.fetchone()
                     self.assertEqual(r8802["duration_seconds"], 62)
+
+            # Even 105 mid-flight ACTIVE mdm_deployment@10.0.0.27 rows must NOT push postgres or Navicat out of LIMIT 100
+            active_flood = [
+                {
+                    "db_engine": "postgresql", "instance_id": "postgresql:6412:data:abc123", "port": 6412, "pid": 9100 + j,
+                    "timestamp": f"2026-12-18 11:52:{j % 60:02d}.{j:03d} IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": f"[2026-12-18 11:52:{j % 60:02d}.{j:03d} IST]mdm_deployment@10.0.0.27->meter:[unknown] [{9100+j}] LOG:  connection authorized: user=mdm_deployment database=meterdata_bescom",
+                }
+                for j in range(105)
+            ]
+            self.assertEqual(db.record_db_audit_sessions(78, active_flood), 105)
+            res2 = asyncio.run(app_module.api_get_server_db_sessions(78, limit=100))
+            self.assertTrue(any(s["db_user"] == "postgres" for s in res2["sessions"]))
+            self.assertTrue(any(s["db_user"] == "appuser" for s in res2["sessions"]))
 
             # Orphaned 18:05 mdm_deployment@10.0.0.27 active row (pid 5001) must have been auto-closed by stale pool reconciliation
             with db.get_db_connection() as conn:

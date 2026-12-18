@@ -13596,7 +13596,7 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
     try:
         safe_limit = max(1, min(int(limit or 100), 500))
         with conn.cursor() as cur:
-            # Tier 1: DBA/privileged, active, >=180s (3m+), or interactive GUI/CLI tools (never buried by 62s/29s/0s service bots)
+            # Tier 1A: Privileged DBA, >=180s (3m+), or interactive CLI/GUI tools — active burst pools cannot crowd this query
             cur.execute(
                 """SELECT id, server_id, db_engine, instance_id, port, db_user, db_name,
                           client_ip, pid, auth_method, login_time, logout_time,
@@ -13605,7 +13605,6 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
                    WHERE server_id = %s
                      AND (
                          LOWER(db_user) IN ('postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser')
-                         OR status = 'active'
                          OR COALESCE(duration_seconds, 0) >= 180
                          OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=psql%%'
                          OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=navicat%%'
@@ -13618,6 +13617,19 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
                 (server_id, safe_limit),
             )
             priority_rows = cur.fetchall() or []
+
+            # Tier 1B: Currently ACTIVE sessions (filtered below to exclude automated burst service users)
+            cur.execute(
+                """SELECT id, server_id, db_engine, instance_id, port, db_user, db_name,
+                          client_ip, pid, auth_method, login_time, logout_time,
+                          duration_seconds, status, raw_excerpt
+                   FROM db_audit_sessions
+                   WHERE server_id = %s AND status = 'active'
+                   ORDER BY login_time DESC, id DESC
+                   LIMIT %s;""",
+                (server_id, max(safe_limit, 150)),
+            )
+            active_rows = [dict(r) for r in (cur.fetchall() or [])]
 
             scan_limit = max(safe_limit * 3, 250)
             cur.execute(
@@ -13632,46 +13644,65 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
             )
             recent_scan = [dict(r) for r in (cur.fetchall() or [])]
 
-            # Identify automated service/monitoring users (<120s closed, >=3 repeats across IPs or known bot name)
+            # Identify automated service/monitoring users (<120s closed >=3 repeats, >=4 mid-flight active/short repeats, or known bot name)
             _priv_u = {"postgres", "root", "admin", "dba", "rdsadmin", "superuser"}
 
-            def _is_auto_candidate(d):
-                if str(d.get("status") or "").lower() != "closed":
-                    return False
+            def _is_auto_subject(d):
                 u_l = str(d.get("db_user") or "").strip().lower()
                 if u_l in _priv_u:
                     return False
                 ex_l = str(d.get("raw_excerpt") or "").lower()
                 if any(tag in ex_l for tag in _INTERACTIVE_DB_APP_TAGS):
                     return False
+                st_l = str(d.get("status") or "").lower()
+                if st_l == "active":
+                    return True
                 dur_v = d.get("duration_seconds")
                 return dur_v is None or int(dur_v or 0) < 120
 
-            user_auto_counts = {}
-            for d in recent_scan:
-                if _is_auto_candidate(d):
+            closed_auto_counts = {}
+            total_auto_counts = {}
+            for d in recent_scan + [r for r in active_rows if r.get("id") not in {x.get("id") for x in recent_scan}]:
+                if _is_auto_subject(d):
                     u_l = str(d.get("db_user") or "").strip().lower()
-                    user_auto_counts[u_l] = user_auto_counts.get(u_l, 0) + 1
+                    total_auto_counts[u_l] = total_auto_counts.get(u_l, 0) + 1
+                    if str(d.get("status") or "").lower() == "closed":
+                        closed_auto_counts[u_l] = closed_auto_counts.get(u_l, 0) + 1
+
+            automated_users = {
+                u_l for u_l, cnt in total_auto_counts.items()
+                if closed_auto_counts.get(u_l, 0) >= 3 or cnt >= 4 or bool(_AUTOMATED_DB_USER_RE.match(u_l))
+            }
+
+            non_auto_active = [
+                d for d in active_rows
+                if not (_is_auto_subject(d) and str(d.get("db_user") or "").strip().lower() in automated_users)
+            ]
 
             rare_recent = []
             pool_recent = []
             for d in recent_scan:
                 u_l = str(d.get("db_user") or "").strip().lower()
-                is_pool_spam = _is_auto_candidate(d) and (
-                    user_auto_counts.get(u_l, 0) >= 3 or bool(_AUTOMATED_DB_USER_RE.match(u_l))
-                )
+                is_pool_spam = _is_auto_subject(d) and u_l in automated_users
                 if is_pool_spam:
                     pool_recent.append(d)
                 else:
                     rare_recent.append(d)
 
-            prio_cap = max(60, int(safe_limit * 0.7)) if len(pool_recent) > safe_limit // 2 else safe_limit
+            prio_cap = max(70, int(safe_limit * 0.75)) if len(pool_recent) > safe_limit // 2 else safe_limit
             merged = []
             seen_ids = set()
-            for r in priority_rows[:prio_cap]:
+            for r in list(priority_rows)[:prio_cap]:
                 d = dict(r)
                 seen_ids.add(d.get("id"))
                 merged.append(d)
+            for d in non_auto_active:
+                if len(merged) >= safe_limit:
+                    break
+                rid = d.get("id")
+                if rid not in seen_ids:
+                    seen_ids.add(rid)
+                    merged.append(d)
             for d in rare_recent:
                 if len(merged) >= safe_limit:
                     break
@@ -13686,7 +13717,7 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
                 if rid not in seen_ids:
                     seen_ids.add(rid)
                     merged.append(d)
-            for r in priority_rows[prio_cap:]:
+            for r in list(priority_rows)[prio_cap:]:
                 if len(merged) >= safe_limit:
                     break
                 d = dict(r)
