@@ -1732,8 +1732,9 @@ function spRenderAssetCardDbStrip(s) {
 
 const _SP_PRIV_DB_USERS = new Set(['postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser']);
 const _SP_INTERACTIVE_APPS = ['application_name=psql', 'application_name=navicat', 'application_name=pgadmin', 'application_name=dbeaver', 'application_name=datagrip'];
+const _SP_AUTOMATED_DB_USER_RE = /^(?:monitoring(?:_user)?|.*_exporter|pgbouncer|healthcheck|datadog|zabbix|nagios|telegraf)$/i;
 
-function _spIsRapidServicePoolRow(r) {
+function _spIsAutomatedServiceCandidate(r) {
     if (!r) return false;
     const st = String(r.status || 'active').toUpperCase();
     if (st !== 'CLOSED') return false;
@@ -1742,7 +1743,7 @@ function _spIsRapidServicePoolRow(r) {
     const ex = String(r.raw_excerpt || '').toLowerCase();
     if (_SP_INTERACTIVE_APPS.some(tag => ex.includes(tag))) return false;
     const dur = r.duration_seconds;
-    return dur === null || dur === undefined || Number(dur) < 45;
+    return dur === null || dur === undefined || Number(dur) < 120;
 }
 
 function spToggleDbSessionsPoolFilter(containerId, countBadgeId, showAll) {
@@ -1769,15 +1770,23 @@ function spRenderDbSessions(containerId, countBadgeId, sessions) {
         return;
     }
 
-    const poolCounts = {};
-    const poolKey = (r) => `${String(r.db_user || 'unknown')}@${String(r.client_ip || 'local')}`;
+    const serviceCounts = {};
     for (const r of list) {
-        if (_spIsRapidServicePoolRow(r)) {
-            const pk = poolKey(r);
-            poolCounts[pk] = (poolCounts[pk] || 0) + 1;
+        if (_spIsAutomatedServiceCandidate(r)) {
+            const u = String(r.db_user || 'unknown').trim().toLowerCase();
+            serviceCounts[u] = (serviceCounts[u] || 0) + 1;
         }
     }
-    const isPoolChurnRow = (r) => _spIsRapidServicePoolRow(r) && (poolCounts[poolKey(r)] || 0) >= 5;
+    const collapsedUsers = new Set();
+    const isPoolChurnRow = (r) => {
+        if (!_spIsAutomatedServiceCandidate(r)) return false;
+        const u = String(r.db_user || 'unknown').trim().toLowerCase();
+        if ((serviceCounts[u] || 0) >= 3 || _SP_AUTOMATED_DB_USER_RE.test(u)) {
+            collapsedUsers.add(u);
+            return true;
+        }
+        return false;
+    };
     const churnRows = list.filter(isPoolChurnRow);
     const primaryRows = list.filter(r => !isPoolChurnRow(r));
     const hasChurn = churnRows.length > 0;
@@ -1786,13 +1795,13 @@ function spRenderDbSessions(containerId, countBadgeId, sessions) {
 
     let filterBar = '';
     if (hasChurn) {
-        const poolLabels = Object.keys(poolCounts).filter(k => poolCounts[k] >= 5).join(', ');
+        const poolLabels = Array.from(collapsedUsers).join(', ');
         const toggleLabel = showAll
-            ? `Hide Rapid App-Pool (${churnRows.length})`
-            : `Show App-Pool (${churnRows.length}: ${poolLabels})`;
+            ? `Hide Automated (${churnRows.length})`
+            : `Show Automated (${churnRows.length}: ${poolLabels})`;
         const modeDesc = showAll
-            ? `Showing all ${list.length} sessions (incl. ${churnRows.length} rapid &lt;45s app/service pool connections)`
-            : `Focus view: showing ${primaryRows.length} DBA/interactive/active sessions (${churnRows.length} rapid &lt;45s <b>${spEscapeHtmlDb(poolLabels)}</b> pool connections collapsed)`;
+            ? `Showing all ${list.length} sessions (incl. ${churnRows.length} automated &lt;2m service/monitoring connections)`
+            : `Focus view: showing ${primaryRows.length} DBA/interactive/active sessions (${churnRows.length} automated <b>${spEscapeHtmlDb(poolLabels)}</b> sessions collapsed)`;
         filterBar = `<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:8px; padding:6px 10px; background:rgba(168,85,247,0.08); border:1px solid rgba(168,85,247,0.22); border-radius:6px; font-size:11px; color:var(--text2, #cbd5e1);">
             <span>${modeDesc}</span>
             <button type="button" onclick="spToggleDbSessionsPoolFilter('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', ${showAll ? 'false' : 'true'})" style="background:rgba(168,85,247,0.22); color:#e9d5ff; border:1px solid rgba(168,85,247,0.45); border-radius:4px; padding:3px 9px; font-size:10.5px; font-weight:700; cursor:pointer; font-family:inherit;">${spEscapeHtmlDb(toggleLabel)}</button>
@@ -1801,7 +1810,7 @@ function spRenderDbSessions(containerId, countBadgeId, sessions) {
 
     if (visibleList.length === 0) {
         box.innerHTML = `${filterBar}<div style="text-align:center; padding:16px; color:var(--text2, #94a3b8); font-size:11.5px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.08); border-radius:6px">
-            Only rapid app/service pool connections (&lt;45s) detected in recent log window. Click <b>Show App-Pool</b> above to view all ${list.length} pool sessions, or ensure <code>log_connections = on</code> &amp; <code>log_disconnections = on</code> on your target DB port.
+            Only automated service/monitoring connections (&lt;2m) detected in recent log window. Click <b>Show Automated</b> above to view all ${list.length} sessions, or ensure <code>log_connections = on</code> &amp; <code>log_disconnections = on</code> on your target DB port.
         </div>`;
         return;
     }

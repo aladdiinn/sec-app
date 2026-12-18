@@ -13248,6 +13248,17 @@ _DB_PREFIX_HOST_RE = re.compile(
     r'[^\s@\]\[]+@(\[?(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]{2,}|local|localhost)\]?)->',
     re.IGNORECASE,
 )
+_AUTOMATED_DB_USER_RE = re.compile(
+    r'^(?:monitoring(?:_user)?|.*_exporter|pgbouncer|healthcheck|datadog|zabbix|nagios|telegraf)$',
+    re.IGNORECASE,
+)
+_INTERACTIVE_DB_APP_TAGS = (
+    "application_name=psql",
+    "application_name=navicat",
+    "application_name=pgadmin",
+    "application_name=dbeaver",
+    "application_name=datagrip",
+)
 
 
 _DB_TZ_NUM_SUFFIX_RE = re.compile(r'([+-])(\d{2})(?::?(\d{2}))?\s*$')
@@ -13453,24 +13464,46 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
                     )
                     written += 1
                 else:
-                    # Match active open session by pid or (instance_id, db_user)
+                    # Match active open session by pid or matching timestamped fallback by (instance_id, db_user)
                     open_row = None
+                    dur = ev["duration_seconds"]
+                    exp_login = (ev["event_dt"] - timedelta(seconds=int(dur))) if dur is not None else None
                     if ev["pid"] is not None:
                         cur.execute(
-                            """SELECT id, login_time FROM db_audit_sessions
+                            """SELECT id, login_time, db_user FROM db_audit_sessions
                                WHERE server_id = %s AND instance_id = %s AND pid = %s AND status = 'active'
-                               ORDER BY id DESC LIMIT 1;""",
+                               ORDER BY id DESC LIMIT 5;""",
                             (server_id, ev["instance_id"], ev["pid"]),
                         )
-                        open_row = cur.fetchone()
+                        for cand in (cur.fetchall() or []):
+                            c_user = (cand.get("db_user") if isinstance(cand, dict) else cand[2]) or ""
+                            c_lt = _parse_db_dt(cand.get("login_time") if isinstance(cand, dict) else cand[1])
+                            if c_user and ev["db_user"] and c_user.lower() != ev["db_user"].lower():
+                                continue
+                            if c_lt and c_lt > ev["event_dt"] + timedelta(seconds=2):
+                                continue
+                            if exp_login is not None and c_lt is not None and abs((c_lt - exp_login).total_seconds()) > 60:
+                                continue
+                            open_row = cand
+                            break
                     if not open_row:
                         cur.execute(
                             """SELECT id, login_time FROM db_audit_sessions
                                WHERE server_id = %s AND instance_id = %s AND db_user = %s AND status = 'active'
-                               ORDER BY id DESC LIMIT 1;""",
+                               ORDER BY id DESC LIMIT 20;""",
                             (server_id, ev["instance_id"], ev["db_user"]),
                         )
-                        open_row = cur.fetchone()
+                        for cand in (cur.fetchall() or []):
+                            c_lt = _parse_db_dt(cand.get("login_time") if isinstance(cand, dict) else cand[1])
+                            if c_lt is None or c_lt > ev["event_dt"] + timedelta(seconds=2):
+                                continue
+                            if exp_login is not None:
+                                if abs((c_lt - exp_login).total_seconds()) <= 15:
+                                    open_row = cand
+                                    break
+                            else:
+                                open_row = cand
+                                break
 
                     if open_row:
                         rid = open_row["id"] if isinstance(open_row, dict) else open_row[0]
@@ -13563,7 +13596,7 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
     try:
         safe_limit = max(1, min(int(limit or 100), 500))
         with conn.cursor() as cur:
-            # Tier 1: DBA/privileged, active, >=45s, or interactive GUI/CLI tools (never buried by app pool IPs like 10.0.0.27)
+            # Tier 1: DBA/privileged, active, >=180s (3m+), or interactive GUI/CLI tools (never buried by 62s/29s/0s service bots)
             cur.execute(
                 """SELECT id, server_id, db_engine, instance_id, port, db_user, db_name,
                           client_ip, pid, auth_method, login_time, logout_time,
@@ -13573,7 +13606,7 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
                      AND (
                          LOWER(db_user) IN ('postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser')
                          OR status = 'active'
-                         OR COALESCE(duration_seconds, 0) >= 45
+                         OR COALESCE(duration_seconds, 0) >= 180
                          OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=psql%%'
                          OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=navicat%%'
                          OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=pgadmin%%'
@@ -13599,21 +13632,33 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
             )
             recent_scan = [dict(r) for r in (cur.fetchall() or [])]
 
-            # Identify repetitive rapid pool/cron (user, ip) pairs (>=5 short <45s closed rows) so rare user logins also stay visible
-            pool_pair_counts = {}
+            # Identify automated service/monitoring users (<120s closed, >=3 repeats across IPs or known bot name)
+            _priv_u = {"postgres", "root", "admin", "dba", "rdsadmin", "superuser"}
+
+            def _is_auto_candidate(d):
+                if str(d.get("status") or "").lower() != "closed":
+                    return False
+                u_l = str(d.get("db_user") or "").strip().lower()
+                if u_l in _priv_u:
+                    return False
+                ex_l = str(d.get("raw_excerpt") or "").lower()
+                if any(tag in ex_l for tag in _INTERACTIVE_DB_APP_TAGS):
+                    return False
+                dur_v = d.get("duration_seconds")
+                return dur_v is None or int(dur_v or 0) < 120
+
+            user_auto_counts = {}
             for d in recent_scan:
-                if str(d.get("status") or "").lower() == "closed" and (d.get("duration_seconds") is None or int(d.get("duration_seconds") or 0) < 45):
-                    pk = (str(d.get("db_user") or "").strip().lower(), str(d.get("client_ip") or "").strip().lower())
-                    pool_pair_counts[pk] = pool_pair_counts.get(pk, 0) + 1
+                if _is_auto_candidate(d):
+                    u_l = str(d.get("db_user") or "").strip().lower()
+                    user_auto_counts[u_l] = user_auto_counts.get(u_l, 0) + 1
 
             rare_recent = []
             pool_recent = []
             for d in recent_scan:
-                pk = (str(d.get("db_user") or "").strip().lower(), str(d.get("client_ip") or "").strip().lower())
-                is_pool_spam = (
-                    str(d.get("status") or "").lower() == "closed"
-                    and (d.get("duration_seconds") is None or int(d.get("duration_seconds") or 0) < 45)
-                    and pool_pair_counts.get(pk, 0) >= 5
+                u_l = str(d.get("db_user") or "").strip().lower()
+                is_pool_spam = _is_auto_candidate(d) and (
+                    user_auto_counts.get(u_l, 0) >= 3 or bool(_AUTOMATED_DB_USER_RE.match(u_l))
                 )
                 if is_pool_spam:
                     pool_recent.append(d)

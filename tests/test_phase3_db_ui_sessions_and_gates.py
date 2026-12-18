@@ -346,23 +346,25 @@ if (!nonDbCard.includes('LINUX SERVER')) {
             if (fakeNodes['modal-db-al-port'].value !== '6412') {
                 throw new Error('spOpenDbAlertsForInstance failed to select port 6412, got: ' + fakeNodes['modal-db-al-port'].value);
             }
-            // Verify Group C DB Sessions renders Logout Time + Focus view collapsing rapid service pool churn (incl. app IP 10.0.0.27)
+            // Verify Group C DB Sessions renders Logout Time + Focus view collapsing 29s/62s mdm_deployment & 0s monitoring_user
             const sessSamples = [
                 { db_engine: 'postgresql', port: 6412, db_user: 'postgres', db_name: 'postgres', client_ip: 'local', login_time: '2026-12-17T12:38:00+00:00', logout_time: '2026-12-17T12:40:00+00:00', duration_seconds: 120, status: 'closed' },
                 { db_engine: 'postgresql', port: 6412, db_user: 'dev_nav', db_name: 'prod', client_ip: '192.168.10.50', login_time: '2026-12-17T12:39:00+00:00', logout_time: '2026-12-17T12:39:15+00:00', duration_seconds: 15, status: 'closed', raw_excerpt: 'application_name=Navicat' },
+                { db_engine: 'postgresql', port: 6412, db_user: 'monitoring_user', db_name: 'postgres', client_ip: 'local', login_time: '2026-12-17T12:41:00+00:00', logout_time: '2026-12-17T12:41:00+00:00', duration_seconds: 0, status: 'closed' },
             ];
             for (let k = 0; k < 6; k++) {
-                sessSamples.unshift({ db_engine: 'postgresql', port: 6412, db_user: 'mdm_deployment', db_name: 'meterdata_bescom', client_ip: '10.0.0.27', login_time: '2026-12-17T12:40:0' + k + '+00:00', logout_time: '2026-12-17T12:40:3' + k + '+00:00', duration_seconds: 29, status: 'closed' });
+                sessSamples.unshift({ db_engine: 'postgresql', port: 6412, db_user: 'mdm_deployment', db_name: 'meterdata_bescom', client_ip: k % 2 === 0 ? '10.0.0.27' : '10.0.0.20', login_time: '2026-12-17T12:40:0' + k + '+00:00', logout_time: '2026-12-17T12:41:0' + k + '+00:00', duration_seconds: 62, status: 'closed' });
             }
             sandbox.window._spDbSessShowPool = false;
             sandbox.spRenderDbSessions('i3t-db-sessions-list', 'i3t-db-sessions-count', sessSamples);
             const focusHtml = fakeNodes['i3t-db-sessions-list'].innerHTML;
-            if (!focusHtml.includes('Logout Time') || !focusHtml.includes('postgres') || !focusHtml.includes('dev_nav') || focusHtml.includes('meterdata_bescom') || !focusHtml.includes('Show App-Pool (6: mdm_deployment@10.0.0.27)')) {
-                throw new Error('DB Sessions Focus View did not isolate human/Navicat logins from rapid 10.0.0.27 pool churn: ' + focusHtml);
+            const focusBody = focusHtml.split('<tbody>')[1] || '';
+            if (!focusHtml.includes('Logout Time') || !focusBody.includes('postgres') || !focusBody.includes('dev_nav') || focusBody.includes('meterdata_bescom') || focusBody.includes('monitoring_user') || !focusHtml.includes('Show Automated (7: mdm_deployment, monitoring_user)')) {
+                throw new Error('DB Sessions Focus View did not collapse 62s mdm_deployment & 0s monitoring_user: ' + focusHtml);
             }
             sandbox.spToggleDbSessionsPoolFilter('i3t-db-sessions-list', 'i3t-db-sessions-count', true);
-            if (!fakeNodes['i3t-db-sessions-list'].innerHTML.includes('meterdata_bescom')) {
-                throw new Error('spToggleDbSessionsPoolFilter(true) did not reveal collapsed pool rows');
+            if (!fakeNodes['i3t-db-sessions-list'].innerHTML.includes('meterdata_bescom') || !fakeNodes['i3t-db-sessions-list'].innerHTML.includes('monitoring_user')) {
+                throw new Error('spToggleDbSessionsPoolFilter(true) did not reveal collapsed automated rows');
             }
             console.log('PHASE3_UI_JS_ASSERTIONS_OK');
 """
@@ -593,8 +595,31 @@ if (!nonDbCard.includes('LINUX SERVER')) {
             self.assertIsNotNone(pg_rows[0].get("logout_time"))
 
             nav_rows = [s for s in sessions if s["db_user"] == "appuser"]
-            self.assertEqual(len(nav_rows), 1, "Direct Navicat login must NOT be buried by mdm_deployment@10.0.0.27")
+            self.assertEqual(len(nav_rows), 1, "Direct Navicat login must NOT be buried by mdm_deployment")
             self.assertEqual(nav_rows[0]["client_ip"], "192.168.10.50")
+
+            # Verify fallback close does NOT hijack an unrelated open session with mismatched duration (10:54:10 vs 10:54:11 + 62s)
+            mismatch_evs = [
+                {
+                    "db_engine": "postgresql", "instance_id": "postgresql:6412:data:abc123", "port": 6412, "pid": 8801,
+                    "timestamp": "2026-12-18 10:54:10.000 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": "[2026-12-18 10:54:10.000 IST]mdm_deployment@10.0.0.20->meter:[unknown] [8801] LOG:  connection authorized: user=mdm_deployment database=meterdata_gescom",
+                },
+                {
+                    "db_engine": "postgresql", "instance_id": "postgresql:6412:data:abc123", "port": 6412, "pid": 8802,
+                    "timestamp": "2026-12-18 10:54:11.000 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": "[2026-12-18 10:54:11.000 IST]mdm_deployment@10.0.0.20->meter:app [8802] LOG:  disconnection: session time: 0:01:02.000 user=mdm_deployment database=meterdata_gescom host=10.0.0.20",
+                },
+            ]
+            self.assertEqual(db.record_db_audit_sessions(78, mismatch_evs), 2)
+            with db.get_db_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT status, logout_time FROM db_audit_sessions WHERE server_id = %s AND pid = 8801;", (78,))
+                    r8801 = cur.fetchone()
+                    self.assertEqual(r8801["status"], "active", "62s close from pid 8802 must NOT hijack 1s-old pid 8801 open")
+                    cur.execute("SELECT login_time, logout_time, duration_seconds FROM db_audit_sessions WHERE server_id = %s AND pid = 8802;", (78,))
+                    r8802 = cur.fetchone()
+                    self.assertEqual(r8802["duration_seconds"], 62)
 
             # Orphaned 18:05 mdm_deployment@10.0.0.27 active row (pid 5001) must have been auto-closed by stale pool reconciliation
             with db.get_db_connection() as conn:
