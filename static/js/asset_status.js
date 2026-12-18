@@ -1116,7 +1116,13 @@ async function spRefreshDbInstances(serverId, containerId = 'i3t-databases-list'
         ]);
         spRenderDbInstances(containerId, countBadgeId, (instRes && instRes.instances) || [], { ctxId: dbCtxId });
         if (sessRes && document.getElementById(sessionsContainerId)) {
-            spRenderDbSessions(sessionsContainerId, sessionsBadgeId, sessRes.sessions || []);
+            spRenderDbSessions(sessionsContainerId, sessionsBadgeId, sessRes.sessions || [], {
+                serverId,
+                distinctUsers: sessRes.distinct_users || [],
+                selectedUser: ((window._spDbSessMeta || {})[sessionsContainerId] || {}).selectedUser || '',
+                selectedPort: ((window._spDbSessMeta || {})[sessionsContainerId] || {}).selectedPort || '',
+                selectedStatus: ((window._spDbSessMeta || {})[sessionsContainerId] || {}).selectedStatus || '',
+            });
         }
         if (document.getElementById(resolvedAlertsMount)) {
             spEnsureDbAlertsMounted(dbCtxId, resolvedAlertsMount, serverId);
@@ -1749,23 +1755,173 @@ function _spIsAutomatedServiceCandidate(r) {
 function spToggleDbSessionsPoolFilter(containerId, countBadgeId, showAll) {
     window._spDbSessShowPool = !!showAll;
     const cache = (window._spDbSessCache || {})[containerId];
+    const meta = (window._spDbSessMeta || {})[containerId] || {};
     if (cache) {
-        spRenderDbSessions(containerId, countBadgeId, cache);
+        spRenderDbSessions(containerId, countBadgeId, cache, meta);
     }
 }
 
-function spRenderDbSessions(containerId, countBadgeId, sessions) {
+function spFilterDbSessionSuggestBox(containerId, query) {
+    const dd = document.getElementById(`${containerId}-user-suggest`);
+    if (!dd) return;
+    const meta = (window._spDbSessMeta || {})[containerId] || {};
+    const users = Array.isArray(meta.distinctUsers) ? meta.distinctUsers : [];
+    const q = String(query || '').trim().toLowerCase();
+    const matches = users.filter(u => !q || String(u.db_user || '').toLowerCase().includes(q)).slice(0, 14);
+    if (matches.length === 0) {
+        dd.style.display = 'none';
+        return;
+    }
+    const badgeId = meta.countBadgeId || '';
+    dd.innerHTML = `<div style="padding:5px 9px; font-size:9.5px; color:#94a3b8; border-bottom:1px solid rgba(255,255,255,0.08); display:flex; justify-content:space-between; align-items:center;">
+            <span>Observed DB Users (${users.length})</span>
+            <button type="button" onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(badgeId)}', '')" style="background:none; border:none; color:#38bdf8; cursor:pointer; font-size:9.5px; font-weight:700; padding:0;">All Users</button>
+        </div>` + matches.map(u => {
+        const uname = String(u.db_user || 'unknown');
+        const cnt = Number(u.session_count || 0);
+        const tag = u.is_automated ? '<span style="font-size:8.5px; color:#c084fc; border:1px solid rgba(192,132,252,0.35); border-radius:3px; padding:0 4px;">auto</span>' : '';
+        return `<div onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(badgeId)}', '${spEscapeHtmlDb(uname)}')" style="padding:6px 10px; font-size:11px; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:8px; border-bottom:1px solid rgba(255,255,255,0.04);" onmouseover="this.style.background='rgba(168,85,247,0.16)'" onmouseout="this.style.background='transparent'">
+                <span style="font-weight:600; color:#e2e8f0; font-family:monospace;">${spEscapeHtmlDb(uname)}</span>
+                <span style="display:inline-flex; align-items:center; gap:5px; font-size:10px; color:#94a3b8;">${tag}${cnt ? `<span>${cnt}</span>` : ''}</span>
+            </div>`;
+    }).join('');
+    dd.style.display = 'block';
+}
+
+async function spSelectDbSessionUser(containerId, countBadgeId, userName) {
+    const dd = document.getElementById(`${containerId}-user-suggest`);
+    if (dd) dd.style.display = 'none';
+    const inp = document.getElementById(`${containerId}-user-input`);
+    const cleaned = String(userName || '').trim();
+    if (inp) inp.value = cleaned;
+    if (!window._spDbSessMeta) window._spDbSessMeta = {};
+    if (!window._spDbSessMeta[containerId]) window._spDbSessMeta[containerId] = {};
+    const meta = window._spDbSessMeta[containerId];
+    meta.selectedUser = cleaned;
+    meta.countBadgeId = countBadgeId || meta.countBadgeId || '';
+    const sid = meta.serverId;
+    if (sid && typeof apiFetch === 'function') {
+        try {
+            const qs = cleaned ? `&db_user=${encodeURIComponent(cleaned)}` : '';
+            const res = await apiFetch(`/api/servers/${sid}/db-sessions?limit=100${qs}`);
+            if (res) {
+                meta.distinctUsers = res.distinct_users || meta.distinctUsers || [];
+                spRenderDbSessions(containerId, meta.countBadgeId, res.sessions || [], meta);
+                return;
+            }
+        } catch (e) {
+            console.warn('Filtered DB session fetch failed, falling back to local filter:', e);
+        }
+    }
+    const cache = (window._spDbSessCache || {})[containerId] || [];
+    spRenderDbSessions(containerId, meta.countBadgeId, cache, meta);
+}
+
+function spUpdateDbSessionClientFilter(containerId, countBadgeId, field, value) {
+    if (!window._spDbSessMeta) window._spDbSessMeta = {};
+    if (!window._spDbSessMeta[containerId]) window._spDbSessMeta[containerId] = {};
+    const meta = window._spDbSessMeta[containerId];
+    meta[field] = String(value || '').trim();
+    const cache = (window._spDbSessCache || {})[containerId] || [];
+    spRenderDbSessions(containerId, countBadgeId, cache, meta);
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' && !globalThis._spDbSessSuggestCloserBound) {
+    globalThis._spDbSessSuggestCloserBound = true;
+    document.addEventListener('click', (ev) => {
+        document.querySelectorAll('[id$="-user-suggest"]').forEach(dd => {
+            const baseId = dd.id.slice(0, -'-user-suggest'.length);
+            const inp = document.getElementById(`${baseId}-user-input`);
+            if (!dd.contains(ev.target) && ev.target !== inp) {
+                dd.style.display = 'none';
+            }
+        });
+    });
+}
+
+function spRenderDbSessions(containerId, countBadgeId, sessions, opts = {}) {
     const box = document.getElementById(containerId);
     const badge = countBadgeId ? document.getElementById(countBadgeId) : null;
-    const list = Array.isArray(sessions) ? sessions : [];
+    const rawList = Array.isArray(sessions) ? sessions : [];
     if (!window._spDbSessCache) window._spDbSessCache = {};
-    window._spDbSessCache[containerId] = list;
+    if (!window._spDbSessMeta) window._spDbSessMeta = {};
+    const prevMeta = window._spDbSessMeta[containerId] || {};
+    const derivedUsersMap = {};
+    for (const r of rawList) {
+        const u = String(r.db_user || 'unknown').trim() || 'unknown';
+        derivedUsersMap[u] = (derivedUsersMap[u] || 0) + 1;
+    }
+    const derivedUsers = Object.keys(derivedUsersMap).map(u => ({
+        db_user: u,
+        session_count: derivedUsersMap[u],
+        is_automated: _SP_AUTOMATED_DB_USER_RE.test(u.toLowerCase()),
+    }));
+    const meta = {
+        ...prevMeta,
+        ...(opts || {}),
+        countBadgeId: countBadgeId || prevMeta.countBadgeId || '',
+        distinctUsers: (opts && Array.isArray(opts.distinctUsers) && opts.distinctUsers.length > 0)
+            ? opts.distinctUsers
+            : (Array.isArray(prevMeta.distinctUsers) && prevMeta.distinctUsers.length > 0 ? prevMeta.distinctUsers : derivedUsers),
+    };
+    window._spDbSessMeta[containerId] = meta;
+    window._spDbSessCache[containerId] = rawList;
+
+    const selectedUser = String(meta.selectedUser || '').trim();
+    const selectedPort = String(meta.selectedPort || '').trim();
+    const selectedStatus = String(meta.selectedStatus || '').trim().toUpperCase();
+
+    const list = rawList.filter((r) => {
+        if (selectedUser && String(r.db_user || '').trim().toLowerCase() !== selectedUser.toLowerCase()) {
+            return false;
+        }
+        if (selectedPort && String(r.port || '') !== selectedPort) {
+            return false;
+        }
+        if (selectedStatus && String(r.status || 'active').toUpperCase() !== selectedStatus) {
+            return false;
+        }
+        return true;
+    });
+
     if (badge) badge.textContent = String(list.length);
     if (!box) return;
 
+    const portsSet = Array.from(new Set(rawList.map(r => r.port).filter(Boolean))).sort((a, b) => Number(a) - Number(b));
+    const portOptsHtml = `<option value="">All Ports</option>` + portsSet.map(p =>
+        `<option value="${spEscapeHtmlDb(p)}" ${String(p) === selectedPort ? 'selected' : ''}>:${spEscapeHtmlDb(p)}</option>`
+    ).join('');
+
+    const userFilterBar = `<div class="sp-db-session-filter-bar" style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:8px; padding:7px 9px; background:rgba(15,23,42,0.55); border:1px solid rgba(255,255,255,0.08); border-radius:6px; font-size:11px;">
+        <div style="position:relative; flex:1 1 210px; min-width:170px;">
+            <input id="${spEscapeHtmlDb(containerId)}-user-input" type="text" autocomplete="off"
+                value="${spEscapeHtmlDb(selectedUser)}"
+                placeholder="Filter DB User (click for suggestions)..."
+                onfocus="spFilterDbSessionSuggestBox('${spEscapeHtmlDb(containerId)}', this.value)"
+                oninput="spFilterDbSessionSuggestBox('${spEscapeHtmlDb(containerId)}', this.value)"
+                onkeydown="if(event.key==='Enter'){event.preventDefault(); spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', this.value);}"
+                style="width:100%; background:rgba(15,23,42,0.9); color:#e2e8f0; border:1px solid rgba(168,85,247,0.35); border-radius:5px; padding:5px 28px 5px 8px; font-size:11px; font-family:inherit; outline:none;" />
+            <div id="${spEscapeHtmlDb(containerId)}-user-suggest" style="display:none; position:absolute; top:100%; left:0; right:0; margin-top:3px; max-height:190px; overflow-y:auto; background:#0f172a; border:1px solid rgba(168,85,247,0.45); border-radius:6px; box-shadow:0 10px 24px rgba(0,0,0,0.55); z-index:40;"></div>
+        </div>
+        <button type="button" onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', document.getElementById('${spEscapeHtmlDb(containerId)}-user-input').value)" style="background:rgba(56,189,248,0.16); color:#38bdf8; border:1px solid rgba(56,189,248,0.38); border-radius:5px; padding:5px 10px; font-size:10.5px; font-weight:700; cursor:pointer; font-family:inherit;">Filter User</button>
+        ${selectedUser ? `<button type="button" onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', '')" style="background:rgba(248,113,113,0.14); color:#fca5a5; border:1px solid rgba(248,113,113,0.35); border-radius:5px; padding:5px 8px; font-size:10.5px; font-weight:700; cursor:pointer; font-family:inherit;">Clear</button>` : ''}
+        <select onchange="spUpdateDbSessionClientFilter('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', 'selectedPort', this.value)" style="background:rgba(15,23,42,0.9); color:#cbd5e1; border:1px solid rgba(255,255,255,0.14); border-radius:5px; padding:5px 8px; font-size:10.5px; font-family:inherit;">
+            ${portOptsHtml}
+        </select>
+        <select onchange="spUpdateDbSessionClientFilter('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', 'selectedStatus', this.value)" style="background:rgba(15,23,42,0.9); color:#cbd5e1; border:1px solid rgba(255,255,255,0.14); border-radius:5px; padding:5px 8px; font-size:10.5px; font-family:inherit;">
+            <option value="" ${!selectedStatus ? 'selected' : ''}>All Status</option>
+            <option value="ACTIVE" ${selectedStatus === 'ACTIVE' ? 'selected' : ''}>ACTIVE</option>
+            <option value="CLOSED" ${selectedStatus === 'CLOSED' ? 'selected' : ''}>CLOSED</option>
+        </select>
+        <a href="/db-siem${meta.serverId ? '?server_id=' + encodeURIComponent(meta.serverId) : ''}" style="margin-left:auto; color:#c084fc; font-size:10.5px; font-weight:600; text-decoration:none;">Fleet DB SIEM →</a>
+    </div>`;
+
     if (list.length === 0) {
-        box.innerHTML = `<div style="text-align:center; padding:16px; color:var(--text2, #94a3b8); font-size:11.5px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.08); border-radius:6px">
-            No Group C DB login/disconnection sessions recorded yet (requires <code>log_connections = on</code> &amp; <code>log_disconnections = on</code>). Strictly isolated from Linux OS User Audit.
+        const emptyHint = selectedUser
+            ? `No Group C DB sessions matched user <code>${spEscapeHtmlDb(selectedUser)}</code>.`
+            : `No Group C DB login/disconnection sessions recorded yet (requires <code>log_connections = on</code> &amp; <code>log_disconnections = on</code>). Strictly isolated from Linux OS User Audit.`;
+        box.innerHTML = `${rawList.length > 0 || selectedUser ? userFilterBar : ''}<div style="text-align:center; padding:16px; color:var(--text2, #94a3b8); font-size:11.5px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.08); border-radius:6px">
+            ${emptyHint}
         </div>`;
         return;
     }
@@ -1783,6 +1939,7 @@ function spRenderDbSessions(containerId, countBadgeId, sessions) {
     }
     const collapsedUsers = new Set();
     const isPoolChurnRow = (r) => {
+        if (selectedUser) return false;
         if (!_spIsAutomatedServiceCandidate(r)) return false;
         const u = String(r.db_user || 'unknown').trim().toLowerCase();
         if ((closedServiceCounts[u] || 0) >= 3 || (totalServiceCounts[u] || 0) >= 4 || _SP_AUTOMATED_DB_USER_RE.test(u)) {
@@ -1813,8 +1970,8 @@ function spRenderDbSessions(containerId, countBadgeId, sessions) {
     }
 
     if (visibleList.length === 0) {
-        box.innerHTML = `${filterBar}<div style="text-align:center; padding:16px; color:var(--text2, #94a3b8); font-size:11.5px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.08); border-radius:6px">
-            Only automated service/monitoring connections (&lt;2m) detected in recent log window. Click <b>Show Automated</b> above to view all ${list.length} sessions, or ensure <code>log_connections = on</code> &amp; <code>log_disconnections = on</code> on your target DB port.
+        box.innerHTML = `${userFilterBar}${filterBar}<div style="text-align:center; padding:16px; color:var(--text2, #94a3b8); font-size:11.5px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.08); border-radius:6px">
+            Only automated service/monitoring connections (&lt;2m) detected in recent log window. Click <b>Show Automated</b> above to view all ${list.length} sessions, or use the DB User filter above.
         </div>`;
         return;
     }
@@ -1838,7 +1995,7 @@ function spRenderDbSessions(containerId, countBadgeId, sessions) {
         </tr>`;
     }).join('');
 
-    box.innerHTML = `${filterBar}<div style="overflow-x:auto; border:1px solid rgba(255,255,255,0.07); border-radius:6px;">
+    box.innerHTML = `${userFilterBar}${filterBar}<div style="overflow-x:auto; border:1px solid rgba(255,255,255,0.07); border-radius:6px;">
         <table style="width:100%; border-collapse:collapse; font-size:11.5px; text-align:left;">
             <thead style="background:rgba(168,85,247,0.1); color:#d8b4fe; font-size:10px; text-transform:uppercase;">
                 <tr>

@@ -366,6 +366,20 @@ if (!nonDbCard.includes('LINUX SERVER')) {
             if (!fakeNodes['i3t-db-sessions-list'].innerHTML.includes('meterdata_bescom') || !fakeNodes['i3t-db-sessions-list'].innerHTML.includes('monitoring_user')) {
                 throw new Error('spToggleDbSessionsPoolFilter(true) did not reveal collapsed automated rows');
             }
+            // Verify Group C DB user filter + autocomplete suggestions dropdown works smoothly
+            sandbox.document.getElementById('i3t-db-sessions-list-user-suggest');
+            sandbox.document.getElementById('i3t-db-sessions-list-user-input');
+            sandbox.spFilterDbSessionSuggestBox('i3t-db-sessions-list', 'mdm');
+            const sugHtml = fakeNodes['i3t-db-sessions-list-user-suggest'].innerHTML;
+            if (!sugHtml.includes('mdm_deployment') || sugHtml.includes('postgres')) {
+                throw new Error('spFilterDbSessionSuggestBox did not narrow suggestions to mdm_deployment: ' + sugHtml);
+            }
+            sandbox.spSelectDbSessionUser('i3t-db-sessions-list', 'i3t-db-sessions-count', 'mdm_deployment');
+            const filteredHtml = fakeNodes['i3t-db-sessions-list'].innerHTML;
+            const filteredBody = filteredHtml.split('<tbody>')[1] || '';
+            if (!filteredBody.includes('mdm_deployment') || filteredBody.includes('dev_nav') || filteredBody.includes('>postgres<')) {
+                throw new Error('spSelectDbSessionUser did not filter Group C table to mdm_deployment: ' + filteredHtml);
+            }
             console.log('PHASE3_UI_JS_ASSERTIONS_OK');
 """
             res = subprocess.run(["node", "-e", node_script, js_path], capture_output=True, text=True)
@@ -641,6 +655,146 @@ if (!nonDbCard.includes('LINUX SERVER')) {
                     cur.execute("SELECT status FROM db_audit_sessions WHERE server_id = %s AND pid = 5001;", (78,))
                     row5001 = cur.fetchone()
                     self.assertEqual(row5001["status"], "closed")
+
+            # Verify Group C user-based filter & live autocomplete distinct_users facet
+            filtered_res = asyncio.run(app_module.api_get_server_db_sessions(78, limit=100, db_user="mdm_deployment"))
+            self.assertGreater(len(filtered_res["sessions"]), 0)
+            self.assertTrue(all(s["db_user"] == "mdm_deployment" for s in filtered_res["sessions"]))
+            dist_names = [u["db_user"] for u in filtered_res["distinct_users"]]
+            self.assertIn("mdm_deployment", dist_names)
+            self.assertIn("postgres", dist_names)
+            self.assertIn("appuser", dist_names)
+
+    def test_db_siem_fleet_page_apis_rbac_and_reports(self):
+        """Verify Fleet DB SIEM APIs, Group C user suggestions, Reports endpoints, and project RBAC."""
+        from tests.test_user_audit import _call_asgi
+
+        with self._sqlite_env():
+            with db.get_db_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("INSERT OR IGNORE INTO projects (id, name) VALUES (1, 'BESCOM_PROD'), (2, 'RESTRICTED_PROJ');")
+                    cur.execute("UPDATE servers SET project_id = 1 WHERE id = 78;")
+                    cur.execute(
+                        "INSERT OR IGNORE INTO servers (id, name, hostname, ip, ip_address, status, project_id, approved_by, is_maintenance) "
+                        "VALUES (99, 'OTHER_DB', 'OTHER_DB', '10.0.99.9', '10.0.99.9', 'online', 2, 'admin', 0);"
+                    )
+                conn.commit()
+
+            db.save_db_instances(78, [
+                {
+                    "db_engine": "postgresql", "instance_id": "pg:6412:data", "version": "14.24",
+                    "port": 6412, "pid": 3963, "user": "postgres", "data_dir": "/data/pgsql/14/data",
+                    "log_connections": "on", "log_disconnections": "on", "log_statement": "ddl",
+                    "log_collector": "on", "ssl": "off", "password_encryption": "md5",
+                    "hba_risks": ["hba_open_cidr"], "audit_ready": True, "readiness_issues": [],
+                    "parser_status": "active",
+                },
+                {
+                    "db_engine": "postgresql", "instance_id": "pg:6413:main", "version": "12.1",
+                    "port": 6413, "pid": 5214, "user": "postgres", "data_dir": "/data/pgsql/14/main",
+                    "log_connections": "off", "log_disconnections": "off", "log_statement": "none",
+                    "log_collector": "on", "ssl": "off", "password_encryption": "md5",
+                    "hba_risks": [], "audit_ready": False,
+                    "readiness_issues": ["log_connections is off", "log_disconnections is off"],
+                    "parser_status": "standby",
+                },
+            ])
+            db.record_db_audit_sessions(78, [
+                {
+                    "db_engine": "postgresql", "instance_id": "pg:6412:data", "port": 6412, "pid": 1101,
+                    "timestamp": "2026-12-18 09:00:00 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": "[2026-12-18 09:00:00 IST]postgres@[local]->postgres:psql [1101] LOG:  connection authorized: user=postgres database=postgres application_name=psql",
+                },
+                {
+                    "db_engine": "postgresql", "instance_id": "pg:6412:data", "port": 6412, "pid": 1102,
+                    "timestamp": "2026-12-18 09:01:00 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": "[2026-12-18 09:01:00 IST]svc_app@10.0.0.27->prod:app [1102] LOG:  disconnection: session time: 0:00:10.000 user=svc_app database=prod host=10.0.0.27",
+                },
+            ])
+            db.record_db_audit_sessions(99, [
+                {
+                    "db_engine": "postgresql", "instance_id": "pg:5432:main", "port": 5432, "pid": 2201,
+                    "timestamp": "2026-12-18 09:05:00 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": "[2026-12-18 09:05:00 IST]secret_user@10.0.99.2->secret:psql [2201] LOG:  connection authorized: user=secret_user database=secret application_name=psql",
+                },
+            ])
+            with db.get_db_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """INSERT INTO incidents (server_id, title, description, severity, status, occurrences, is_read, evidence_data, dedup_key)
+                           VALUES (78, 'Insecure PostgreSQL pg_hba.conf — Port 6412', 'Open trust rule', 'high', 'open', 1, 0, %s, '78:PG_HBA_RISK:6412');""",
+                        (json.dumps({"source": "db_siem", "port": 6412, "rule_id": "PG_HBA_RISK"}),),
+                    )
+                conn.commit()
+
+            admin_user = {"id": 1, "username": "admin", "role": "admin"}
+            p1_user = {"id": 2, "username": "bescom_ops", "role": "normal"}
+
+            with patch.object(app_module, "get_session_user", return_value=admin_user), \
+                 patch.object(app_module, "is_admin_user", return_value=True):
+                r_page = _call_asgi(app_module.app, "GET", "/db-siem")
+                self.assertEqual(r_page.status_code, 200)
+                self.assertIn("DATABASE SIEM", r_page.text)
+
+                r_ov = _call_asgi(app_module.app, "GET", "/api/db-siem/overview")
+                self.assertEqual(r_ov.status_code, 200)
+                ov = r_ov.json()
+                self.assertEqual(ov["summary"]["total_clusters"], 2)
+                self.assertEqual(ov["summary"]["needs_audit_config"], 1)
+                self.assertEqual(ov["summary"]["hba_risk_clusters"], 1)
+                self.assertEqual(ov["summary"]["open_alerts"], 1)
+
+                r_al = _call_asgi(app_module.app, "GET", "/api/db-siem/alerts?port=6412")
+                self.assertEqual(r_al.status_code, 200)
+                self.assertEqual(r_al.json()["total"], 1)
+
+                r_sess = _call_asgi(app_module.app, "GET", "/api/db-siem/sessions?server_id=78&timeframe=all")
+                self.assertEqual(r_sess.status_code, 200)
+                sj = r_sess.json()
+                self.assertEqual(len(sj["unconfigured_clusters"]), 1)
+                self.assertEqual(sj["unconfigured_clusters"][0]["port"], 6413)
+                self.assertIn("postgres", [u["db_user"] for u in sj["distinct_users"]])
+
+                # Reports APIs (DB SIEM + Group C Sessions)
+                r_rep_siem = _call_asgi(app_module.app, "GET", "/api/reports/db-siem/data?server_id=78&port=6412&timeframe=30d")
+                self.assertEqual(r_rep_siem.status_code, 200)
+                self.assertEqual(r_rep_siem.json()["summary"]["cluster_count"], 1)
+                self.assertEqual(r_rep_siem.json()["instances"][0]["port"], 6412)
+
+                r_rep_csv = _call_asgi(app_module.app, "GET", "/api/reports/db-siem/export-csv?server_id=78&port=6412&timeframe=30d")
+                self.assertEqual(r_rep_csv.status_code, 200)
+                self.assertIn("Database SIEM Security & Posture Report", r_rep_csv.text)
+
+                r_rep_usr = _call_asgi(app_module.app, "GET", "/api/reports/db-sessions/users?server_id=78")
+                self.assertEqual(r_rep_usr.status_code, 200)
+                self.assertIn("svc_app", [u["db_user"] for u in r_rep_usr.json()["users"]])
+
+                r_rep_sess = _call_asgi(app_module.app, "GET", "/api/reports/db-sessions/data?server_id=78&db_user=svc_app&timeframe=30d")
+                self.assertEqual(r_rep_sess.status_code, 200)
+                self.assertEqual(len(r_rep_sess.json()["sessions"]), 1)
+                self.assertEqual(r_rep_sess.json()["sessions"][0]["db_user"], "svc_app")
+
+            # Enforce strict project RBAC: normal user assigned ONLY project 1 must be blocked from project 2 / server 99
+            with patch.object(app_module, "get_session_user", return_value=p1_user), \
+                 patch.object(app_module, "is_admin_user", return_value=False), \
+                 patch.object(app_module, "get_authorized_project_ids", return_value=[1]):
+                r_forbidden = _call_asgi(app_module.app, "GET", "/api/db-siem/sessions?server_id=99&timeframe=all")
+                self.assertEqual(r_forbidden.status_code, 403)
+                r_allowed = _call_asgi(app_module.app, "GET", "/api/db-siem/sessions?timeframe=all")
+                self.assertEqual(r_allowed.status_code, 200)
+                allowed_users = [s["db_user"] for s in r_allowed.json()["sessions"]]
+                self.assertNotIn("secret_user", allowed_users)
+                self.assertIn("postgres", allowed_users)
+
+            # Verify sidebar order (DATABASE SIEM before VULNERABILITIES) + Reports cards
+            root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            with open(os.path.join(root_dir, "templates", "base.html"), "r", encoding="utf-8") as f:
+                base_html = f.read()
+            self.assertLess(base_html.index('data-nav="db-siem"'), base_html.index('data-nav="vulnerabilities"'))
+            with open(os.path.join(root_dir, "templates", "reports.html"), "r", encoding="utf-8") as f:
+                rep_html = f.read()
+            for tok in ("db-siem-report-form", "db-siem-report-port", "db-sess-report-form", "db-sess-report-user-search"):
+                self.assertIn(tok, rep_html)
 
 
 if __name__ == "__main__":

@@ -379,6 +379,125 @@
         </div>
     </div>
 
+    <!-- Database SIEM Reports Section -->
+    <div id="db-siem-reports" class="card glass" style="margin-top:24px; margin-bottom:24px">
+        <h3 class="card-title" style="margin-bottom:8px">Database SIEM Security &amp; Posture Report</h3>
+        <p style="font-size:13px; color:var(--text-sub); margin-bottom:18px">Select a database host to auto-suggest its running DB clusters/ports, inspect read-only audit &amp; pg_hba posture, and generate DB SIEM alert reports.</p>
+
+        <form id="db-siem-report-form" style="display:grid; grid-template-columns: 1fr 1.3fr 1.3fr 1fr auto; gap:14px; align-items:flex-end;">
+            <div>
+                <label class="text-meta" style="display:block; margin-bottom:6px">Project Scope</label>
+                <select id="db-siem-report-project" class="mono" style="width:100%; padding:9px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px; font-size:12px">
+                    <option value="all">All Projects</option>
+                </select>
+            </div>
+            <div style="position:relative; z-index:58">
+                <label class="text-meta" style="display:block; margin-bottom:6px">Server Filter</label>
+                <input id="db-siem-report-server-search" type="text" class="mono" placeholder="All DB Servers or type Host/IP..." style="width:100%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:8px 12px; border-radius:4px; font-size:12px" autocomplete="off">
+                <input type="hidden" id="db-siem-report-server-id" value="all">
+                <div id="db-siem-report-server-autocomplete" style="display:none; position:absolute; top:100%; left:0; right:0; background:var(--bg2); border:1px solid var(--border); border-top:none; z-index:9999; max-height:240px; overflow-y:auto; border-bottom-left-radius:6px; border-bottom-right-radius:6px; box-shadow:0 8px 24px rgba(0,0,0,0.35);"></div>
+            </div>
+            <div>
+                <label class="text-meta" style="display:block; margin-bottom:6px">Running DB / Port</label>
+                <select id="db-siem-report-port" class="mono" style="width:100%; padding:9px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px; font-size:12px">
+                    <option value="all">All Running DBs</option>
+                </select>
+            </div>
+            <div>
+                <label class="text-meta" style="display:block; margin-bottom:6px">Timeframe</label>
+                <select id="db-siem-report-timeframe" class="mono" onchange="toggleDbSiemCustomDates()" style="width:100%; padding:9px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px; font-size:12px">
+                    <option value="24h">Last 24 Hours</option>
+                    <option value="3d">Last 3 Days</option>
+                    <option value="7d" selected>Last 7 Days</option>
+                    <option value="15d">Last 15 Days</option>
+                    <option value="30d">Last 30 Days</option>
+                    <option value="90d">Last 90 Days</option>
+                    <option value="custom">Custom Range</option>
+                </select>
+                <div id="db-siem-custom-dates" style="display:none; gap:6px; margin-top:6px">
+                    <input type="date" id="db-siem-date-from" class="mono" style="width:48%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:4px 6px; border-radius:4px; font-size:11px">
+                    <input type="date" id="db-siem-date-to" class="mono" style="width:48%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:4px 6px; border-radius:4px; font-size:11px">
+                </div>
+            </div>
+            <div style="display:flex; gap:8px;">
+                <button type="button" class="btn btn-glass" id="btn-db-siem-prev" style="padding:9px 14px; font-size:12px; white-space:nowrap" onclick="generateDbSiemReport(event, true)">PREVIEW</button>
+                <button type="button" class="btn btn-primary" id="btn-db-siem-pdf" style="padding:9px 14px; font-size:12px; white-space:nowrap" onclick="generateDbSiemReport(event, false)">GENERATE PDF</button>
+                <button type="button" class="btn btn-glass" id="btn-db-siem-csv" style="padding:9px 14px; font-size:12px; white-space:nowrap; color:var(--cyan); border-color:rgba(6,182,212,0.4);" onclick="exportDbSiemReportCSV(event)">EXPORT CSV</button>
+            </div>
+        </form>
+
+        <div style="margin-top:12px; padding:9px 14px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:6px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+            <span class="text-meta" style="font-size:11px; font-weight:700; color:var(--text2)">DB Alert Severities:</span>
+            <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
+                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="critical" checked> <span style="color:#f87171; font-weight:600">Critical</span></label>
+                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="high" checked> <span style="color:#fbbf24; font-weight:600">High</span></label>
+                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="warning" checked> <span style="color:#facc15; font-weight:600">Warning</span></label>
+                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="info"> <span style="color:#94a3b8; font-weight:600">Info</span></label>
+            </div>
+        </div>
+    </div>
+
+    <!-- Group C DB Session Audit Report -->
+    <div class="card glass" style="margin-top:24px; margin-bottom:24px">
+        <h3 class="card-title" style="margin-bottom:8px">Database Session Audit Report (Group C)</h3>
+        <p style="font-size:13px; color:var(--text-sub); margin-bottom:18px">Generate DB login/disconnection session history for one specific DB user (with live suggestions) or all DB users on a selected server.</p>
+
+        <form id="db-sess-report-form" style="display:grid; grid-template-columns: 1fr 1.25fr 1.25fr 0.9fr 1fr auto; gap:12px; align-items:flex-end;">
+            <div>
+                <label class="text-meta" style="display:block; margin-bottom:6px">Project Scope</label>
+                <select id="db-sess-report-project" class="mono" style="width:100%; padding:9px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px; font-size:12px">
+                    <option value="all">All Projects</option>
+                </select>
+            </div>
+            <div style="position:relative; z-index:56">
+                <label class="text-meta" style="display:block; margin-bottom:6px">Server Filter</label>
+                <input id="db-sess-report-server-search" type="text" class="mono" placeholder="All DB Servers or Host/IP..." style="width:100%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:8px 12px; border-radius:4px; font-size:12px" autocomplete="off">
+                <input type="hidden" id="db-sess-report-server-id" value="all">
+                <div id="db-sess-report-server-autocomplete" style="display:none; position:absolute; top:100%; left:0; right:0; background:var(--bg2); border:1px solid var(--border); border-top:none; z-index:9999; max-height:240px; overflow-y:auto; border-bottom-left-radius:6px; border-bottom-right-radius:6px; box-shadow:0 8px 24px rgba(0,0,0,0.35);"></div>
+            </div>
+            <div style="position:relative; z-index:54">
+                <label class="text-meta" style="display:block; margin-bottom:6px">DB User (Optional)</label>
+                <input id="db-sess-report-user-search" type="text" class="mono" placeholder="All DB Users" style="width:100%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:8px 12px; border-radius:4px; font-size:12px" autocomplete="off">
+                <input type="hidden" id="db-sess-report-user-val" value="all">
+                <div id="db-sess-report-user-autocomplete" style="display:none; position:absolute; top:100%; left:0; right:0; background:var(--bg2); border:1px solid var(--border); border-top:none; z-index:9999; max-height:240px; overflow-y:auto; border-bottom-left-radius:6px; border-bottom-right-radius:6px; box-shadow:0 8px 24px rgba(0,0,0,0.35);"></div>
+            </div>
+            <div>
+                <label class="text-meta" style="display:block; margin-bottom:6px">Port (Optional)</label>
+                <select id="db-sess-report-port" class="mono" style="width:100%; padding:9px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px; font-size:12px">
+                    <option value="all">All Ports</option>
+                </select>
+            </div>
+            <div>
+                <label class="text-meta" style="display:block; margin-bottom:6px">Time Period</label>
+                <select id="db-sess-report-timeframe" class="mono" onchange="toggleDbSessCustomDates()" style="width:100%; padding:9px; background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:4px; font-size:12px">
+                    <option value="1h">Last 1 Hour</option>
+                    <option value="8h">Last 8 Hours</option>
+                    <option value="24h">Last 24 Hours</option>
+                    <option value="3d">Last 3 Days</option>
+                    <option value="7d" selected>Last 7 Days</option>
+                    <option value="30d">Last 30 Days</option>
+                    <option value="90d">Last 90 Days</option>
+                    <option value="custom">Custom Range</option>
+                </select>
+                <div id="db-sess-custom-dates" style="display:none; gap:6px; margin-top:6px">
+                    <input type="date" id="db-sess-date-from" class="mono" style="width:48%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:4px 6px; border-radius:4px; font-size:11px">
+                    <input type="date" id="db-sess-date-to" class="mono" style="width:48%; background:var(--bg3); color:var(--text); border:1px solid var(--border); padding:4px 6px; border-radius:4px; font-size:11px">
+                </div>
+            </div>
+            <div style="display:flex; gap:8px;">
+                <button type="button" class="btn btn-glass" id="btn-db-sess-prev" style="padding:9px 14px; font-size:12px; white-space:nowrap" onclick="generateDbSessionReport(event, true)">PREVIEW</button>
+                <button type="button" class="btn btn-primary" id="btn-db-sess-pdf" style="padding:9px 14px; font-size:12px; white-space:nowrap" onclick="generateDbSessionReport(event, false)">GENERATE PDF</button>
+                <button type="button" class="btn btn-glass" id="btn-db-sess-csv" style="padding:9px 14px; font-size:12px; white-space:nowrap; color:var(--cyan); border-color:rgba(6,182,212,0.4);" onclick="exportDbSessionReportCSV(event)">EXPORT CSV</button>
+            </div>
+        </form>
+        <div style="margin-top:10px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; font-size:11.5px; color:var(--text-sub);">
+            <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; color:var(--text);">
+                <input type="checkbox" id="db-sess-include-auto" checked> Include automated service/monitoring connection pool sessions
+            </label>
+            <span id="db-sess-port-audit-hint" style="color:#f59e0b;"></span>
+        </div>
+    </div>
+
 </div>
 
 
@@ -2054,6 +2173,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
         setupAppReportAutocomplete();
         setupMalwareReportServerAutocomplete();
         initUserAuditReportBlock();
+        initDbReportBlocks();
 
         // Check for report-for-selected query parameters
         const urlParams = new URLSearchParams(window.location.search);
@@ -2432,6 +2552,371 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
         if (params.fromDate) qs.set('from_date', params.fromDate);
         if (params.toDate) qs.set('to_date', params.toDate);
         window.location.href = `/api/reports/user-audit/export-csv?${qs.toString()}`;
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // DATABASE SIEM & GROUP C DB SESSION REPORTS CONTROLLER
+    // ══════════════════════════════════════════════════════════════════
+    let _dbRepMeta = { projects: [], servers: [] };
+    let _dbSessScopedUsers = [];
+
+    function toggleDbSiemCustomDates() {
+        const tf = document.getElementById('db-siem-report-timeframe')?.value;
+        const box = document.getElementById('db-siem-custom-dates');
+        if (box) box.style.display = (tf === 'custom') ? 'flex' : 'none';
+    }
+
+    function toggleDbSessCustomDates() {
+        const tf = document.getElementById('db-sess-report-timeframe')?.value;
+        const box = document.getElementById('db-sess-custom-dates');
+        if (box) box.style.display = (tf === 'custom') ? 'flex' : 'none';
+    }
+
+    function _populateDbClusterPortOptions(selectEl, serverId, fallbackPorts) {
+        if (!selectEl) return;
+        const cur = selectEl.value;
+        const srv = (_dbRepMeta.servers || []).find(s => String(s.id) === String(serverId));
+        let html = `<option value="all">${serverId === 'all' ? 'All Running DBs' : 'All Running DBs on Server'}</option>`;
+        if (srv && Array.isArray(srv.clusters) && srv.clusters.length > 0) {
+            html += srv.clusters.map(c => {
+                const statusTxt = c.audit_ready ? 'Audit Ready' : 'Needs Config';
+                return `<option value="${escapeHtml(c.port)}">${escapeHtml((c.db_engine || 'pg').toUpperCase())} ${escapeHtml(c.version || '')} :${escapeHtml(c.port)} (${statusTxt})</option>`;
+            }).join('');
+        } else if (Array.isArray(fallbackPorts) && fallbackPorts.length > 0) {
+            html += fallbackPorts.map(p => `<option value="${escapeHtml(p)}">Port :${escapeHtml(p)}</option>`).join('');
+        }
+        selectEl.innerHTML = html;
+        if (cur && Array.from(selectEl.options).some(o => o.value === cur)) selectEl.value = cur;
+    }
+
+    async function refreshDbSessionReportUsers() {
+        const projId = document.getElementById('db-sess-report-project')?.value || 'all';
+        const srvId = document.getElementById('db-sess-report-server-id')?.value || 'all';
+        try {
+            const qs = new URLSearchParams({ project_id: projId, server_id: srvId, timeframe: '30d' });
+            const res = await apiFetch(`/api/reports/db-sessions/users?${qs.toString()}`);
+            _dbSessScopedUsers = Array.isArray(res?.users) ? res.users : [];
+            _populateDbClusterPortOptions(document.getElementById('db-sess-report-port'), srvId, res?.available_ports || []);
+            const hint = document.getElementById('db-sess-port-audit-hint');
+            if (hint) {
+                const uncfg = Array.isArray(res?.unconfigured_clusters) ? res.unconfigured_clusters : [];
+                hint.textContent = uncfg.length > 0
+                    ? `⚠ ${uncfg.length} cluster(s) missing log_connections/log_disconnections (e.g. :${uncfg[0].port})`
+                    : '';
+            }
+        } catch (err) {
+            _dbSessScopedUsers = [];
+        }
+    }
+
+    async function initDbReportBlocks() {
+        if (window._dbReportsInitialized) return;
+        window._dbReportsInitialized = true;
+        try {
+            const ov = await apiFetch('/api/db-siem/overview');
+            _dbRepMeta.projects = Array.isArray(ov?.projects) ? ov.projects : [];
+            _dbRepMeta.servers = Array.isArray(ov?.servers) ? ov.servers : [];
+        } catch (err) {
+            _dbRepMeta = { projects: [], servers: [] };
+        }
+
+        ['db-siem-report-project', 'db-sess-report-project'].forEach(selId => {
+            const sel = document.getElementById(selId);
+            if (!sel) return;
+            _dbRepMeta.projects.forEach(p => {
+                const opt = document.createElement('option');
+                opt.value = p.id;
+                opt.textContent = p.name;
+                sel.appendChild(opt);
+            });
+        });
+
+        function bindDbServerAutocomplete(projIdElId, searchId, hiddenId, dropId, onPick) {
+            const projEl = document.getElementById(projIdElId);
+            const inp = document.getElementById(searchId);
+            const hid = document.getElementById(hiddenId);
+            const drop = document.getElementById(dropId);
+            if (!inp || !drop) return;
+
+            function getScopedSrvs() {
+                const pv = projEl?.value || 'all';
+                if (pv === 'all') return _dbRepMeta.servers || [];
+                return (_dbRepMeta.servers || []).filter(s => String(s.project_id) === String(pv));
+            }
+
+            function renderDrop(q) {
+                const query = (q || '').trim().toLowerCase();
+                const list = getScopedSrvs().filter(s => !query || `${s.hostname} ${s.ip} ${s.project_name}`.toLowerCase().includes(query));
+                let html = `<div class="dbs-rep-srv-opt" data-id="all" data-label="" style="padding:9px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--cyan); font-weight:600;">All DB Servers in Scope</div>`;
+                html += list.map(s => {
+                    const ports = (s.clusters || []).map(c => `:${c.port}`).join(', ');
+                    const lbl = `${s.hostname}${s.ip ? ' (' + s.ip + ')' : ''}`;
+                    return `<div class="dbs-rep-srv-opt" data-id="${s.id}" data-label="${escapeHtml(lbl)}" style="padding:8px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--text);"><strong>${escapeHtml(s.hostname)}</strong> <span style="font-size:11px; color:var(--text-meta);">${escapeHtml(s.ip || '')}${ports ? ' · DBs: ' + escapeHtml(ports) : ''}</span></div>`;
+                }).join('');
+                drop.innerHTML = html;
+                drop.style.display = 'block';
+                drop.querySelectorAll('.dbs-rep-srv-opt').forEach(el => {
+                    el.addEventListener('click', ev => {
+                        ev.stopPropagation();
+                        const sid = el.getAttribute('data-id');
+                        if (hid) hid.value = sid;
+                        inp.value = el.getAttribute('data-label') || '';
+                        drop.style.display = 'none';
+                        if (onPick) onPick(sid);
+                    });
+                });
+            }
+
+            inp.addEventListener('focus', () => renderDrop(inp.value));
+            inp.addEventListener('input', () => {
+                if (!inp.value.trim() && hid) hid.value = 'all';
+                renderDrop(inp.value);
+            });
+            if (projEl) {
+                projEl.addEventListener('change', () => {
+                    if (hid) hid.value = 'all';
+                    inp.value = '';
+                    if (onPick) onPick('all');
+                });
+            }
+            document.addEventListener('click', ev => {
+                if (!drop.contains(ev.target) && ev.target !== inp) drop.style.display = 'none';
+            });
+        }
+
+        bindDbServerAutocomplete(
+            'db-siem-report-project',
+            'db-siem-report-server-search',
+            'db-siem-report-server-id',
+            'db-siem-report-server-autocomplete',
+            sid => _populateDbClusterPortOptions(document.getElementById('db-siem-report-port'), sid, [])
+        );
+        bindDbServerAutocomplete(
+            'db-sess-report-project',
+            'db-sess-report-server-search',
+            'db-sess-report-server-id',
+            'db-sess-report-server-autocomplete',
+            () => {
+                const uh = document.getElementById('db-sess-report-user-val');
+                const ui = document.getElementById('db-sess-report-user-search');
+                if (uh) uh.value = 'all';
+                if (ui) ui.value = '';
+                refreshDbSessionReportUsers();
+            }
+        );
+
+        const usrInp = document.getElementById('db-sess-report-user-search');
+        const usrHid = document.getElementById('db-sess-report-user-val');
+        const usrDrop = document.getElementById('db-sess-report-user-autocomplete');
+        if (usrInp && usrDrop) {
+            function renderDbUserDrop(q) {
+                const query = (q || '').trim().toLowerCase();
+                const list = !query ? _dbSessScopedUsers : _dbSessScopedUsers.filter(u => String(u.db_user || '').toLowerCase().includes(query));
+                let html = `<div class="dbs-rep-usr-opt" data-user="all" style="padding:9px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--cyan); font-weight:600;">All DB Users</div>`;
+                html += list.map(u => `<div class="dbs-rep-usr-opt" data-user="${escapeHtml(u.db_user)}" style="padding:8px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--text); display:flex; justify-content:space-between;"><span>${escapeHtml(u.db_user)}${u.is_automated ? ' <small style="color:#c084fc">(auto)</small>' : ''}</span><span style="font-size:11px; color:var(--text-meta);">${u.session_count || 0}</span></div>`).join('');
+                usrDrop.innerHTML = html;
+                usrDrop.style.display = 'block';
+                usrDrop.querySelectorAll('.dbs-rep-usr-opt').forEach(el => {
+                    el.addEventListener('click', ev => {
+                        ev.stopPropagation();
+                        const uname = el.getAttribute('data-user');
+                        if (usrHid) usrHid.value = uname;
+                        usrInp.value = uname === 'all' ? '' : uname;
+                        usrDrop.style.display = 'none';
+                    });
+                });
+            }
+            usrInp.addEventListener('focus', () => renderDbUserDrop(usrInp.value));
+            usrInp.addEventListener('input', () => {
+                if (!usrInp.value.trim() && usrHid) usrHid.value = 'all';
+                renderDbUserDrop(usrInp.value);
+            });
+            document.addEventListener('click', ev => {
+                if (!usrDrop.contains(ev.target) && ev.target !== usrInp) usrDrop.style.display = 'none';
+            });
+        }
+        await refreshDbSessionReportUsers();
+    }
+
+    function _getDbSiemReportQuery() {
+        const projId = document.getElementById('db-siem-report-project')?.value || 'all';
+        const srvId = document.getElementById('db-siem-report-server-id')?.value || 'all';
+        const portVal = document.getElementById('db-siem-report-port')?.value || 'all';
+        const tf = document.getElementById('db-siem-report-timeframe')?.value || '7d';
+        const fDate = document.getElementById('db-siem-date-from')?.value || '';
+        const tDate = document.getElementById('db-siem-date-to')?.value || '';
+        const sevs = Array.from(document.querySelectorAll('.db-siem-sev-cb:checked')).map(c => c.value);
+        const qs = new URLSearchParams({
+            project_id: projId,
+            server_id: srvId,
+            port: portVal,
+            timeframe: tf,
+            severities: sevs.length ? sevs.join(',') : 'all',
+        });
+        if (fDate) qs.set('from_date', fDate);
+        if (tDate) qs.set('to_date', tDate);
+        return { qs, tf, fDate, tDate };
+    }
+
+    async function generateDbSiemReport(e, isPreview = false) {
+        e.preventDefault();
+        const { qs, tf, fDate, tDate } = _getDbSiemReportQuery();
+        if (tf === 'custom' && (!fDate || !tDate)) {
+            showToast('Please select both Date From and Date To', 'error');
+            return;
+        }
+        const btn = document.getElementById(isPreview ? 'btn-db-siem-prev' : 'btn-db-siem-pdf');
+        const orig = btn.innerText;
+        btn.disabled = true;
+        btn.innerText = isPreview ? 'Loading...' : 'Generating...';
+        try {
+            const data = await apiFetch(`/api/reports/db-siem/data?${qs.toString()}`);
+            if (!data || !data.ok) throw new Error('Failed to load DB SIEM Report');
+            const sum = data.summary || {};
+            const instRows = (data.instances || []).map(i => `
+                <tr style="border-bottom:1px solid #e2e8f0;">
+                    <td style="padding:6px;"><b>${escapeHtml(i.hostname)}</b><br><span style="font-size:10px;color:#64748b;">${escapeHtml(i.server_ip || '')}</span></td>
+                    <td style="padding:6px;font-family:monospace;">${escapeHtml((i.db_engine || 'pg').toUpperCase())} ${escapeHtml(i.version || '')}<br>Port ${escapeHtml(i.port || '--')}</td>
+                    <td style="padding:6px;font-size:10.5px;">conn=${escapeHtml(i.log_connections || 'off')}, disc=${escapeHtml(i.log_disconnections || 'off')}, stmt=${escapeHtml(i.log_statement || 'none')}</td>
+                    <td style="padding:6px;">${escapeHtml((i.hba_risks || []).join(', ') || 'Clean')}</td>
+                    <td style="padding:6px;font-weight:bold;color:${i.needs_audit_config ? '#d97706' : '#059669'};">${i.needs_audit_config ? 'Needs Config' : 'Audit Ready'}</td>
+                </tr>`).join('') || '<tr><td colspan="5" style="padding:12px;text-align:center;color:#64748b;">No running DB clusters in selected scope.</td></tr>';
+            const alertRows = (data.alerts || []).slice(0, 150).map(a => `
+                <tr style="border-bottom:1px solid #e2e8f0;">
+                    <td style="padding:6px;font-weight:bold;">${escapeHtml((a.severity || '').toUpperCase())}</td>
+                    <td style="padding:6px;">${escapeHtml(a.hostname || '')}${a.db_port ? ':' + escapeHtml(a.db_port) : ''}</td>
+                    <td style="padding:6px;"><b>${escapeHtml(a.title || a.alert_type || '')}</b><br><span style="font-size:10.5px;color:#475569;">${escapeHtml((a.description || '').slice(0, 180))}</span></td>
+                    <td style="padding:6px;font-size:10.5px;">${escapeHtml(a.last_seen || a.created_at || '')}</td>
+                </tr>`).join('') || '<tr><td colspan="4" style="padding:12px;text-align:center;color:#64748b;">No DB SIEM alerts recorded in selected timeframe.</td></tr>';
+
+            const html = `<div class="pdf-container">
+                <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:18px;">
+                    <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">DB Clusters</div><div style="font-size:18px; font-weight:bold;">${sum.cluster_count || 0}</div></div>
+                    <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">Needs Config</div><div style="font-size:18px; font-weight:bold; color:#d97706;">${sum.needs_audit_config || 0}</div></div>
+                    <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">Open DB Alerts</div><div style="font-size:18px; font-weight:bold; color:#dc2626;">${sum.open_alerts || 0}</div></div>
+                    <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">DB Sessions</div><div style="font-size:18px; font-weight:bold; color:#0284c7;">${sum.sessions_count || 0}</div></div>
+                </div>
+                <div class="pdf-card" style="margin-bottom:16px;">
+                    <h3 style="font-size:13px; margin:0 0 8px 0;">Running Database Clusters &amp; Read-Only Audit Posture</h3>
+                    <table style="width:100%; border-collapse:collapse; font-size:11px;">
+                        <thead><tr style="border-bottom:1px solid #cbd5e1; background:#f8fafc; text-align:left;"><th style="padding:6px;">Server</th><th style="padding:6px;">Cluster</th><th style="padding:6px;">Logging Config</th><th style="padding:6px;">pg_hba Risks</th><th style="padding:6px;">Posture</th></tr></thead>
+                        <tbody>${instRows}</tbody>
+                    </table>
+                </div>
+                <div class="pdf-card">
+                    <h3 style="font-size:13px; margin:0 0 8px 0;">DB SIEM Alerts &amp; Incidents</h3>
+                    <table style="width:100%; border-collapse:collapse; font-size:11px;">
+                        <thead><tr style="border-bottom:1px solid #cbd5e1; background:#f8fafc; text-align:left;"><th style="padding:6px;">Severity</th><th style="padding:6px;">Host:Port</th><th style="padding:6px;">Alert</th><th style="padding:6px;">Last Seen</th></tr></thead>
+                        <tbody>${alertRows}</tbody>
+                    </table>
+                </div>
+            </div>`;
+            const srvLbl = data.server ? `${data.server.hostname} (${data.server.ip})` : 'All Scoped Servers';
+            const portLbl = data.port_filter ? `Port ${data.port_filter}` : 'All Running DBs';
+            renderPDF(`Database SIEM Security Report (${escapeHtml(data.timeframe_label || '')})`, `Server: ${escapeHtml(srvLbl)} | DB Scope: ${escapeHtml(portLbl)}`, `Generated: ${new Date().toISOString()}`, html, isPreview);
+        } catch (err) {
+            showToast(err.message || 'DB SIEM report failed', 'error');
+        } finally {
+            btn.disabled = false;
+            btn.innerText = orig;
+        }
+    }
+
+    function exportDbSiemReportCSV(e) {
+        e.preventDefault();
+        const { qs, tf, fDate, tDate } = _getDbSiemReportQuery();
+        if (tf === 'custom' && (!fDate || !tDate)) {
+            showToast('Please select both Date From and Date To', 'error');
+            return;
+        }
+        window.location.href = `/api/reports/db-siem/export-csv?${qs.toString()}`;
+    }
+
+    function _getDbSessionReportQuery() {
+        const projId = document.getElementById('db-sess-report-project')?.value || 'all';
+        const srvId = document.getElementById('db-sess-report-server-id')?.value || 'all';
+        const uRaw = (document.getElementById('db-sess-report-user-search')?.value || '').trim();
+        const uHid = document.getElementById('db-sess-report-user-val')?.value || 'all';
+        const dbUser = uRaw ? (uHid !== 'all' ? uHid : uRaw) : 'all';
+        const portVal = document.getElementById('db-sess-report-port')?.value || 'all';
+        const tf = document.getElementById('db-sess-report-timeframe')?.value || '7d';
+        const fDate = document.getElementById('db-sess-date-from')?.value || '';
+        const tDate = document.getElementById('db-sess-date-to')?.value || '';
+        const incAuto = document.getElementById('db-sess-include-auto')?.checked !== false;
+        const qs = new URLSearchParams({
+            project_id: projId,
+            server_id: srvId,
+            db_user: dbUser,
+            port: portVal,
+            timeframe: tf,
+            include_automated: incAuto ? 'true' : 'false',
+        });
+        if (fDate) qs.set('from_date', fDate);
+        if (tDate) qs.set('to_date', tDate);
+        return { qs, tf, fDate, tDate };
+    }
+
+    async function generateDbSessionReport(e, isPreview = false) {
+        e.preventDefault();
+        const { qs, tf, fDate, tDate } = _getDbSessionReportQuery();
+        if (tf === 'custom' && (!fDate || !tDate)) {
+            showToast('Please select both Date From and Date To', 'error');
+            return;
+        }
+        const btn = document.getElementById(isPreview ? 'btn-db-sess-prev' : 'btn-db-sess-pdf');
+        const orig = btn.innerText;
+        btn.disabled = true;
+        btn.innerText = isPreview ? 'Loading...' : 'Generating...';
+        try {
+            const data = await apiFetch(`/api/reports/db-sessions/data?${qs.toString()}`);
+            if (!data || !data.ok) throw new Error('Failed to load DB Session Audit report');
+            const rows = (data.sessions || []).map(s => `
+                <tr style="border-bottom:1px solid #e2e8f0;">
+                    <td style="padding:6px;"><b>${escapeHtml(s.db_user || 'unknown')}</b>${s.is_automated ? ' <span style="font-size:9px;color:#7c3aed;">(auto)</span>' : ''}</td>
+                    <td style="padding:6px;font-family:monospace;">${escapeHtml(s.hostname || '')}${s.port ? ':' + escapeHtml(s.port) : ''}</td>
+                    <td style="padding:6px;font-family:monospace;">${escapeHtml(s.db_name || '--')}</td>
+                    <td style="padding:6px;font-family:monospace;">${escapeHtml(s.client_ip || 'local')}</td>
+                    <td style="padding:6px;">${s.login_time ? escapeHtml(new Date(s.login_time).toLocaleString()) : '--'}</td>
+                    <td style="padding:6px;">${s.logout_time ? escapeHtml(new Date(s.logout_time).toLocaleString()) : 'Active'}</td>
+                    <td style="padding:6px;font-family:monospace;">${escapeHtml(s.duration_human || 'Active')}</td>
+                </tr>`).join('') || '<tr><td colspan="7" style="padding:12px;text-align:center;color:#64748b;">No Group C DB sessions matched your scope and filters.</td></tr>';
+
+            const uncfg = data.unconfigured_clusters || [];
+            const uncfgBanner = uncfg.length > 0
+                ? `<div style="padding:10px 14px;background:#fffbeb;border:1px solid #fde68a;border-radius:6px;font-size:11.5px;color:#92400e;margin-bottom:14px;">Notice: ${uncfg.length} running DB cluster(s) (e.g. ${escapeHtml(uncfg[0].hostname)}:${escapeHtml(uncfg[0].port)}) have log_connections or log_disconnections disabled.</div>`
+                : '';
+            const html = `<div class="pdf-container">
+                ${uncfgBanner}
+                <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-bottom:18px;">
+                    <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">Matched Sessions</div><div style="font-size:18px; font-weight:bold;">${data.total || 0}</div></div>
+                    <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">Primary / Interactive</div><div style="font-size:18px; font-weight:bold; color:#059669;">${data.primary_count || 0}</div></div>
+                    <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">Automated / Pool</div><div style="font-size:18px; font-weight:bold; color:#7c3aed;">${data.automated_count || 0}</div></div>
+                </div>
+                <div class="pdf-card">
+                    <h3 style="font-size:13px; margin:0 0 8px 0;">Group C DB Session History</h3>
+                    <table style="width:100%; border-collapse:collapse; font-size:11px;">
+                        <thead><tr style="border-bottom:1px solid #cbd5e1; background:#f8fafc; text-align:left;"><th style="padding:6px;">DB User</th><th style="padding:6px;">Host:Port</th><th style="padding:6px;">Database</th><th style="padding:6px;">Client IP</th><th style="padding:6px;">Login</th><th style="padding:6px;">Logout</th><th style="padding:6px;">Duration</th></tr></thead>
+                        <tbody>${rows}</tbody>
+                    </table>
+                </div>
+            </div>`;
+            renderPDF(`DB Session Audit Report (${escapeHtml(data.timeframe_label || '')})`, `Server: ${escapeHtml(String(data.server_id || 'All'))} | DB User: ${escapeHtml(String(data.user_filter || 'All'))}`, `Generated: ${new Date().toISOString()}`, html, isPreview);
+        } catch (err) {
+            showToast(err.message || 'DB Session report failed', 'error');
+        } finally {
+            btn.disabled = false;
+            btn.innerText = orig;
+        }
+    }
+
+    function exportDbSessionReportCSV(e) {
+        e.preventDefault();
+        const { qs, tf, fDate, tDate } = _getDbSessionReportQuery();
+        if (tf === 'custom' && (!fDate || !tDate)) {
+            showToast('Please select both Date From and Date To', 'error');
+            return;
+        }
+        window.location.href = `/api/reports/db-sessions/export-csv?${qs.toString()}`;
     }
 </script>
 

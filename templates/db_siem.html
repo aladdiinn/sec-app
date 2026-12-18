@@ -1,0 +1,1060 @@
+{% extends "base.html" %}
+{% set active = 'db-siem' %}
+{% block title %}Database SIEM — BSMART SOC{% endblock %}
+{% block page_title %}DATABASE SIEM COMMAND{% endblock %}
+{% block page_sub %}Universal read-only DB posture, Group C session audit &amp; DB alerts across the fleet{% endblock %}
+
+{% block topbar_actions %}
+<div style="display:flex; align-items:center; gap:8px;">
+    <button type="button" id="dbs-auto-btn" class="btn btn-glass" onclick="dbsToggleAutoRefresh()" style="font-size:11px; padding:5px 11px; color:var(--green); border-color:rgba(16,185,129,0.4);">
+        ● Auto: 30s
+    </button>
+    <button type="button" class="btn btn-glass" onclick="dbsRefreshAll()" style="font-size:11px; padding:5px 11px;">
+        ↻ Refresh
+    </button>
+    <a href="/reports#db-siem-reports" class="btn btn-primary" style="font-size:11px; padding:5px 12px; text-decoration:none;">
+        📄 DB Reports
+    </a>
+</div>
+{% endblock %}
+
+{% block extra_css %}
+<style>
+.dbs-kpi-bar { display:grid; grid-template-columns:repeat(5, 1fr); gap:14px; margin-bottom:20px; }
+@media (max-width: 1100px) { .dbs-kpi-bar { grid-template-columns:repeat(2, 1fr); } }
+.dbs-kpi-card { background:var(--bg2); border:1px solid var(--border); border-radius:8px; padding:14px 16px; transition:border-color 0.2s; }
+.dbs-kpi-card.clickable { cursor:pointer; }
+.dbs-kpi-card.clickable:hover { border-color:var(--cyan); }
+.dbs-kpi-val { font-size:25px; font-weight:800; line-height:1.1; margin-bottom:4px; font-family:var(--font-sans); }
+.dbs-kpi-lbl { font-size:10px; font-weight:700; color:var(--text2); text-transform:uppercase; letter-spacing:0.5px; }
+.dbs-kpi-sub { font-size:10.5px; color:var(--text3); margin-top:4px; }
+
+.tab-btn { padding:10px 16px; font-size:12px; font-weight:600; cursor:pointer; border:none; background:transparent; color:var(--text2); border-bottom:2px solid transparent; transition:all 0.2s; display:inline-flex; align-items:center; gap:7px; }
+.tab-btn.active { color:var(--cyan); border-bottom-color:var(--cyan); }
+.tab-count { background:rgba(255,255,255,0.08); color:var(--text2); font-size:10px; padding:1px 6px; border-radius:10px; font-family:monospace; }
+.tab-btn.active .tab-count { background:rgba(0,212,255,0.18); color:var(--cyan); }
+
+.filter-pill { padding:4px 10px; font-size:11px; font-weight:600; border-radius:20px; cursor:pointer; border:1px solid var(--border); background:var(--bg3); color:var(--text2); transition:all 0.15s; user-select:none; }
+.filter-pill:hover, .filter-pill.active { background:rgba(0,212,255,0.15); border-color:var(--cyan); color:var(--cyan); }
+
+.dbs-input { background:var(--bg3); border:1px solid var(--border); border-radius:6px; padding:7px 10px; font-size:12px; color:var(--text); box-sizing:border-box; outline:none; }
+.dbs-input:focus { border-color:var(--cyan); }
+.dbs-suggest-box { display:none; position:absolute; top:calc(100% + 4px); left:0; right:0; background:#0f172a; border:1px solid rgba(168,85,247,0.45); border-radius:6px; max-height:240px; overflow-y:auto; z-index:999; box-shadow:0 12px 28px rgba(0,0,0,0.8); }
+.dbs-suggest-item { padding:7px 10px; font-size:11.5px; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:8px; border-bottom:1px solid rgba(255,255,255,0.05); }
+.dbs-suggest-item:hover { background:rgba(168,85,247,0.16); }
+
+.dbs-table { width:100%; border-collapse:collapse; font-size:12px; }
+.dbs-table th { background:var(--bg3); padding:10px 12px; text-align:left; font-size:10.5px; font-weight:700; color:var(--text2); text-transform:uppercase; letter-spacing:0.5px; border-bottom:1px solid var(--border); white-space:nowrap; }
+.dbs-table td { padding:9px 12px; border-bottom:1px solid var(--border); vertical-align:middle; }
+.dbs-table tr:hover { background:rgba(255,255,255,0.025); }
+
+.dbs-chip { display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:14px; font-size:11px; background:rgba(168,85,247,0.1); border:1px solid rgba(168,85,247,0.28); color:#e2e8f0; cursor:pointer; font-family:monospace; }
+.dbs-chip:hover { border-color:#c084fc; background:rgba(168,85,247,0.22); }
+.dbs-chip.active { border-color:var(--cyan); background:rgba(0,212,255,0.16); color:var(--cyan); }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="page fade-in">
+    <!-- Fleet KPI Bar -->
+    <div class="dbs-kpi-bar">
+        <div class="dbs-kpi-card clickable" onclick="dbsSwitchTab('inventory')">
+            <div class="dbs-kpi-val" id="dbs-kpi-clusters" style="color:var(--cyan)">--</div>
+            <div class="dbs-kpi-lbl">Running DB Clusters</div>
+            <div class="dbs-kpi-sub" id="dbs-kpi-hosts">-- DB hosts in scope</div>
+        </div>
+        <div class="dbs-kpi-card clickable" onclick="dbsSwitchTab('inventory'); dbsSetPostureFilter('needs_audit');">
+            <div class="dbs-kpi-val" id="dbs-kpi-needs-cfg" style="color:var(--amber)">--</div>
+            <div class="dbs-kpi-lbl">Needs Audit Config</div>
+            <div class="dbs-kpi-sub">Missing login/DDL flags</div>
+        </div>
+        <div class="dbs-kpi-card clickable" onclick="dbsSwitchTab('inventory'); dbsSetPostureFilter('hba_risk');">
+            <div class="dbs-kpi-val" id="dbs-kpi-hba" style="color:#f87171">--</div>
+            <div class="dbs-kpi-lbl">pg_hba / Trust Risks</div>
+            <div class="dbs-kpi-sub">Click to inspect offending rules</div>
+        </div>
+        <div class="dbs-kpi-card clickable" onclick="dbsSwitchTab('alerts')">
+            <div class="dbs-kpi-val" id="dbs-kpi-alerts" style="color:#c084fc">--</div>
+            <div class="dbs-kpi-lbl">Open DB Alerts</div>
+            <div class="dbs-kpi-sub" id="dbs-kpi-alerts-sub">-- critical · -- high</div>
+        </div>
+        <div class="dbs-kpi-card clickable" onclick="dbsSwitchTab('sessions')">
+            <div class="dbs-kpi-val" id="dbs-kpi-sessions" style="color:var(--green)">--</div>
+            <div class="dbs-kpi-lbl">DB Sessions (24h)</div>
+            <div class="dbs-kpi-sub" id="dbs-kpi-active-sess">-- active right now</div>
+        </div>
+    </div>
+
+    <!-- Main Panel -->
+    <div class="card" style="background:var(--bg2); border:1px solid var(--border); border-radius:8px; padding:0; overflow:visible;">
+        <!-- Tabs Strip -->
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; border-bottom:1px solid var(--border); padding:0 16px; background:var(--bg); border-radius:8px 8px 0 0;">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button type="button" class="tab-btn active" id="dbs-tab-btn-sessions" onclick="dbsSwitchTab('sessions')">
+                    DB Session Audit (Group C) <span class="tab-count" id="dbs-badge-sessions">0</span>
+                </button>
+                <button type="button" class="tab-btn" id="dbs-tab-btn-inventory" onclick="dbsSwitchTab('inventory')">
+                    DB Inventory &amp; Posture <span class="tab-count" id="dbs-badge-clusters">0</span>
+                </button>
+                <button type="button" class="tab-btn" id="dbs-tab-btn-alerts" onclick="dbsSwitchTab('alerts')">
+                    DB Alerts &amp; Incidents <span class="tab-count" id="dbs-badge-alerts">0</span>
+                </button>
+            </div>
+            <div id="dbs-sync-label" style="font-size:11px; color:var(--text3); font-family:monospace; padding:8px 0;">
+                Initializing...
+            </div>
+        </div>
+
+        <!-- Global Scope Toolbar: Project + Server Autocomplete -->
+        <div style="padding:14px 18px; border-bottom:1px solid var(--border); background:var(--bg2); display:flex; flex-wrap:wrap; gap:12px; align-items:center;">
+            <div style="min-width:190px; flex:0.8;">
+                <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Project Scope</label>
+                <select id="dbs-project-select" class="dbs-input" style="width:100%; cursor:pointer;" onchange="dbsOnProjectChange()">
+                    <option value="all">All Assigned Projects</option>
+                </select>
+            </div>
+
+            <div style="position:relative; flex:1.5; min-width:250px;">
+                <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">DB Server Asset (Click for suggestions)</label>
+                <div style="position:relative; display:flex; align-items:center;">
+                    <input type="text" id="dbs-server-input" class="dbs-input" autocomplete="off"
+                        placeholder="All DB Servers — type hostname, IP, or port..."
+                        style="width:100%; padding-right:28px;"
+                        onfocus="dbsShowServerSuggestions(this.value)"
+                        oninput="dbsShowServerSuggestions(this.value)"
+                        onkeydown="if(event.key==='Escape') document.getElementById('dbs-server-dropdown').style.display='none';">
+                    <button type="button" id="dbs-server-clear" onclick="dbsClearServerScope()" title="Clear server filter"
+                        style="display:none; position:absolute; right:8px; background:none; border:none; color:var(--text3); cursor:pointer; font-size:15px;">&times;</button>
+                </div>
+                <div id="dbs-server-dropdown" class="dbs-suggest-box"></div>
+            </div>
+
+            <div style="flex:1; min-width:200px; text-align:right; align-self:flex-end;">
+                <span style="font-size:11px; color:var(--text3);">Scope: <strong id="dbs-scope-badge" style="color:var(--cyan)">All DB Servers</strong></span>
+            </div>
+        </div>
+
+        <!-- TAB 1: GROUP C DB SESSION AUDIT -->
+        <div id="dbs-panel-sessions" style="padding:16px 18px;">
+            <!-- Filter Bar -->
+            <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; margin-bottom:12px;">
+                <!-- DB User Search + Autocomplete -->
+                <div style="position:relative; flex:1.2; min-width:210px;">
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">DB User (Suggestions)</label>
+                    <div style="position:relative; display:flex; align-items:center;">
+                        <input type="text" id="dbs-user-input" class="dbs-input" autocomplete="off"
+                            placeholder="All DB Users (e.g. postgres, mdm_deployment)..."
+                            style="width:100%; padding-right:26px;"
+                            onfocus="dbsShowUserSuggestions(this.value)"
+                            oninput="dbsShowUserSuggestions(this.value)"
+                            onkeydown="if(event.key==='Enter'){event.preventDefault(); dbsApplySessionFilters();}">
+                        <button type="button" id="dbs-user-clear" onclick="dbsSelectUser('')"
+                            style="display:none; position:absolute; right:7px; background:none; border:none; color:var(--text3); cursor:pointer; font-size:14px;">&times;</button>
+                    </div>
+                    <div id="dbs-user-dropdown" class="dbs-suggest-box"></div>
+                </div>
+
+                <!-- Client IP Search + Autocomplete -->
+                <div style="position:relative; flex:0.9; min-width:170px;">
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Client IP / Socket</label>
+                    <input type="text" id="dbs-ip-input" class="dbs-input" autocomplete="off"
+                        placeholder="All IPs (e.g. local, 10.0.0.27)"
+                        style="width:100%;"
+                        onfocus="dbsShowIpSuggestions(this.value)"
+                        oninput="dbsShowIpSuggestions(this.value)"
+                        onkeydown="if(event.key==='Enter'){event.preventDefault(); dbsApplySessionFilters();}">
+                    <div id="dbs-ip-dropdown" class="dbs-suggest-box"></div>
+                </div>
+
+                <!-- Port -->
+                <div style="min-width:110px;">
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">DB Port</label>
+                    <select id="dbs-sess-port" class="dbs-input" onchange="dbsLoadSessions()">
+                        <option value="">All Ports</option>
+                    </select>
+                </div>
+
+                <!-- Status -->
+                <div style="min-width:110px;">
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Status</label>
+                    <select id="dbs-sess-status" class="dbs-input" onchange="dbsLoadSessions()">
+                        <option value="all">All</option>
+                        <option value="active">ACTIVE</option>
+                        <option value="closed">CLOSED</option>
+                    </select>
+                </div>
+
+                <!-- Timeframe -->
+                <div style="min-width:130px;">
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Timeframe</label>
+                    <select id="dbs-sess-tf" class="dbs-input" onchange="dbsLoadSessions()">
+                        <option value="1h">Last 1 Hour</option>
+                        <option value="3h">Last 3 Hours</option>
+                        <option value="8h">Last 8 Hours</option>
+                        <option value="24h" selected>Last 24 Hours</option>
+                        <option value="3d">Last 3 Days</option>
+                        <option value="7d">Last 7 Days</option>
+                        <option value="30d">Last 30 Days</option>
+                        <option value="all">All Time</option>
+                    </select>
+                </div>
+
+                <!-- Keyword -->
+                <div style="flex:1; min-width:170px;">
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Keyword (DB / PID / Host)</label>
+                    <input type="text" id="dbs-sess-q" class="dbs-input" style="width:100%;" placeholder="Search db name, method..."
+                        onkeydown="if(event.key==='Enter'){event.preventDefault(); dbsLoadSessions();}">
+                </div>
+
+                <div style="display:flex; gap:6px;">
+                    <button type="button" class="btn btn-primary" onclick="dbsApplySessionFilters()" style="padding:7px 14px; font-size:11.5px;">Apply</button>
+                    <button type="button" class="btn btn-glass" onclick="dbsExportSessionsCsv()" style="padding:7px 12px; font-size:11.5px; color:var(--cyan); border-color:rgba(6,182,212,0.4);">Export CSV</button>
+                </div>
+            </div>
+
+            <!-- Interactive Top Observed Users & IPs Chips -->
+            <div id="dbs-sess-insights" style="display:none; margin-bottom:10px; padding:8px 12px; background:rgba(15,23,42,0.45); border:1px solid rgba(255,255,255,0.06); border-radius:6px; font-size:11px;">
+                <div id="dbs-top-users-row" style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;"></div>
+                <div id="dbs-top-ips-row" style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:6px;"></div>
+            </div>
+
+            <!-- Unconfigured Ports Warning Banner -->
+            <div id="dbs-unconfigured-banner" style="display:none; margin-bottom:10px; padding:10px 12px; background:rgba(245,158,11,0.09); border:1px solid rgba(245,158,11,0.35); border-radius:6px; font-size:11.5px; color:#fcd34d;"></div>
+
+            <!-- Focus Mode Toggle Banner -->
+            <div id="dbs-sess-focus-bar" style="display:none; margin-bottom:10px; padding:8px 12px; background:rgba(168,85,247,0.09); border:1px solid rgba(168,85,247,0.28); border-radius:6px; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:11.5px;">
+                <span id="dbs-sess-focus-desc" style="color:var(--text2);"></span>
+                <button type="button" id="dbs-sess-focus-btn" onclick="dbsToggleAutomatedSessions()" style="background:rgba(168,85,247,0.24); color:#e9d5ff; border:1px solid rgba(168,85,247,0.48); border-radius:4px; padding:4px 10px; font-size:11px; font-weight:700; cursor:pointer;"></button>
+            </div>
+
+            <!-- Sessions Table -->
+            <div style="overflow-x:auto; border:1px solid var(--border); border-radius:6px;">
+                <table class="dbs-table">
+                    <thead>
+                        <tr>
+                            <th>Server Asset</th>
+                            <th>Engine : Port</th>
+                            <th>DB User</th>
+                            <th>Database</th>
+                            <th>Client IP</th>
+                            <th>Login Time</th>
+                            <th>Logout Time</th>
+                            <th>Duration</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody id="dbs-sessions-tbody">
+                        <tr><td colspan="9" style="text-align:center; padding:28px; color:var(--text3);">Loading DB sessions...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- TAB 2: DB INVENTORY & AUDIT POSTURE -->
+        <div id="dbs-panel-inventory" style="display:none; padding:16px 18px;">
+            <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; margin-bottom:14px;">
+                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                    <span style="font-size:11px; color:var(--text3);">Posture:</span>
+                    <span class="filter-pill active" id="dbs-pos-all" onclick="dbsSetPostureFilter('all', this)">ALL</span>
+                    <span class="filter-pill" id="dbs-pos-needs_audit" onclick="dbsSetPostureFilter('needs_audit', this)">NEEDS AUDIT CONFIG</span>
+                    <span class="filter-pill" id="dbs-pos-ready" onclick="dbsSetPostureFilter('ready', this)">AUDIT READY</span>
+                    <span class="filter-pill" id="dbs-pos-hba_risk" onclick="dbsSetPostureFilter('hba_risk', this)">HBA RISKS</span>
+                </div>
+                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                    <select id="dbs-inv-engine" class="dbs-input" onchange="dbsLoadOverview()" style="min-width:130px;">
+                        <option value="all">All Engines</option>
+                    </select>
+                    <input type="text" id="dbs-inv-q" class="dbs-input" style="min-width:210px;" placeholder="Filter data dir, log path, version, port..." oninput="dbsDebouncedInvSearch()">
+                </div>
+            </div>
+            <div id="dbs-inventory-list">
+                <div style="text-align:center; padding:28px; color:var(--text3);">Loading DB inventory...</div>
+            </div>
+        </div>
+
+        <!-- TAB 3: DB ALERTS & INCIDENTS -->
+        <div id="dbs-panel-alerts" style="display:none; padding:16px 18px;">
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:flex-end; margin-bottom:12px;">
+                <div>
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Status</label>
+                    <select id="dbs-al-status" class="dbs-input" onchange="dbsLoadAlerts()">
+                        <option value="open" selected>Open</option>
+                        <option value="closed">Closed</option>
+                        <option value="all">All</option>
+                    </select>
+                </div>
+                <div>
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Read</label>
+                    <select id="dbs-al-read" class="dbs-input" onchange="dbsLoadAlerts()">
+                        <option value="all" selected>All</option>
+                        <option value="unread">Unread</option>
+                        <option value="read">Read</option>
+                    </select>
+                </div>
+                <div>
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Severity</label>
+                    <select id="dbs-al-sev" class="dbs-input" onchange="dbsLoadAlerts()">
+                        <option value="">All Severities</option>
+                        <option value="critical">CRITICAL</option>
+                        <option value="high">HIGH</option>
+                        <option value="warning">WARNING</option>
+                        <option value="info">INFO</option>
+                    </select>
+                </div>
+                <div>
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Port</label>
+                    <select id="dbs-al-port" class="dbs-input" onchange="dbsLoadAlerts()">
+                        <option value="">All Ports</option>
+                    </select>
+                </div>
+                <div>
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Rule Type</label>
+                    <select id="dbs-al-rule" class="dbs-input" onchange="dbsLoadAlerts()" style="max-width:190px;">
+                        <option value="">All Rules</option>
+                    </select>
+                </div>
+                <div>
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Timeframe</label>
+                    <select id="dbs-al-tf" class="dbs-input" onchange="dbsLoadAlerts()">
+                        <option value="24h">Last 24 Hours</option>
+                        <option value="7d">Last 7 Days</option>
+                        <option value="30d">Last 30 Days</option>
+                        <option value="all" selected>All Time</option>
+                    </select>
+                </div>
+                <div style="flex:1; min-width:190px;">
+                    <label style="display:block; font-size:10px; color:var(--text3); text-transform:uppercase; font-weight:700; margin-bottom:4px;">Search Alert / IP / DB User</label>
+                    <input type="text" id="dbs-al-q" class="dbs-input" style="width:100%;" placeholder="Search title, DB user, IP, rule..."
+                        onkeydown="if(event.key==='Enter'){event.preventDefault(); dbsLoadAlerts();}">
+                </div>
+                <button type="button" class="btn btn-primary" onclick="dbsLoadAlerts()" style="padding:7px 14px; font-size:11.5px;">Search</button>
+            </div>
+
+            <!-- Bulk Actions Bar -->
+            <div id="dbs-al-bulk" style="display:none; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; padding:8px 12px; background:rgba(15,23,42,0.5); border:1px solid var(--border); border-radius:6px; font-size:11.5px;">
+                <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; color:var(--text2);">
+                    <input type="checkbox" id="dbs-al-select-all" onclick="dbsToggleSelectAllAlerts(this.checked)" style="accent-color:var(--cyan);"> Select All
+                </label>
+                <span id="dbs-al-sel-count" style="font-family:monospace; color:var(--cyan); font-weight:700;">0 selected</span>
+                <button type="button" class="btn btn-glass dbs-bulk-btn" onclick="dbsBulkAlertAction('close')" style="padding:3px 9px; font-size:11px; color:var(--green);" disabled>✓ Close</button>
+                <button type="button" class="btn btn-glass dbs-bulk-btn" onclick="dbsBulkAlertAction('false_positive')" style="padding:3px 9px; font-size:11px;" disabled>False Positive</button>
+                <button type="button" class="btn btn-glass dbs-bulk-btn" onclick="dbsBulkAlertAction('true_positive')" style="padding:3px 9px; font-size:11px; color:#f87171;" disabled>True Positive</button>
+                <button type="button" class="btn btn-glass dbs-bulk-btn" onclick="dbsBulkAlertAction('reopen')" style="padding:3px 9px; font-size:11px; color:var(--cyan);" disabled>Reopen</button>
+                <span id="dbs-al-summary" style="margin-left:auto; color:var(--text3); font-size:11px;"></span>
+            </div>
+
+            <div id="dbs-alerts-list">
+                <div style="text-align:center; padding:28px; color:var(--text3);">Select tab or wait for DB alerts...</div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function() {
+    const state = {
+        activeTab: 'sessions',
+        projectId: 'all',
+        serverId: 'all',
+        serverLabel: '',
+        postureFilter: 'all',
+        showAutomated: false,
+        serversList: [],
+        distinctUsers: [],
+        distinctIps: [],
+        alertsItems: [],
+        selectedAlertIds: new Set(),
+        autoRefresh: true,
+        autoTimer: null,
+        invTimer: null,
+    };
+
+    function esc(v) {
+        if (typeof spEscapeHtmlDb === 'function') return spEscapeHtmlDb(v);
+        return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function escJs(v) {
+        return String(v ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    }
+
+    window.dbsSwitchTab = function(tabName) {
+        state.activeTab = tabName;
+        ['sessions', 'inventory', 'alerts'].forEach(t => {
+            const p = document.getElementById(`dbs-panel-${t}`);
+            const b = document.getElementById(`dbs-tab-btn-${t}`);
+            if (p) p.style.display = (t === tabName) ? 'block' : 'none';
+            if (b) b.classList.toggle('active', t === tabName);
+        });
+        if (tabName === 'sessions') dbsLoadSessions();
+        else if (tabName === 'inventory') dbsLoadOverview(true);
+        else if (tabName === 'alerts') dbsLoadAlerts();
+    };
+
+    window.dbsToggleAutoRefresh = function() {
+        state.autoRefresh = !state.autoRefresh;
+        const btn = document.getElementById('dbs-auto-btn');
+        if (btn) {
+            btn.textContent = state.autoRefresh ? '● Auto: 30s' : '○ Auto: Paused';
+            btn.style.color = state.autoRefresh ? 'var(--green)' : 'var(--text3)';
+        }
+    };
+
+    function syncScopeBadge() {
+        const b = document.getElementById('dbs-scope-badge');
+        if (!b) return;
+        if (state.serverId && state.serverId !== 'all') {
+            b.textContent = state.serverLabel || `Server #${state.serverId}`;
+        } else if (state.projectId && state.projectId !== 'all') {
+            const sel = document.getElementById('dbs-project-select');
+            b.textContent = (sel && sel.selectedOptions[0]) ? `Project: ${sel.selectedOptions[0].textContent}` : `Project #${state.projectId}`;
+        } else {
+            b.textContent = 'All Scoped DB Servers';
+        }
+    }
+
+    window.dbsOnProjectChange = function() {
+        state.projectId = document.getElementById('dbs-project-select')?.value || 'all';
+        state.serverId = 'all';
+        state.serverLabel = '';
+        const inp = document.getElementById('dbs-server-input');
+        const clr = document.getElementById('dbs-server-clear');
+        if (inp) inp.value = '';
+        if (clr) clr.style.display = 'none';
+        syncScopeBadge();
+        dbsRefreshAll();
+    };
+
+    window.dbsShowServerSuggestions = function(query) {
+        const dd = document.getElementById('dbs-server-dropdown');
+        if (!dd) return;
+        const q = String(query || '').trim().toLowerCase();
+        const matches = (state.serversList || []).filter(s => {
+            if (!q) return true;
+            const ports = (s.clusters || []).map(c => c.port).join(' ');
+            const hay = `${s.hostname} ${s.ip} ${s.project_name} ${ports}`.toLowerCase();
+            return hay.includes(q);
+        }).slice(0, 25);
+
+        let html = `<div class="dbs-suggest-item" onclick="dbsSelectServer('all', '')" style="color:var(--cyan); font-weight:700;">
+            <span>All DB Servers in Scope</span>
+            <span style="font-size:10px; color:var(--text3);">${(state.serversList || []).length} hosts</span>
+        </div>`;
+        html += matches.map(s => {
+            const ports = (s.clusters || []).map(c => `:${c.port}`).join(', ');
+            const lbl = `${s.hostname} (${s.ip || 'no IP'})`;
+            return `<div class="dbs-suggest-item" onclick="dbsSelectServer('${s.id}', '${escJs(lbl)}')">
+                <div>
+                    <div style="font-weight:700; color:#e2e8f0;">${esc(s.hostname)} <span style="font-weight:400; color:var(--text3); font-family:monospace; font-size:10.5px;">${esc(s.ip || '')}</span></div>
+                    <div style="font-size:10px; color:var(--text3);">${esc(s.project_name || 'Unassigned')}${ports ? ' · Ports ' + esc(ports) : ''}</div>
+                </div>
+                <span style="font-size:10px; color:#c084fc; font-family:monospace;">${s.db_count || 0} DB</span>
+            </div>`;
+        }).join('');
+        dd.innerHTML = html;
+        dd.style.display = 'block';
+    };
+
+    window.dbsSelectServer = function(sid, label) {
+        document.getElementById('dbs-server-dropdown').style.display = 'none';
+        state.serverId = String(sid || 'all');
+        state.serverLabel = label || '';
+        const inp = document.getElementById('dbs-server-input');
+        const clr = document.getElementById('dbs-server-clear');
+        if (inp) inp.value = label || '';
+        if (clr) clr.style.display = (state.serverId !== 'all') ? 'block' : 'none';
+        syncScopeBadge();
+        dbsRefreshAll();
+    };
+
+    window.dbsClearServerScope = function() {
+        dbsSelectServer('all', '');
+    };
+
+    window.dbsShowUserSuggestions = function(query) {
+        const dd = document.getElementById('dbs-user-dropdown');
+        if (!dd) return;
+        const q = String(query || '').trim().toLowerCase();
+        const users = (state.distinctUsers || []).filter(u => !q || String(u.db_user || '').toLowerCase().includes(q)).slice(0, 20);
+        let html = `<div class="dbs-suggest-item" onclick="dbsSelectUser('')" style="color:var(--cyan); font-weight:700;">
+            <span>All DB Users</span>
+            <span style="font-size:10px; color:var(--text3);">${(state.distinctUsers || []).length} distinct</span>
+        </div>`;
+        html += users.map(u => `<div class="dbs-suggest-item" onclick="dbsSelectUser('${escJs(u.db_user)}')">
+            <span style="font-family:monospace; font-weight:600; color:#e2e8f0;">${esc(u.db_user)}</span>
+            <span style="display:inline-flex; gap:6px; align-items:center; font-size:10.5px; color:var(--text3);">
+                ${u.is_automated ? '<span style="color:#c084fc; border:1px solid rgba(192,132,252,0.4); border-radius:3px; padding:0 4px; font-size:9px;">auto</span>' : ''}
+                <span>${u.session_count}</span>
+            </span>
+        </div>`).join('');
+        dd.innerHTML = html;
+        dd.style.display = 'block';
+    };
+
+    window.dbsSelectUser = function(uname) {
+        document.getElementById('dbs-user-dropdown').style.display = 'none';
+        const inp = document.getElementById('dbs-user-input');
+        const clr = document.getElementById('dbs-user-clear');
+        if (inp) inp.value = uname || '';
+        if (clr) clr.style.display = uname ? 'block' : 'none';
+        dbsLoadSessions();
+    };
+
+    window.dbsShowIpSuggestions = function(query) {
+        const dd = document.getElementById('dbs-ip-dropdown');
+        if (!dd) return;
+        const q = String(query || '').trim().toLowerCase();
+        const ips = (state.distinctIps || []).filter(i => !q || String(i.client_ip || '').toLowerCase().includes(q)).slice(0, 15);
+        if (ips.length === 0) { dd.style.display = 'none'; return; }
+        let html = `<div class="dbs-suggest-item" onclick="dbsSelectIp('')" style="color:var(--cyan); font-weight:700;"><span>All Client IPs</span></div>`;
+        html += ips.map(i => `<div class="dbs-suggest-item" onclick="dbsSelectIp('${escJs(i.client_ip)}')">
+            <span style="font-family:monospace; color:#e2e8f0;">${esc(i.client_ip)}</span>
+            <span style="font-size:10.5px; color:var(--text3);">${i.session_count}</span>
+        </div>`).join('');
+        dd.innerHTML = html;
+        dd.style.display = 'block';
+    };
+
+    window.dbsSelectIp = function(ipVal) {
+        document.getElementById('dbs-ip-dropdown').style.display = 'none';
+        const inp = document.getElementById('dbs-ip-input');
+        if (inp) inp.value = ipVal || '';
+        dbsLoadSessions();
+    };
+
+    window.dbsApplySessionFilters = function() {
+        dbsLoadSessions();
+    };
+
+    window.dbsToggleAutomatedSessions = function() {
+        state.showAutomated = !state.showAutomated;
+        dbsLoadSessions();
+    };
+
+    window.dbsCopyText = async function(text, label) {
+        try {
+            await navigator.clipboard.writeText(text);
+            if (typeof showToast === 'function') showToast(`Copied ${label || 'command'}`, 'success');
+        } catch (e) {
+            if (typeof showToast === 'function') showToast('Copy failed — please copy manually', 'error');
+        }
+    };
+
+    function populateProjectSelect(projects) {
+        const sel = document.getElementById('dbs-project-select');
+        if (!sel || !Array.isArray(projects)) return;
+        const cur = state.projectId;
+        sel.innerHTML = `<option value="all">All Assigned Projects</option>` + projects.map(p =>
+            `<option value="${esc(p.id)}">${esc(p.name)}</option>`
+        ).join('');
+        if (cur && Array.from(sel.options).some(o => o.value === String(cur))) {
+            sel.value = String(cur);
+        }
+    }
+
+    window.dbsSetPostureFilter = function(val, pillEl) {
+        state.postureFilter = val || 'all';
+        document.querySelectorAll('[id^="dbs-pos-"]').forEach(el => el.classList.remove('active'));
+        const targetPill = pillEl || document.getElementById(`dbs-pos-${state.postureFilter}`);
+        if (targetPill) targetPill.classList.add('active');
+        dbsLoadOverview(true);
+    };
+
+    window.dbsDebouncedInvSearch = function() {
+        clearTimeout(state.invTimer);
+        state.invTimer = setTimeout(() => dbsLoadOverview(true), 250);
+    };
+
+    window.dbsLoadOverview = async function(renderList = true) {
+        const eng = document.getElementById('dbs-inv-engine')?.value || 'all';
+        const q = (document.getElementById('dbs-inv-q')?.value || '').trim();
+        let url = `/api/db-siem/overview?project_id=${encodeURIComponent(state.projectId)}&server_id=${encodeURIComponent(state.serverId)}&engine=${encodeURIComponent(eng)}&posture=${encodeURIComponent(state.postureFilter)}`;
+        if (q) url += `&q=${encodeURIComponent(q)}`;
+        try {
+            const res = await apiFetch(url);
+            const sum = res.summary || {};
+            document.getElementById('dbs-kpi-clusters').textContent = sum.total_clusters ?? 0;
+            document.getElementById('dbs-kpi-hosts').textContent = `${sum.servers_with_db ?? 0} DB host(s) in scope`;
+            document.getElementById('dbs-kpi-needs-cfg').textContent = sum.needs_audit_config ?? 0;
+            document.getElementById('dbs-kpi-hba').textContent = sum.hba_risk_clusters ?? 0;
+            document.getElementById('dbs-kpi-alerts').textContent = sum.open_alerts ?? 0;
+            document.getElementById('dbs-kpi-alerts-sub').textContent = `${sum.critical_alerts ?? 0} critical · ${sum.high_alerts ?? 0} high`;
+            document.getElementById('dbs-kpi-sessions').textContent = sum.total_sessions_24h ?? 0;
+            document.getElementById('dbs-kpi-active-sess').textContent = `${sum.active_sessions ?? 0} active now`;
+            document.getElementById('dbs-badge-clusters').textContent = sum.total_clusters ?? 0;
+            document.getElementById('dbs-badge-alerts').textContent = sum.open_alerts ?? 0;
+
+            populateProjectSelect(res.projects || []);
+            state.serversList = res.servers || [];
+            if (state.serverId !== 'all' && !state.serverLabel) {
+                const match = state.serversList.find(s => String(s.id) === String(state.serverId));
+                if (match) {
+                    state.serverLabel = `${match.hostname} (${match.ip || ''})`;
+                    const inp = document.getElementById('dbs-server-input');
+                    const clr = document.getElementById('dbs-server-clear');
+                    if (inp) inp.value = state.serverLabel;
+                    if (clr) clr.style.display = 'block';
+                    syncScopeBadge();
+                }
+            }
+
+            const engSel = document.getElementById('dbs-inv-engine');
+            if (engSel && Array.isArray(res.engines)) {
+                const prevEng = engSel.value;
+                engSel.innerHTML = `<option value="all">All Engines</option>` + res.engines.map(e =>
+                    `<option value="${esc(e)}">${esc(e.toUpperCase())}</option>`
+                ).join('');
+                if (prevEng && res.engines.includes(prevEng)) engSel.value = prevEng;
+            }
+
+            document.getElementById('dbs-sync-label').textContent = `Updated ${new Date().toLocaleTimeString()}`;
+            if (renderList) renderInventoryList(res.instances || []);
+        } catch (e) {
+            console.warn('DB SIEM overview failed:', e);
+        }
+    };
+
+    function renderInventoryList(instances) {
+        const container = document.getElementById('dbs-inventory-list');
+        if (!container) return;
+        if (!instances || instances.length === 0) {
+            container.innerHTML = `<div style="text-align:center; padding:30px; color:var(--text3); border:1px dashed rgba(255,255,255,0.1); border-radius:6px;">
+                No running database clusters matched the selected scope &amp; posture filters.
+            </div>`;
+            return;
+        }
+        if (!window._spDbInstancesRegistry) window._spDbInstancesRegistry = {};
+        container.innerHTML = instances.map((inst, idx) => {
+            const cardDomId = `dbs-fleet-inst-${inst.server_id}-${inst.port || idx}`;
+            window._spDbInstancesRegistry[cardDomId] = inst;
+            const ready = !inst.needs_audit_config;
+            const stColor = ready ? 'var(--green)' : '#f59e0b';
+            const stBg = ready ? 'rgba(16,185,129,0.15)' : 'rgba(245,158,11,0.15)';
+            const risks = Array.isArray(inst.hba_risks) ? inst.hba_risks : [];
+            const issues = Array.isArray(inst.readiness_issues) ? inst.readiness_issues : [];
+            const risksHtml = risks.length > 0 ? `<div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+                <span style="font-size:10.5px; color:#f87171; font-weight:700;">pg_hba Posture Risks:</span>
+                ${risks.map(r => `<button type="button" onclick="spToggleHbaRiskPanel(this, '${escJs(cardDomId)}', '${escJs(r)}')" style="background:rgba(239,68,68,0.18); color:#fca5a5; border:1px solid rgba(239,68,68,0.45); font-size:10px; padding:2px 7px; border-radius:4px; font-family:monospace; cursor:pointer;">${esc(r)} ▾</button>`).join('')}
+                <span style="font-size:10px; color:var(--text3);">(click risk for line details)</span>
+            </div>
+            <div id="${cardDomId}-hba-drawer" data-open-risk="" style="display:none; margin-top:8px; background:rgba(239,68,68,0.08); border:1px solid rgba(239,68,68,0.35); border-radius:5px; padding:9px 11px;"></div>` : '';
+
+            const sqlBox = inst.recommended_sql ? `<div style="margin-top:8px; background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.3); border-radius:5px; padding:8px 10px; font-size:11px; color:#fcd34d;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <span><b>Missing Audit Settings:</b> ${issues.map(x => esc(x)).join(' · ') || 'Audit logging incomplete'}</span>
+                    <button type="button" onclick="dbsCopyText('${escJs(inst.recommended_sql)}', 'DBA SQL')" style="background:rgba(245,158,11,0.2); color:#fde68a; border:1px solid rgba(245,158,11,0.45); border-radius:4px; padding:2px 8px; font-size:10px; font-weight:700; cursor:pointer;">Copy SQL</button>
+                </div>
+                <div style="margin-top:5px; font-family:monospace; font-size:10.5px; color:#e2e8f0; background:rgba(0,0,0,0.35); padding:5px 8px; border-radius:4px; overflow-x:auto;">${esc(inst.recommended_sql)}</div>
+            </div>` : '';
+
+            return `<div style="background:rgba(255,255,255,0.025); border:1px solid var(--border); border-left:3px solid ${stColor}; border-radius:6px; padding:12px 14px; margin-bottom:10px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <span style="font-weight:700; color:#e2e8f0; font-size:13px;">${esc(inst.hostname)}</span>
+                        <span style="font-family:monospace; font-size:11px; color:var(--text3);">${esc(inst.server_ip || '')}</span>
+                        <span style="font-size:10px; background:rgba(56,189,248,0.12); color:var(--cyan); padding:1px 6px; border-radius:4px;">${esc(inst.project_name || 'Unassigned')}</span>
+                        <span style="font-family:monospace; font-size:10.5px; color:#c084fc; background:rgba(168,85,247,0.14); padding:2px 6px; border-radius:4px; font-weight:700;">${esc((inst.db_engine || 'postgresql').toUpperCase())} ${esc(inst.version || '')}</span>
+                        <strong style="font-family:monospace; color:var(--text);">PORT ${esc(inst.port || '--')}</strong>
+                        <span style="font-size:10.5px; color:var(--text3);">(PID ${esc(inst.pid || '?')} · ${esc(inst.sessions_24h || 0)} sess/24h)</span>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                        <button type="button" onclick="dbsJumpToSessions(${inst.server_id}, '${escJs(inst.hostname)}', '${inst.port || ''}')" class="btn btn-glass" style="padding:3px 9px; font-size:10.5px;">Sessions →</button>
+                        <button type="button" onclick="dbsJumpToAlerts(${inst.server_id}, '${escJs(inst.hostname)}', '${inst.port || ''}')" class="btn btn-glass" style="padding:3px 9px; font-size:10.5px; color:#d8b4fe; border-color:rgba(168,85,247,0.45);">🚨 Alerts (${inst.open_alerts || 0})</button>
+                        <span style="background:${stBg}; color:${stColor}; border:1px solid ${stColor}55; font-size:10px; font-weight:700; padding:2px 8px; border-radius:4px;">${ready ? 'AUDIT READY' : 'NEEDS AUDIT CONFIG'}</span>
+                    </div>
+                </div>
+                <div style="margin-top:6px; font-family:monospace; font-size:11px; color:var(--text2); display:flex; flex-wrap:wrap; gap:14px;">
+                    <span><b>Data Dir:</b> <span style="color:var(--text);">${esc(inst.data_dir || 'N/A')}</span></span>
+                    <span><b>Active Log:</b> <span style="color:var(--text);">${esc(inst.active_log_file || 'None detected')}</span></span>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; gap:12px; font-size:11px; color:var(--text2); margin-top:5px;">
+                    <span>log_statement: <b style="color:var(--text);">${esc(inst.log_statement || 'none')}</b></span>
+                    <span>log_connections: <b style="color:${inst.log_connections === 'on' ? 'var(--green)' : '#f59e0b'};">${esc(inst.log_connections || 'off')}</b></span>
+                    <span>log_disconnections: <b style="color:${inst.log_disconnections === 'on' ? 'var(--green)' : '#f59e0b'};">${esc(inst.log_disconnections || 'off')}</b></span>
+                    <span>collector: <b>${esc(inst.log_collector || 'off')}</b></span>
+                    <span>ssl: <b>${esc(inst.ssl || 'off')}</b></span>
+                    <span>auth: <b>${esc(inst.password_encryption || 'default')}</b></span>
+                </div>
+                ${risksHtml}
+                ${sqlBox}
+            </div>`;
+        }).join('');
+    }
+
+    window.dbsJumpToAlerts = function(sid, hostname, portVal) {
+        dbsSelectServer(String(sid), hostname);
+        const portSel = document.getElementById('dbs-al-port');
+        if (portSel && portVal) {
+            if (!Array.from(portSel.options).some(o => o.value === String(portVal))) {
+                portSel.insertAdjacentHTML('beforeend', `<option value="${esc(portVal)}">:${esc(portVal)}</option>`);
+            }
+            portSel.value = String(portVal);
+        }
+        dbsSwitchTab('alerts');
+    };
+
+    window.dbsJumpToSessions = function(sid, hostname, portVal) {
+        dbsSelectServer(String(sid), hostname);
+        const portSel = document.getElementById('dbs-sess-port');
+        if (portSel && portVal) {
+            if (!Array.from(portSel.options).some(o => o.value === String(portVal))) {
+                portSel.insertAdjacentHTML('beforeend', `<option value="${esc(portVal)}">:${esc(portVal)}</option>`);
+            }
+            portSel.value = String(portVal);
+        }
+        dbsSwitchTab('sessions');
+    };
+
+    window.dbsLoadSessions = async function() {
+        const dbUser = (document.getElementById('dbs-user-input')?.value || '').trim();
+        const clientIp = (document.getElementById('dbs-ip-input')?.value || '').trim();
+        const port = document.getElementById('dbs-sess-port')?.value || '';
+        const status = document.getElementById('dbs-sess-status')?.value || 'all';
+        const tf = document.getElementById('dbs-sess-tf')?.value || '24h';
+        const q = (document.getElementById('dbs-sess-q')?.value || '').trim();
+
+        const clrBtn = document.getElementById('dbs-user-clear');
+        if (clrBtn) clrBtn.style.display = dbUser ? 'block' : 'none';
+
+        let url = `/api/db-siem/sessions?project_id=${encodeURIComponent(state.projectId)}&server_id=${encodeURIComponent(state.serverId)}&status=${encodeURIComponent(status)}&timeframe=${encodeURIComponent(tf)}&include_automated=${state.showAutomated ? 'true' : 'false'}&limit=150`;
+        if (dbUser) url += `&db_user=${encodeURIComponent(dbUser)}`;
+        if (clientIp) url += `&client_ip=${encodeURIComponent(clientIp)}`;
+        if (port) url += `&port=${encodeURIComponent(port)}`;
+        if (q) url += `&q=${encodeURIComponent(q)}`;
+
+        try {
+            const res = await apiFetch(url);
+            state.distinctUsers = res.distinct_users || [];
+            state.distinctIps = res.distinct_ips || [];
+            const sessions = res.sessions || [];
+            document.getElementById('dbs-badge-sessions').textContent = res.total ?? sessions.length;
+
+            // Populate Port select preserving active choice
+            const portSel = document.getElementById('dbs-sess-port');
+            if (portSel && Array.isArray(res.available_ports)) {
+                const curP = portSel.value;
+                portSel.innerHTML = `<option value="">All Ports</option>` + res.available_ports.map(p =>
+                    `<option value="${esc(p)}">:${esc(p)}</option>`
+                ).join('');
+                if (curP && Array.from(portSel.options).some(o => o.value === curP)) portSel.value = curP;
+            }
+
+            // Render Top User & IP interactive chips
+            const insBox = document.getElementById('dbs-sess-insights');
+            const usersRow = document.getElementById('dbs-top-users-row');
+            const ipsRow = document.getElementById('dbs-top-ips-row');
+            if (insBox && usersRow && ipsRow) {
+                if (state.distinctUsers.length > 0 || state.distinctIps.length > 0) {
+                    insBox.style.display = 'block';
+                    usersRow.innerHTML = `<span style="color:var(--text3); font-weight:700; text-transform:uppercase; font-size:10px;">Top DB Users:</span>` +
+                        `<span class="dbs-chip ${!dbUser ? 'active' : ''}" onclick="dbsSelectUser('')">All</span>` +
+                        state.distinctUsers.slice(0, 8).map(u => {
+                            const isAct = dbUser && u.db_user.toLowerCase() === dbUser.toLowerCase();
+                            return `<span class="dbs-chip ${isAct ? 'active' : ''}" onclick="dbsSelectUser('${escJs(u.db_user)}')">
+                                ${esc(u.db_user)} <span style="color:var(--text3);">(${u.session_count})</span>
+                            </span>`;
+                        }).join('');
+                    ipsRow.innerHTML = state.distinctIps.length > 0
+                        ? `<span style="color:var(--text3); font-weight:700; text-transform:uppercase; font-size:10px;">Top Client IPs:</span>` +
+                          `<span class="dbs-chip ${!clientIp ? 'active' : ''}" onclick="dbsSelectIp('')">All</span>` +
+                          state.distinctIps.slice(0, 6).map(i => {
+                              const isAct = clientIp && i.client_ip.toLowerCase() === clientIp.toLowerCase();
+                              return `<span class="dbs-chip ${isAct ? 'active' : ''}" onclick="dbsSelectIp('${escJs(i.client_ip)}')">
+                                  ${esc(i.client_ip)} <span style="color:var(--text3);">(${i.session_count})</span>
+                              </span>`;
+                          }).join('')
+                        : '';
+                } else {
+                    insBox.style.display = 'none';
+                }
+            }
+
+            // Unconfigured Clusters Alert Banner (e.g. port 6413 missing log_connections)
+            const uncfg = res.unconfigured_clusters || [];
+            const uncfgEl = document.getElementById('dbs-unconfigured-banner');
+            if (uncfgEl) {
+                if (uncfg.length > 0) {
+                    const sample = uncfg[0];
+                    const portsStr = uncfg.slice(0, 4).map(c => `${c.hostname}:${c.port}`).join(', ');
+                    uncfgEl.style.display = 'block';
+                    uncfgEl.innerHTML = `<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <span>⚠ <b>${uncfg.length} running DB cluster(s) lack full Group C audit logging</b> (<code>${esc(portsStr)}</code> — <code>log_connections=${esc(sample.log_connections)}</code>, <code>log_disconnections=${esc(sample.log_disconnections)}</code>). Sessions on those ports won't appear until DBAs enable them.</span>
+                        ${sample.recommended_sql ? `<button type="button" onclick="dbsCopyText('${escJs(sample.recommended_sql)}', 'DBA SQL')" style="background:rgba(245,158,11,0.2); color:#fde68a; border:1px solid rgba(245,158,11,0.45); border-radius:4px; padding:3px 9px; font-size:10.5px; font-weight:700; cursor:pointer;">Copy DBA SQL</button>` : ''}
+                    </div>`;
+                } else {
+                    uncfgEl.style.display = 'none';
+                }
+            }
+
+            // Focus bar when automated service/monitoring connections exist and no single user filter overrides it
+            const focusBar = document.getElementById('dbs-sess-focus-bar');
+            const focusDesc = document.getElementById('dbs-sess-focus-desc');
+            const focusBtn = document.getElementById('dbs-sess-focus-btn');
+            const autoCnt = Number(res.automated_count || 0);
+            const primCnt = Number(res.primary_count || 0);
+            const autoLabels = (res.automated_users || []).join(', ');
+            if (focusBar && focusDesc && focusBtn) {
+                if (!dbUser && autoCnt > 0) {
+                    focusBar.style.display = 'flex';
+                    focusDesc.innerHTML = state.showAutomated
+                        ? `Showing all <b>${res.total_unfiltered || sessions.length}</b> sessions (including <b>${autoCnt}</b> automated &lt;2m pool/monitoring sessions: <b>${esc(autoLabels)}</b>)`
+                        : `Focus view: showing <b>${primCnt}</b> DBA/interactive/non-pool sessions (<b>${autoCnt}</b> automated <b>${esc(autoLabels)}</b> sessions collapsed)`;
+                    focusBtn.textContent = state.showAutomated ? `Hide Automated (${autoCnt})` : `Show Automated (${autoCnt}: ${autoLabels})`;
+                } else {
+                    focusBar.style.display = 'none';
+                }
+            }
+
+            const tbody = document.getElementById('dbs-sessions-tbody');
+            if (!tbody) return;
+            if (sessions.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; padding:28px; color:var(--text3);">No Group C DB sessions matched your filters (${esc(res.timeframe_label || '')}).${!state.showAutomated && autoCnt > 0 ? ' Click <b>Show Automated</b> above to reveal service pool traffic.' : ''}</td></tr>`;
+                return;
+            }
+            tbody.innerHTML = sessions.map(s => {
+                const st = String(s.status || 'active').toUpperCase();
+                const stBg = st === 'ACTIVE' ? 'rgba(16,185,129,0.16)' : 'rgba(148,163,184,0.16)';
+                const stFg = st === 'ACTIVE' ? '#34d399' : '#94a3b8';
+                const loginStr = s.login_time ? new Date(s.login_time).toLocaleString() : '--';
+                const logoutStr = s.logout_time ? new Date(s.logout_time).toLocaleString() : (st === 'ACTIVE' ? 'Active' : '--');
+                const durStr = s.duration_human || (s.duration_seconds !== null && s.duration_seconds !== undefined ? `${s.duration_seconds}s` : 'Active');
+                const autoBadge = s.is_automated ? `<span style="margin-left:5px; font-size:9px; color:#c084fc; border:1px solid rgba(192,132,252,0.35); border-radius:3px; padding:0 4px;">auto</span>` : '';
+                return `<tr>
+                    <td>
+                        <div style="font-weight:600; color:var(--text);">${esc(s.hostname || 'server-' + s.server_id)}</div>
+                        <div style="font-size:10px; color:var(--text3); font-family:monospace;">${esc(s.server_ip || '')}${s.project_name ? ' · ' + esc(s.project_name) : ''}</div>
+                    </td>
+                    <td style="font-family:monospace; color:#c084fc;">${esc((s.db_engine || 'pg').toUpperCase())}${s.port ? ':' + esc(s.port) : ''}</td>
+                    <td><span style="font-weight:600; color:#e2e8f0; font-family:monospace;">${esc(s.db_user || 'unknown')}</span>${autoBadge}</td>
+                    <td style="color:var(--cyan); font-family:monospace;">${esc(s.db_name || '--')}</td>
+                    <td style="font-family:monospace; color:var(--text2);">${esc(s.client_ip || 'local')}</td>
+                    <td style="font-size:11px; color:var(--text2);">${esc(loginStr)}</td>
+                    <td style="font-size:11px; color:${st === 'ACTIVE' ? '#34d399' : 'var(--text2)'};">${esc(logoutStr)}</td>
+                    <td style="font-family:monospace; font-size:11px;">${esc(durStr)}</td>
+                    <td><span style="background:${stBg}; color:${stFg}; font-size:9.5px; font-weight:700; padding:2px 6px; border-radius:4px;">${st}</span></td>
+                </tr>`;
+            }).join('');
+        } catch (e) {
+            console.warn('DB sessions load error:', e);
+        }
+    };
+
+    window.dbsExportSessionsCsv = function() {
+        const dbUser = (document.getElementById('dbs-user-input')?.value || '').trim();
+        const clientIp = (document.getElementById('dbs-ip-input')?.value || '').trim();
+        const port = document.getElementById('dbs-sess-port')?.value || '';
+        const status = document.getElementById('dbs-sess-status')?.value || 'all';
+        const tf = document.getElementById('dbs-sess-tf')?.value || '24h';
+        const q = (document.getElementById('dbs-sess-q')?.value || '').trim();
+        let url = `/api/db-siem/sessions/export-csv?project_id=${encodeURIComponent(state.projectId)}&server_id=${encodeURIComponent(state.serverId)}&status=${encodeURIComponent(status)}&timeframe=${encodeURIComponent(tf)}&include_automated=${state.showAutomated ? 'true' : 'false'}`;
+        if (dbUser) url += `&db_user=${encodeURIComponent(dbUser)}`;
+        if (clientIp) url += `&client_ip=${encodeURIComponent(clientIp)}`;
+        if (port) url += `&port=${encodeURIComponent(port)}`;
+        if (q) url += `&q=${encodeURIComponent(q)}`;
+        window.location.href = url;
+    };
+
+    window.dbsLoadAlerts = async function() {
+        const status = document.getElementById('dbs-al-status')?.value || 'open';
+        const read = document.getElementById('dbs-al-read')?.value || 'all';
+        const sev = document.getElementById('dbs-al-sev')?.value || '';
+        const port = document.getElementById('dbs-al-port')?.value || '';
+        const rule = document.getElementById('dbs-al-rule')?.value || '';
+        const tf = document.getElementById('dbs-al-tf')?.value || 'all';
+        const q = (document.getElementById('dbs-al-q')?.value || '').trim();
+        let url = `/api/db-siem/alerts?project_id=${encodeURIComponent(state.projectId)}&server_id=${encodeURIComponent(state.serverId)}&status=${encodeURIComponent(status)}&read=${encodeURIComponent(read)}&timeframe=${encodeURIComponent(tf)}&limit=100`;
+        if (sev) url += `&severity=${encodeURIComponent(sev)}`;
+        if (port) url += `&port=${encodeURIComponent(port)}`;
+        if (rule) url += `&alert_type=${encodeURIComponent(rule)}`;
+        if (q) url += `&q=${encodeURIComponent(q)}`;
+
+        try {
+            const res = await apiFetch(url);
+            const items = Array.isArray(res.items) ? res.items : [];
+            state.alertsItems = items;
+            document.getElementById('dbs-badge-alerts').textContent = res.open_count ?? items.length;
+
+            const portSel = document.getElementById('dbs-al-port');
+            if (portSel && Array.isArray(res.available_ports)) {
+                const curP = portSel.value;
+                portSel.innerHTML = `<option value="">All Ports</option>` + res.available_ports.map(p => `<option value="${esc(p)}">:${esc(p)}</option>`).join('');
+                if (curP && Array.from(portSel.options).some(o => o.value === curP)) portSel.value = curP;
+            }
+            const ruleSel = document.getElementById('dbs-al-rule');
+            if (ruleSel && Array.isArray(res.available_rules)) {
+                const curR = ruleSel.value;
+                ruleSel.innerHTML = `<option value="">All Rules</option>` + res.available_rules.map(r => `<option value="${esc(r)}">${esc(r)}</option>`).join('');
+                if (curR && Array.from(ruleSel.options).some(o => o.value === curR)) ruleSel.value = curR;
+            }
+
+            const bulkBar = document.getElementById('dbs-al-bulk');
+            const summary = document.getElementById('dbs-al-summary');
+            if (bulkBar) bulkBar.style.display = items.length > 0 ? 'flex' : 'none';
+            if (summary) summary.textContent = `Showing ${items.length} of ${res.total ?? items.length} · Open: ${res.open_count ?? 0} · Unread: ${res.unread_count ?? 0}`;
+
+            const listEl = document.getElementById('dbs-alerts-list');
+            if (!listEl) return;
+            if (items.length === 0) {
+                listEl.innerHTML = `<div style="text-align:center; padding:28px; color:var(--text3); border:1px dashed rgba(255,255,255,0.1); border-radius:6px;">✅ No DB SIEM alerts match the current filters.</div>`;
+                syncAlertSelectionUI();
+                return;
+            }
+            listEl.innerHTML = items.map(inc => {
+                const sevL = String(inc.severity || 'warning').toLowerCase();
+                const sevCol = sevL === 'critical' ? '#ef4444' : (sevL === 'high' ? '#f97316' : (sevL === 'warning' || sevL === 'medium' ? '#eab308' : '#38bdf8'));
+                const stL = String(inc.status || 'open').toLowerCase();
+                const isClosed = stL === 'closed' || stL === 'resolved' || inc.is_resolved;
+                const canTriage = inc.row_kind !== 'alert';
+                const evHtml = (typeof spRenderDbEvidenceBoxHtml === 'function') ? spRenderDbEvidenceBoxHtml(inc, inc.evidence_data || {}) : '';
+                return `<div style="background:rgba(255,255,255,0.025); border:1px solid var(--border); border-left:3px solid ${sevCol}; border-radius:6px; padding:12px 14px; margin-bottom:10px;">
+                    <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap;">
+                        <div style="display:flex; gap:8px; align-items:flex-start; flex:1; min-width:240px;">
+                            ${canTriage ? `<input type="checkbox" class="dbs-al-cb" data-id="${inc.id}" ${state.selectedAlertIds.has(Number(inc.id)) ? 'checked' : ''} onchange="dbsToggleAlertSelect(${inc.id}, this.checked)" style="margin-top:4px; accent-color:var(--cyan); cursor:pointer;">` : ''}
+                            <div>
+                                <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-bottom:4px;">
+                                    <span style="background:${sevCol}22; color:${sevCol}; border:1px solid ${sevCol}55; font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:4px; text-transform:uppercase;">${esc(sevL)}</span>
+                                    <span style="font-size:11px; font-weight:700; color:var(--cyan);">${esc(inc.hostname || 'server-' + inc.server_id)}</span>
+                                    ${inc.db_port ? `<span style="font-family:monospace; font-size:10.5px; color:#c084fc;">PORT ${esc(inc.db_port)}</span>` : ''}
+                                    <span style="font-family:monospace; font-size:10px; color:var(--text3);">${esc(inc.alert_type || 'DB_SIEM')}</span>
+                                    <span style="font-size:10px; color:${isClosed ? '#94a3b8' : '#34d399'}; font-weight:700;">${isClosed ? 'CLOSED' : 'OPEN'}</span>
+                                    <span style="font-size:10px; color:var(--text3);">${esc(inc.last_seen_ago || inc.created_at_ago || '')}${inc.occurrences > 1 ? ` · ${inc.occurrences} hits` : ''}</span>
+                                </div>
+                                <div style="font-size:13.5px; font-weight:700; color:var(--text);">${esc(inc.title || inc.alert_type || 'DB Security Alert')}</div>
+                                <div style="font-size:12px; color:var(--text2); margin-top:3px; line-height:1.45;">${esc(inc.description || inc.message || '')}</div>
+                            </div>
+                        </div>
+                        ${canTriage ? `<div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            ${!isClosed
+                                ? `<button type="button" class="btn btn-glass" onclick="dbsSingleAlertAction(${inc.id}, 'close')" style="font-size:10.5px; padding:3px 9px; color:var(--green); border-color:var(--green);">✓ Close</button>
+                                   <button type="button" class="btn btn-glass" onclick="dbsSingleAlertAction(${inc.id}, 'false_positive')" style="font-size:10.5px; padding:3px 9px;">False Positive</button>
+                                   <button type="button" class="btn btn-glass" onclick="dbsSingleAlertAction(${inc.id}, 'true_positive')" style="font-size:10.5px; padding:3px 9px; color:#f87171; border-color:#f87171;">True Positive</button>`
+                                : `<button type="button" class="btn btn-glass" onclick="dbsSingleAlertAction(${inc.id}, 'reopen')" style="font-size:10.5px; padding:3px 9px; color:var(--cyan);">Reopen</button>`}
+                        </div>` : ''}
+                    </div>
+                    ${evHtml}
+                </div>`;
+            }).join('');
+            syncAlertSelectionUI();
+        } catch (e) {
+            console.warn('DB alerts load error:', e);
+        }
+    };
+
+    function syncAlertSelectionUI() {
+        const validIds = new Set((state.alertsItems || []).filter(x => x.row_kind !== 'alert').map(x => Number(x.id)));
+        const sel = Array.from(state.selectedAlertIds).filter(id => validIds.has(id));
+        const cntEl = document.getElementById('dbs-al-sel-count');
+        if (cntEl) cntEl.textContent = `${sel.length} selected`;
+        document.querySelectorAll('.dbs-bulk-btn').forEach(b => { b.disabled = sel.length === 0; });
+    }
+
+    window.dbsToggleAlertSelect = function(id, checked) {
+        if (checked) state.selectedAlertIds.add(Number(id));
+        else state.selectedAlertIds.delete(Number(id));
+        syncAlertSelectionUI();
+    };
+
+    window.dbsToggleSelectAllAlerts = function(checked) {
+        (state.alertsItems || []).forEach(it => {
+            if (it.row_kind !== 'alert') {
+                if (checked) state.selectedAlertIds.add(Number(it.id));
+                else state.selectedAlertIds.delete(Number(it.id));
+            }
+        });
+        document.querySelectorAll('.dbs-al-cb').forEach(cb => { cb.checked = checked; });
+        syncAlertSelectionUI();
+    };
+
+    window.dbsSingleAlertAction = async function(id, action) {
+        let reason = '';
+        if (action === 'false_positive' || action === 'true_positive') {
+            const val = prompt(action === 'false_positive' ? 'Enter False Positive reason:' : 'Enter True Positive investigation note:');
+            if (val === null) return;
+            reason = val;
+        }
+        try {
+            await apiFetch('/api/alerts/bulk-action', {
+                method: 'POST',
+                body: JSON.stringify({ ids: [id], action, reason, note: reason || 'Updated via DB SIEM page' }),
+            });
+            if (typeof showToast === 'function') showToast('DB alert updated', 'success');
+            dbsLoadAlerts();
+            dbsLoadOverview(false);
+        } catch (e) {
+            if (typeof showToast === 'function') showToast('Failed to update alert', 'error');
+        }
+    };
+
+    window.dbsBulkAlertAction = async function(action) {
+        const ids = Array.from(state.selectedAlertIds);
+        if (ids.length === 0) return;
+        let reason = '';
+        if (action === 'false_positive' || action === 'true_positive') {
+            const val = prompt(`Reason for ${ids.length} alert(s):`);
+            if (val === null) return;
+            reason = val;
+        }
+        try {
+            await apiFetch('/api/alerts/bulk-action', {
+                method: 'POST',
+                body: JSON.stringify({ ids, action, reason, note: reason || 'Bulk DB SIEM triage' }),
+            });
+            state.selectedAlertIds.clear();
+            if (typeof showToast === 'function') showToast(`Updated ${ids.length} alert(s)`, 'success');
+            dbsLoadAlerts();
+            dbsLoadOverview(false);
+        } catch (e) {
+            if (typeof showToast === 'function') showToast('Bulk update failed', 'error');
+        }
+    };
+
+    window.dbsRefreshAll = function() {
+        dbsLoadOverview(state.activeTab === 'inventory');
+        if (state.activeTab === 'sessions') dbsLoadSessions();
+        else if (state.activeTab === 'alerts') dbsLoadAlerts();
+    };
+
+    document.addEventListener('click', (ev) => {
+        const pairs = [
+            ['dbs-server-input', 'dbs-server-dropdown'],
+            ['dbs-user-input', 'dbs-user-dropdown'],
+            ['dbs-ip-input', 'dbs-ip-dropdown'],
+        ];
+        pairs.forEach(([inpId, ddId]) => {
+            const dd = document.getElementById(ddId);
+            const inp = document.getElementById(inpId);
+            if (dd && inp && !dd.contains(ev.target) && ev.target !== inp) {
+                dd.style.display = 'none';
+            }
+        });
+    });
+
+    function initDbSiemPage() {
+        const params = new URLSearchParams(window.location.search);
+        const sidParam = params.get('server_id');
+        const tabParam = params.get('tab');
+        if (sidParam) state.serverId = sidParam;
+        syncScopeBadge();
+        dbsLoadOverview(tabParam === 'inventory');
+        if (tabParam === 'inventory' || tabParam === 'alerts') {
+            dbsSwitchTab(tabParam);
+        } else {
+            dbsLoadSessions();
+        }
+        state.autoTimer = setInterval(() => {
+            if (state.autoRefresh && document.visibilityState !== 'hidden') {
+                dbsRefreshAll();
+            }
+        }, 30000);
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initDbSiemPage);
+    } else {
+        initDbSiemPage();
+    }
+})();
+</script>
+{% endblock %}

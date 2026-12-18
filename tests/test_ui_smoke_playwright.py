@@ -681,12 +681,27 @@ class TestPlaywrightUISmoke(unittest.TestCase):
             });
             """
         )
-        for route in ("/dashboard", "/assets", "/apps", "/incidents", "/reports", "/threat-map", "/scanner", "/vulnerabilities"):
+        for route in ("/dashboard", "/assets", "/apps", "/incidents", "/reports", "/threat-map", "/scanner", "/db-siem", "/vulnerabilities"):
             resp = page.goto(f"{self.base_url}{route}", wait_until="domcontentloaded", timeout=10000)
             self.assertEqual(resp.status, 200, f"Unexpected status {resp.status} on {route}")
             page.wait_for_function("() => document.body && document.body.innerText.trim().length > 20", timeout=8000)
             violations = page.evaluate("() => window.__cspViolations || []")
             self.assertEqual(violations, [], f"CSP violations detected on {route}: {violations}")
+            if route == "/db-siem":
+                has_order = page.evaluate("""() => {
+                    const dbNav = document.querySelector('a[data-nav="db-siem"]');
+                    const vNav = document.querySelector('a[data-nav="vulnerabilities"]');
+                    return !!(dbNav && vNav && (dbNav.compareDocumentPosition(vNav) & Node.DOCUMENT_POSITION_FOLLOWING));
+                }""")
+                self.assertTrue(has_order, "DATABASE SIEM must appear immediately before VULNERABILITIES in sidebar")
+            if route == "/reports":
+                has_db_reports = page.evaluate("""() => !!(
+                    document.getElementById('db-siem-report-form') &&
+                    document.getElementById('db-siem-report-port') &&
+                    document.getElementById('db-sess-report-form') &&
+                    document.getElementById('db-sess-report-user-search')
+                )""")
+                self.assertTrue(has_db_reports, "DB SIEM and DB Session report forms missing on /reports")
         self._assert_clean_page(ctx, page, errs, s500, "Phase-1 CSP header enforcement across pages")
 
 

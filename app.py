@@ -2608,6 +2608,15 @@ def vulnerabilities_page(request: Request):
     return render_template(request, "vulnerabilities.html")
 
 
+@app.get("/db-siem", response_class=HTMLResponse)
+def db_siem_page(request: Request):
+    """Dedicated Fleet Database SIEM page (Inventory/Posture, Alerts/Incidents, Group C Session Audit)."""
+    user = get_session_user(request)
+    if not user:
+        return RedirectResponse(url="/login", status_code=302)
+    return render_template(request, "db_siem.html", {"active": "db-siem"})
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # REST API ENDPOINTS (Expected by UI & test_prod.py)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3114,14 +3123,128 @@ async def api_get_server_db_instances(server_id: int):
 
 
 @app.get("/api/servers/{server_id}/db-sessions")
-async def api_get_server_db_sessions(server_id: int, limit: int = 100):
+async def api_get_server_db_sessions(server_id: int, limit: int = 100, db_user: Optional[str] = None):
     """Return Group C database login/disconnection audit sessions isolated from OS User Audit."""
     from fastapi.concurrency import run_in_threadpool
     srv = await run_in_threadpool(db.get_server_by_id, server_id)
     if not srv:
         raise HTTPException(status_code=404, detail="Server not found")
-    sessions = await run_in_threadpool(db.get_db_audit_sessions, server_id, limit)
-    return {"server_id": server_id, "sessions": sessions}
+    sessions = await run_in_threadpool(db.get_db_audit_sessions, server_id, limit, db_user)
+    distinct_users = await run_in_threadpool(db.get_db_audit_distinct_users, server_id, 100)
+    return {
+        "server_id": server_id,
+        "db_user": (db_user or "").strip() or None,
+        "sessions": sessions,
+        "distinct_users": distinct_users,
+    }
+
+
+def _parse_optional_scope_int(val: Optional[str]) -> Optional[int]:
+    """Parse optional scope ID query param ('all' / blank -> None, digits -> int)."""
+    raw = str(val or "").strip().lower()
+    if not raw or raw in ("all", "none", "null"):
+        return None
+    try:
+        return int(raw)
+    except (ValueError, TypeError):
+        return None
+
+
+@app.get("/api/db-siem/overview")
+def api_get_fleet_db_siem_overview(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+    engine: Optional[str] = "all",
+    posture: Optional[str] = "all",
+    q: Optional[str] = None,
+):
+    """Return RBAC-scoped fleet DB SIEM KPIs, running DB clusters, and project/server facets."""
+    _, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    return db.get_fleet_db_siem_overview(
+        allowed_project_ids=allowed_ids,
+        project_id=_parse_optional_scope_int(project_id),
+        server_id=_parse_optional_scope_int(server_id),
+        engine=engine,
+        posture=posture,
+        q=q,
+    )
+
+
+@app.get("/api/db-siem/alerts")
+def api_get_fleet_db_siem_alerts(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+    status: str = "open",
+    read: str = "all",
+    severity: Optional[str] = None,
+    timeframe: Optional[str] = "all",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    q: Optional[str] = None,
+    port: Optional[str] = None,
+    instance_id: Optional[str] = None,
+    alert_type: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+):
+    """Return RBAC-scoped fleet or per-server DB SIEM alerts & incidents."""
+    _, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    return db.get_fleet_db_siem_alerts(
+        allowed_project_ids=allowed_ids,
+        project_id=_parse_optional_scope_int(project_id),
+        server_id=_parse_optional_scope_int(server_id),
+        status=status or "open",
+        read_status=read or "all",
+        severity=severity,
+        timeframe=timeframe or "all",
+        from_date=from_date,
+        to_date=to_date,
+        q=q,
+        port=_parse_optional_scope_int(port),
+        instance_id=instance_id,
+        alert_type=alert_type,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/db-siem/sessions")
+def api_get_fleet_db_siem_sessions(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+    db_user: Optional[str] = None,
+    client_ip: Optional[str] = None,
+    port: Optional[str] = None,
+    status: str = "all",
+    timeframe: str = "24h",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    q: Optional[str] = None,
+    include_automated: bool = True,
+    limit: int = 150,
+    offset: int = 0,
+):
+    """Return RBAC-scoped Group C DB sessions across fleet or selected server with suggestions."""
+    _, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    return db.get_fleet_db_audit_sessions(
+        allowed_project_ids=allowed_ids,
+        project_id=_parse_optional_scope_int(project_id),
+        server_id=_parse_optional_scope_int(server_id),
+        db_user=db_user,
+        client_ip=client_ip,
+        port=_parse_optional_scope_int(port),
+        status=status,
+        timeframe=timeframe or "24h",
+        from_date=from_date,
+        to_date=to_date,
+        q=q,
+        include_automated=include_automated,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @app.get("/api/servers/{server_id}/db-alerts")
@@ -21159,6 +21282,362 @@ def api_export_user_audit_report_csv(
         content=csv_text,
         media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename=user_audit_report_{timeframe or '7d'}.csv"},
+    )
+
+
+def _build_db_sessions_csv(data: dict, project_id: str, server_id: str, db_user: str) -> str:
+    """Serialize Group C DB session report payload into formula-injection-safe CSV."""
+    import io, csv
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["Database Session Audit Report (Group C)"])
+    writer.writerow(["Time Period", sanitize_csv_cell(data.get("timeframe_label", ""))])
+    writer.writerow(["Project Scope", sanitize_csv_cell(project_id or "all")])
+    writer.writerow(["Server Scope", sanitize_csv_cell(server_id or "all")])
+    writer.writerow(["DB User Filter", sanitize_csv_cell(db_user or "all")])
+    writer.writerow(["Matched Sessions", data.get("total", 0)])
+    writer.writerow(["Primary (Non-Automated)", data.get("primary_count", 0)])
+    writer.writerow(["Automated / Pool Sessions", data.get("automated_count", 0)])
+    writer.writerow(["Generated At", datetime.now(timezone.utc).isoformat()])
+    writer.writerow([])
+    writer.writerow([
+        "Server Name", "Server IP", "Project", "Engine", "Port", "DB User",
+        "Database", "Client IP", "Login Timestamp (UTC)", "Logout Timestamp (UTC)",
+        "Duration", "Auth Method", "Status", "Automated Pool",
+    ])
+    for s in data.get("sessions", []):
+        writer.writerow([
+            sanitize_csv_cell(s.get("hostname", "")),
+            sanitize_csv_cell(s.get("server_ip", "")),
+            sanitize_csv_cell(s.get("project_name", "")),
+            sanitize_csv_cell((s.get("db_engine") or "pg").upper()),
+            sanitize_csv_cell(s.get("port") or ""),
+            sanitize_csv_cell(s.get("db_user") or ""),
+            sanitize_csv_cell(s.get("db_name") or ""),
+            sanitize_csv_cell(s.get("client_ip") or "local"),
+            sanitize_csv_cell(s.get("login_time") or ""),
+            sanitize_csv_cell(s.get("logout_time") or "Active"),
+            sanitize_csv_cell(s.get("duration_human") or "Active"),
+            sanitize_csv_cell(s.get("auth_method") or ""),
+            sanitize_csv_cell((s.get("status") or "").upper()),
+            "Yes" if s.get("is_automated") else "No",
+        ])
+    return out.getvalue()
+
+
+def _build_db_siem_report_csv(data: dict) -> str:
+    """Serialize DB SIEM posture, alerts, and user session summary into formula-safe CSV."""
+    import io, csv
+    out = io.StringIO()
+    writer = csv.writer(out)
+    summ = data.get("summary") or {}
+    srv = data.get("server") or {}
+    writer.writerow(["Database SIEM Security & Posture Report"])
+    writer.writerow(["Target Server", sanitize_csv_cell(srv.get("hostname") or "All Scoped Servers")])
+    writer.writerow(["Target Port", sanitize_csv_cell(data.get("port_filter") or "All Running DBs")])
+    writer.writerow(["Time Period", sanitize_csv_cell(data.get("timeframe_label", ""))])
+    writer.writerow(["Clusters Audited", summ.get("cluster_count", 0)])
+    writer.writerow(["Configured Ready", summ.get("configured_clusters", 0)])
+    writer.writerow(["Needs Audit Config", summ.get("needs_audit_config", 0)])
+    writer.writerow(["HBA Risks Found", summ.get("hba_risk_count", 0)])
+    writer.writerow(["Open DB Alerts", summ.get("open_alerts", 0)])
+    writer.writerow(["Critical Alerts", summ.get("critical_count", 0)])
+    writer.writerow(["High Alerts", summ.get("high_count", 0)])
+    writer.writerow(["DB Sessions in Window", summ.get("sessions_count", 0)])
+    writer.writerow([])
+    writer.writerow(["=== Running Database Clusters & Posture ==="])
+    writer.writerow([
+        "Server Name", "Server IP", "Project", "Engine", "Version", "Port",
+        "Audit Ready", "log_connections", "log_disconnections", "log_statement",
+        "SSL", "pg_hba Risks", "Active Log File", "DBA Guidance SQL",
+    ])
+    for inst in data.get("instances", []):
+        writer.writerow([
+            sanitize_csv_cell(inst.get("hostname", "")),
+            sanitize_csv_cell(inst.get("server_ip", "")),
+            sanitize_csv_cell(inst.get("project_name", "")),
+            sanitize_csv_cell((inst.get("db_engine") or "postgresql").upper()),
+            sanitize_csv_cell(inst.get("version") or ""),
+            sanitize_csv_cell(inst.get("port") or ""),
+            "Ready" if not inst.get("needs_audit_config") else "Needs Config",
+            sanitize_csv_cell(inst.get("log_connections") or ""),
+            sanitize_csv_cell(inst.get("log_disconnections") or ""),
+            sanitize_csv_cell(inst.get("log_statement") or ""),
+            sanitize_csv_cell(inst.get("ssl") or ""),
+            sanitize_csv_cell(", ".join(inst.get("hba_risks") or []) or "None"),
+            sanitize_csv_cell(inst.get("active_log_file") or ""),
+            sanitize_csv_cell(inst.get("recommended_sql") or ""),
+        ])
+    writer.writerow([])
+    writer.writerow(["=== DB SIEM Alerts & Incidents ==="])
+    writer.writerow(["ID", "Server", "Port", "Severity", "Status", "Rule Type", "Title", "Occurrences", "Last Seen", "Description"])
+    for a in data.get("alerts", []):
+        writer.writerow([
+            a.get("id", ""),
+            sanitize_csv_cell(a.get("hostname", "")),
+            sanitize_csv_cell(a.get("db_port") or ""),
+            sanitize_csv_cell((a.get("severity") or "").upper()),
+            sanitize_csv_cell((a.get("status") or "").upper()),
+            sanitize_csv_cell(a.get("alert_type") or ""),
+            sanitize_csv_cell(a.get("title") or ""),
+            a.get("occurrences", 1),
+            sanitize_csv_cell(a.get("last_seen") or a.get("created_at") or ""),
+            sanitize_csv_cell((a.get("description") or "")[:400]),
+        ])
+    return out.getvalue()
+
+
+@app.get("/api/db-siem/sessions/export-csv")
+def api_export_fleet_db_sessions_csv(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+    db_user: Optional[str] = None,
+    client_ip: Optional[str] = None,
+    port: Optional[str] = None,
+    status: str = "all",
+    timeframe: str = "24h",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    q: Optional[str] = None,
+    include_automated: bool = True,
+):
+    """Export filtered Group C DB sessions to CSV."""
+    user, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    data = db.get_fleet_db_audit_sessions(
+        allowed_project_ids=allowed_ids,
+        project_id=_parse_optional_scope_int(project_id),
+        server_id=_parse_optional_scope_int(server_id),
+        db_user=db_user,
+        client_ip=client_ip,
+        port=_parse_optional_scope_int(port),
+        status=status,
+        timeframe=timeframe or "24h",
+        from_date=from_date,
+        to_date=to_date,
+        q=q,
+        include_automated=include_automated,
+        limit=1000,
+        offset=0,
+    )
+    csv_text = _build_db_sessions_csv(data, project_id or "all", server_id or "all", db_user or "all")
+    client_ip_addr = request.client.host if request.client else None
+    db.log_audit(
+        user.get("username", "admin"),
+        "DB_SESSIONS_CSV_EXPORT",
+        "report",
+        f"db_sessions:{project_id}:{server_id}",
+        f"Exported DB Sessions CSV (user={db_user or 'all'}, rows={len(data.get('sessions', []))})",
+        ip_address=client_ip_addr,
+    )
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=db_session_audit_{timeframe or '24h'}.csv"},
+    )
+
+
+@app.get("/api/reports/db-siem/data")
+def api_get_db_siem_report_data(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+    port: Optional[str] = "all",
+    instance_id: Optional[str] = None,
+    timeframe: Optional[str] = "7d",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    severities: Optional[str] = "all",
+    status: Optional[str] = "all",
+):
+    """Generate structured DB SIEM Security & Cluster Posture report data for preview & PDF."""
+    user, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    data = db.get_db_siem_report_data(
+        allowed_project_ids=allowed_ids,
+        project_id=_parse_optional_scope_int(project_id),
+        server_id=_parse_optional_scope_int(server_id),
+        port=_parse_optional_scope_int(port),
+        instance_id=instance_id,
+        timeframe=timeframe or "7d",
+        from_date=from_date,
+        to_date=to_date,
+        severities=severities or "all",
+        status=status or "all",
+    )
+    client_ip_addr = request.client.host if request.client else None
+    db.log_audit(
+        user.get("username", "admin"),
+        "DB_SIEM_REPORT_GENERATE",
+        "report",
+        f"db_siem:{server_id}:{port}",
+        f"Generated DB SIEM Report (server={server_id}, port={port}, range={data.get('timeframe_label')})",
+        ip_address=client_ip_addr,
+    )
+    return {"ok": True, **data}
+
+
+@app.get("/api/reports/db-siem/export-csv")
+def api_export_db_siem_report_csv(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+    port: Optional[str] = "all",
+    instance_id: Optional[str] = None,
+    timeframe: Optional[str] = "7d",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    severities: Optional[str] = "all",
+    status: Optional[str] = "all",
+):
+    """Export DB SIEM Security & Cluster Posture report to CSV."""
+    user, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    data = db.get_db_siem_report_data(
+        allowed_project_ids=allowed_ids,
+        project_id=_parse_optional_scope_int(project_id),
+        server_id=_parse_optional_scope_int(server_id),
+        port=_parse_optional_scope_int(port),
+        instance_id=instance_id,
+        timeframe=timeframe or "7d",
+        from_date=from_date,
+        to_date=to_date,
+        severities=severities or "all",
+        status=status or "all",
+    )
+    csv_text = _build_db_siem_report_csv(data)
+    client_ip_addr = request.client.host if request.client else None
+    db.log_audit(
+        user.get("username", "admin"),
+        "DB_SIEM_REPORT_CSV_DOWNLOAD",
+        "report",
+        f"db_siem:{server_id}:{port}",
+        f"Exported DB SIEM Report CSV (server={server_id}, port={port})",
+        ip_address=client_ip_addr,
+    )
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=db_siem_report_{server_id or 'all'}_{port or 'all'}.csv"},
+    )
+
+
+@app.get("/api/reports/db-sessions/users")
+def api_get_db_sessions_report_users(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+    timeframe: Optional[str] = "30d",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+):
+    """Return distinct DB users & cluster logging status for DB Session Audit Report suggestions."""
+    _, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    data = db.get_fleet_db_audit_sessions(
+        allowed_project_ids=allowed_ids,
+        project_id=_parse_optional_scope_int(project_id),
+        server_id=_parse_optional_scope_int(server_id),
+        timeframe=timeframe or "30d",
+        from_date=from_date,
+        to_date=to_date,
+        include_automated=True,
+        limit=1,
+    )
+    return {
+        "ok": True,
+        "users": data.get("distinct_users", []),
+        "available_ports": data.get("available_ports", []),
+        "unconfigured_clusters": data.get("unconfigured_clusters", []),
+    }
+
+
+@app.get("/api/reports/db-sessions/data")
+def api_get_db_sessions_report_data(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+    db_user: Optional[str] = "all",
+    port: Optional[str] = "all",
+    client_ip: Optional[str] = None,
+    timeframe: Optional[str] = "7d",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    include_automated: bool = True,
+):
+    """Generate structured Group C DB Session Audit Report data for preview & PDF."""
+    user, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    data = db.get_fleet_db_audit_sessions(
+        allowed_project_ids=allowed_ids,
+        project_id=_parse_optional_scope_int(project_id),
+        server_id=_parse_optional_scope_int(server_id),
+        db_user=db_user,
+        client_ip=client_ip,
+        port=_parse_optional_scope_int(port),
+        timeframe=timeframe or "7d",
+        from_date=from_date,
+        to_date=to_date,
+        include_automated=include_automated,
+        limit=600,
+    )
+    client_ip_addr = request.client.host if request.client else None
+    db.log_audit(
+        user.get("username", "admin"),
+        "DB_SESSION_REPORT_GENERATE",
+        "report",
+        f"db_sessions:{project_id}:{server_id}",
+        f"Generated DB Session Report (user={db_user or 'all'}, range={data.get('timeframe_label')}, rows={len(data.get('sessions', []))})",
+        ip_address=client_ip_addr,
+    )
+    return {
+        "ok": True,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "project_id": project_id or "all",
+        "server_id": server_id or "all",
+        "user_filter": db_user or "all",
+        **data,
+    }
+
+
+@app.get("/api/reports/db-sessions/export-csv")
+def api_export_db_sessions_report_csv(
+    request: Request,
+    project_id: Optional[str] = "all",
+    server_id: Optional[str] = "all",
+    db_user: Optional[str] = "all",
+    port: Optional[str] = "all",
+    client_ip: Optional[str] = None,
+    timeframe: Optional[str] = "7d",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    include_automated: bool = True,
+):
+    """Export DB Session Audit Report CSV."""
+    user, allowed_ids = _enforce_user_audit_scope(request, project_id=project_id, server_id=server_id)
+    data = db.get_fleet_db_audit_sessions(
+        allowed_project_ids=allowed_ids,
+        project_id=_parse_optional_scope_int(project_id),
+        server_id=_parse_optional_scope_int(server_id),
+        db_user=db_user,
+        client_ip=client_ip,
+        port=_parse_optional_scope_int(port),
+        timeframe=timeframe or "7d",
+        from_date=from_date,
+        to_date=to_date,
+        include_automated=include_automated,
+        limit=1000,
+    )
+    csv_text = _build_db_sessions_csv(data, project_id or "all", server_id or "all", db_user or "all")
+    client_ip_addr = request.client.host if request.client else None
+    db.log_audit(
+        user.get("username", "admin"),
+        "DB_SESSION_REPORT_CSV_DOWNLOAD",
+        "report",
+        f"db_sessions:{project_id}:{server_id}",
+        f"Exported DB Session Report CSV (user={db_user or 'all'}, rows={len(data.get('sessions', []))})",
+        ip_address=client_ip_addr,
+    )
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=db_session_audit_report_{timeframe or '7d'}.csv"},
     )
 
 
