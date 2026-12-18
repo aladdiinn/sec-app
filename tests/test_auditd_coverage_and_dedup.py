@@ -1368,7 +1368,7 @@ exit 0
             "CPUAccounting=yes",
             "CPUQuota=10%",
             "MemoryAccounting=yes",
-            "MemoryHigh=200M",
+            "MemoryHigh=infinity",
             "MemoryMax=256M",
             "MemorySwapMax=0",
             "TasksMax=50",
@@ -1394,8 +1394,9 @@ exit 0
         self.assertIn("systemctl set-property auditd CPUQuota=10% Nice=5", snippet)
         self.assertIn("SP_CAP_EOF", snippet)
         sp_cap_block = snippet.split("SP_CAP_EOF", 2)[1]
+        self.assertIn("MemoryHigh=infinity", sp_cap_block)
         self.assertIn("MemorySwapMax=0", sp_cap_block)
-        self.assertIn("CPUQuota=10% MemoryHigh=200M MemoryMax=256M TasksMax=50", snippet)
+        self.assertIn("CPUQuota=10% MemoryAccounting=yes MemoryHigh=infinity MemoryMax=256M TasksMax=50", snippet)
         self.assertIn('systemctl set-property "$sp_unit" MemorySwapMax=0', snippet)
         self.assertIn("for sp_unit in securepulse securepulse-agent; do", snippet)
 

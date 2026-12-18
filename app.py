@@ -5031,7 +5031,7 @@ IOSchedulingClass=idle
 CPUAccounting=yes
 CPUQuota=10%
 MemoryAccounting=yes
-MemoryHigh=200M
+MemoryHigh=infinity
 MemoryMax=256M
 MemorySwapMax=0
 TasksMax=50
@@ -5042,7 +5042,7 @@ SP_CAP_EOF
         systemctl set-property auditd CPUQuota=10% Nice=5 >/dev/null 2>&1 || true
         for sp_unit in securepulse securepulse-agent; do
             if systemctl is-active --quiet "$sp_unit" >/dev/null 2>&1; then
-                systemctl set-property "$sp_unit" CPUAccounting=yes CPUQuota=10% MemoryHigh=200M MemoryMax=256M TasksMax=50 >/dev/null 2>&1 || true
+                systemctl set-property "$sp_unit" CPUAccounting=yes CPUQuota=10% MemoryAccounting=yes MemoryHigh=infinity MemoryMax=256M TasksMax=50 >/dev/null 2>&1 || true
                 systemctl set-property "$sp_unit" MemorySwapMax=0 >/dev/null 2>&1 || true
                 systemctl set-property "$sp_unit" Nice=10 >/dev/null 2>&1 || true
             fi
@@ -14088,7 +14088,7 @@ IOSchedulingClass=idle
 CPUAccounting=yes
 CPUQuota=10%
 MemoryAccounting=yes
-MemoryHigh=200M
+MemoryHigh=infinity
 MemoryMax=256M
 MemorySwapMax=0
 TasksMax=50
