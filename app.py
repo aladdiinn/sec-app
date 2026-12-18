@@ -12346,6 +12346,7 @@ _db_cfg_cache = {{}}
 _db_checkpoint_state = None
 _db_pending_checkpoint_updates = {{}}
 _db_rate_counters = {{}}
+_db_active_conn_pids = {{}}
 _db_siem_managed_paths = set()
 
 _PG_RECORD_LEVEL_RE = re.compile(
@@ -12383,7 +12384,9 @@ _PG_CRIT_AUTH_EXEC_RE = re.compile(
 _PG_CONNECTION_RE = re.compile(r'^(?:connection authorized:|disconnection:)', re.I)
 _PG_CONN_USER_RE = re.compile(r'\\buser=([^\\s,]+)', re.I)
 _PG_CONN_HOST_RE = re.compile(r'\\bhost=([^\\s,]+)', re.I)
+_PG_CONN_APP_RE = re.compile(r'\\bapplication_name=([^\\s,]+)', re.I)
 _PG_PRIV_CONN_USERS = {{"postgres", "root", "admin", "dba", "rdsadmin", "superuser"}}
+_PG_INTERACTIVE_APPS = {{"psql", "pgadmin", "dbeaver", "datagrip", "navicat"}}
 
 _DB_SCRUB_DOLLAR_QUOTE_RE = re.compile(r'(\\$[A-Za-z_0-9]{{0,24}}\\$).*?\\1', re.S)
 _DB_SCRUB_WITH_PASS_RE = re.compile(
@@ -13077,10 +13080,13 @@ def _is_pg_noise_and_classify(level, block_text):
     if _PG_CONNECTION_RE.match(after_lvl):
         um = _PG_CONN_USER_RE.search(after_lvl)
         hm = _PG_CONN_HOST_RE.search(after_lvl)
+        am = _PG_CONN_APP_RE.search(after_lvl)
         cu = um.group(1).strip().lower() if um else ""
         ch = hm.group(1).strip("[]").lower() if hm else ""
+        ca = am.group(1).strip().lower() if am else ""
         is_remote = bool(ch and ch not in ("local", "localhost", "127.0.0.1", "::1"))
-        conn_prio = 1 if (cu in _PG_PRIV_CONN_USERS or is_remote) else 2
+        is_interactive = any(ca.startswith(pfx) for pfx in _PG_INTERACTIVE_APPS) if ca else False
+        conn_prio = 1 if (cu in _PG_PRIV_CONN_USERS or is_remote or is_interactive) else 2
         return False, "PG_CONNECTION", conn_prio
 
     if dur_m:
@@ -13190,27 +13196,40 @@ def _read_and_parse_pg_chunk(target_path, seek_pos, chunk_cap, inst, inst_id):
         if drop:
             continue
         rl_sub = ""
+        is_tracked_close = False
+        conn_pid = blk.get("pid")
+        conn_key = (inst_id, conn_pid) if conn_pid is not None else None
         if category == "PG_CONNECTION":
             um_rl = _PG_CONN_USER_RE.search(raw_text)
             rl_sub = um_rl.group(1).strip().lower()[:48] if um_rl else ""
-        rl_action, _ = _check_db_rate_limit(inst_id, category, sub_key=rl_sub)
-        if rl_action == "suppress":
-            continue
-        if rl_action == "emit_throttle":
-            rl_tag = f" ({{rl_sub}})" if rl_sub else ""
-            events.append({{
-                "db_engine": "postgresql",
-                "instance_id": inst_id,
-                "port": inst.get("port"),
-                "source": target_path,
-                "timestamp": blk["timestamp"],
-                "pid": blk["pid"],
-                "level": "WARNING",
-                "category": "DB_LOG_THROTTLED",
-                "priority": 1,
-                "excerpt": f"DB_LOG_THROTTLED: >{{DB_KEY_THROTTLE_PER_MIN}}/min {{category}}{{rl_tag}} events suppressed on {{inst_id}}",
-            }})
-            continue
+            raw_low = raw_text.lower()
+            if "disconnection:" in raw_low and conn_key is not None and conn_key in _db_active_conn_pids:
+                _db_active_conn_pids.pop(conn_key, None)
+                is_tracked_close = True
+                priority = min(priority, 1)
+        if not is_tracked_close:
+            rl_action, _ = _check_db_rate_limit(inst_id, category, sub_key=rl_sub)
+            if rl_action == "suppress":
+                continue
+            if rl_action == "emit_throttle":
+                rl_tag = f" ({{rl_sub}})" if rl_sub else ""
+                events.append({{
+                    "db_engine": "postgresql",
+                    "instance_id": inst_id,
+                    "port": inst.get("port"),
+                    "source": target_path,
+                    "timestamp": blk["timestamp"],
+                    "pid": blk["pid"],
+                    "level": "WARNING",
+                    "category": "DB_LOG_THROTTLED",
+                    "priority": 1,
+                    "excerpt": f"DB_LOG_THROTTLED: >{{DB_KEY_THROTTLE_PER_MIN}}/min {{category}}{{rl_tag}} events suppressed on {{inst_id}}",
+                }})
+                continue
+            if category == "PG_CONNECTION" and "connection authorized:" in raw_text.lower() and conn_key is not None:
+                if len(_db_active_conn_pids) >= 512:
+                    _db_active_conn_pids.pop(next(iter(_db_active_conn_pids)), None)
+                _db_active_conn_pids[conn_key] = 1
         scrubbed = _scrub_db_block(raw_text)
         events.append({{
             "db_engine": "postgresql",

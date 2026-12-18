@@ -1146,22 +1146,38 @@ function spSwitchDbSubView(ctxId, viewName) {
         btnAl.style.borderColor = showAlerts ? 'rgba(168,85,247,0.55)' : 'rgba(255,255,255,0.12)';
     }
     if (showAlerts) {
-        const st = (window._spDbContextState && window._spDbContextState[ctxId]) || {};
-        if (st.alertsMountId && st.serverId) {
-            spEnsureDbAlertsMounted(ctxId, st.alertsMountId, st.serverId);
+        if (!window._spDbContextState[ctxId]) window._spDbContextState[ctxId] = {};
+        const st = window._spDbContextState[ctxId];
+        const mountId = st.alertsMountId || (ctxId === 'detail' ? 'detail-db-alerts-panel' : 'i3t-db-alerts-panel');
+        const sid = st.serverId || (typeof activeModalServerId !== 'undefined' ? activeModalServerId : null) || (typeof serverId !== 'undefined' ? serverId : null);
+        if (mountId && sid) {
+            spEnsureDbAlertsMounted(ctxId, mountId, sid);
             spLoadDbAlerts(ctxId);
         }
     }
 }
 
 function spOpenDbAlertsForInstance(ctxId, port, instanceId) {
-    const st = (window._spDbContextState && window._spDbContextState[ctxId]) || {};
-    if (st.alertsMountId && st.serverId) {
-        spEnsureDbAlertsMounted(ctxId, st.alertsMountId, st.serverId);
+    if (!window._spDbContextState[ctxId]) window._spDbContextState[ctxId] = {};
+    const st = window._spDbContextState[ctxId];
+    const mountId = st.alertsMountId || (ctxId === 'detail' ? 'detail-db-alerts-panel' : 'i3t-db-alerts-panel');
+    const sid = st.serverId || (typeof activeModalServerId !== 'undefined' ? activeModalServerId : null) || (typeof serverId !== 'undefined' ? serverId : null);
+    if (mountId && sid) {
+        spEnsureDbAlertsMounted(ctxId, mountId, sid);
     }
     const portSel = document.getElementById(`${ctxId}-db-al-port`);
     if (portSel) {
-        if (port && Array.from(portSel.options).some(o => o.value === String(port))) {
+        if (port) {
+            if (!Array.from(portSel.options || []).some(o => o.value === String(port))) {
+                const opt = document.createElement ? document.createElement('option') : null;
+                if (opt) {
+                    opt.value = String(port);
+                    opt.textContent = `PORT ${port}`;
+                    portSel.appendChild(opt);
+                } else {
+                    portSel.innerHTML += `<option value="${spEscapeHtmlDb(port)}">PORT ${spEscapeHtmlDb(port)}</option>`;
+                }
+            }
             portSel.value = String(port);
         } else {
             portSel.value = '';
@@ -1714,10 +1730,35 @@ function spRenderAssetCardDbStrip(s) {
     </div>`;
 }
 
+const _SP_PRIV_DB_USERS = new Set(['postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser']);
+
+function _spIsRapidLocalPoolRow(r) {
+    if (!r) return false;
+    const st = String(r.status || 'active').toUpperCase();
+    if (st !== 'CLOSED') return false;
+    const u = String(r.db_user || '').trim().toLowerCase();
+    if (_SP_PRIV_DB_USERS.has(u)) return false;
+    const ip = String(r.client_ip || '').trim().toLowerCase();
+    if (ip && !['local', 'localhost', '127.0.0.1', '::1'].includes(ip)) return false;
+    if (String(r.raw_excerpt || '').toLowerCase().includes('application_name=psql')) return false;
+    const dur = r.duration_seconds;
+    return dur === null || dur === undefined || Number(dur) < 45;
+}
+
+function spToggleDbSessionsPoolFilter(containerId, countBadgeId, showAll) {
+    window._spDbSessShowPool = !!showAll;
+    const cache = (window._spDbSessCache || {})[containerId];
+    if (cache) {
+        spRenderDbSessions(containerId, countBadgeId, cache);
+    }
+}
+
 function spRenderDbSessions(containerId, countBadgeId, sessions) {
     const box = document.getElementById(containerId);
     const badge = countBadgeId ? document.getElementById(countBadgeId) : null;
     const list = Array.isArray(sessions) ? sessions : [];
+    if (!window._spDbSessCache) window._spDbSessCache = {};
+    window._spDbSessCache[containerId] = list;
     if (badge) badge.textContent = String(list.length);
     if (!box) return;
 
@@ -1728,11 +1769,48 @@ function spRenderDbSessions(containerId, countBadgeId, sessions) {
         return;
     }
 
-    const rowsHtml = list.slice(0, 60).map((r) => {
+    const poolCounts = {};
+    for (const r of list) {
+        if (_spIsRapidLocalPoolRow(r)) {
+            const u = String(r.db_user || 'unknown');
+            poolCounts[u] = (poolCounts[u] || 0) + 1;
+        }
+    }
+    const isPoolChurnRow = (r) => _spIsRapidLocalPoolRow(r) && (poolCounts[String(r.db_user || 'unknown')] || 0) >= 5;
+    const churnRows = list.filter(isPoolChurnRow);
+    const primaryRows = list.filter(r => !isPoolChurnRow(r));
+    const hasChurn = churnRows.length > 0;
+    const showAll = !!window._spDbSessShowPool || !hasChurn;
+    const visibleList = (showAll ? list : primaryRows).slice(0, 100);
+
+    let filterBar = '';
+    if (hasChurn) {
+        const poolUsers = Object.keys(poolCounts).filter(u => poolCounts[u] >= 5).join(', ');
+        const toggleLabel = showAll
+            ? `Hide Rapid App-Pool (${churnRows.length})`
+            : `Show App-Pool (${churnRows.length}: ${poolUsers})`;
+        const modeDesc = showAll
+            ? `Showing all ${list.length} sessions (incl. ${churnRows.length} rapid &lt;45s local pool connections)`
+            : `Focus view: showing ${primaryRows.length} DBA/remote/interactive/active sessions (${churnRows.length} rapid &lt;45s local <b>${spEscapeHtmlDb(poolUsers)}</b> pool connections collapsed)`;
+        filterBar = `<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:8px; padding:6px 10px; background:rgba(168,85,247,0.08); border:1px solid rgba(168,85,247,0.22); border-radius:6px; font-size:11px; color:var(--text2, #cbd5e1);">
+            <span>${modeDesc}</span>
+            <button type="button" onclick="spToggleDbSessionsPoolFilter('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', ${showAll ? 'false' : 'true'})" style="background:rgba(168,85,247,0.22); color:#e9d5ff; border:1px solid rgba(168,85,247,0.45); border-radius:4px; padding:3px 9px; font-size:10.5px; font-weight:700; cursor:pointer; font-family:inherit;">${spEscapeHtmlDb(toggleLabel)}</button>
+        </div>`;
+    }
+
+    if (visibleList.length === 0) {
+        box.innerHTML = `${filterBar}<div style="text-align:center; padding:16px; color:var(--text2, #94a3b8); font-size:11.5px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.08); border-radius:6px">
+            Only rapid local app-pool connections (&lt;45s) detected in recent log window. Click <b>Show App-Pool</b> above to view all ${list.length} pool sessions, or ensure <code>log_connections = on</code> &amp; <code>log_disconnections = on</code> on your target DB port.
+        </div>`;
+        return;
+    }
+
+    const rowsHtml = visibleList.map((r) => {
         const st = String(r.status || 'active').toUpperCase();
         const stBg = st === 'ACTIVE' ? 'rgba(16,185,129,0.16)' : 'rgba(148,163,184,0.16)';
         const stFg = st === 'ACTIVE' ? '#34d399' : '#94a3b8';
         const loginStr = r.login_time ? new Date(r.login_time).toLocaleString() : '--';
+        const logoutStr = r.logout_time ? new Date(r.logout_time).toLocaleString() : (st === 'ACTIVE' ? 'Active' : '--');
         const durStr = r.duration_human || (r.duration_seconds !== null && r.duration_seconds !== undefined ? `${r.duration_seconds}s` : (st === 'ACTIVE' ? 'Active' : '--'));
         return `<tr style="border-bottom:1px solid rgba(255,255,255,0.05);">
             <td style="padding:6px 8px; font-family:monospace; color:#c084fc">${spEscapeHtmlDb((r.db_engine || 'pg').toUpperCase())}${r.port ? ':' + spEscapeHtmlDb(r.port) : ''}</td>
@@ -1740,12 +1818,13 @@ function spRenderDbSessions(containerId, countBadgeId, sessions) {
             <td style="padding:6px 8px; color:var(--cyan); font-family:monospace">${spEscapeHtmlDb(r.db_name || '--')}</td>
             <td style="padding:6px 8px; font-family:monospace; color:var(--text2)">${spEscapeHtmlDb(r.client_ip || 'local')}</td>
             <td style="padding:6px 8px; font-size:10.5px; color:var(--text2)">${spEscapeHtmlDb(loginStr)}</td>
+            <td style="padding:6px 8px; font-size:10.5px; color:${st === 'ACTIVE' ? '#34d399' : 'var(--text2)'}">${spEscapeHtmlDb(logoutStr)}</td>
             <td style="padding:6px 8px; font-family:monospace; font-size:10.5px">${spEscapeHtmlDb(durStr)}</td>
             <td style="padding:6px 8px"><span style="background:${stBg}; color:${stFg}; font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:4px">${st}</span></td>
         </tr>`;
     }).join('');
 
-    box.innerHTML = `<div style="overflow-x:auto; border:1px solid rgba(255,255,255,0.07); border-radius:6px;">
+    box.innerHTML = `${filterBar}<div style="overflow-x:auto; border:1px solid rgba(255,255,255,0.07); border-radius:6px;">
         <table style="width:100%; border-collapse:collapse; font-size:11.5px; text-align:left;">
             <thead style="background:rgba(168,85,247,0.1); color:#d8b4fe; font-size:10px; text-transform:uppercase;">
                 <tr>
@@ -1754,6 +1833,7 @@ function spRenderDbSessions(containerId, countBadgeId, sessions) {
                     <th style="padding:7px 8px">Database</th>
                     <th style="padding:7px 8px">Client IP</th>
                     <th style="padding:7px 8px">Login Time</th>
+                    <th style="padding:7px 8px">Logout Time</th>
                     <th style="padding:7px 8px">Duration</th>
                     <th style="padding:7px 8px">Status</th>
                 </tr>

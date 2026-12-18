@@ -227,8 +227,14 @@ const vm = require('vm');
 const code = fs.readFileSync(process.argv[1], 'utf8');
 const sandbox = {
     window: { USER_ROLE: 'admin' },
-    document: { addEventListener: () => {}, querySelectorAll: () => [] },
+    document: {
+        addEventListener: () => {},
+        querySelectorAll: () => [],
+        createElement: (tag) => ({ tagName: tag, value: '', textContent: '' }),
+    },
     navigator: {},
+    URLSearchParams,
+    fetch: async () => ({ ok: true, json: async () => ({ alerts: [], total: 0 }) }),
     console,
 };
 vm.createContext(sandbox);
@@ -279,6 +285,7 @@ if (!nonDbCard.includes('LINUX SERVER')) {
                         setAttribute(k, v) { this.attrs[k] = v; },
                         getAttribute(k) { return this.attrs[k] || ''; },
                         querySelectorAll: () => [],
+                        appendChild(child) { this.options.push(child); },
                         classList: { contains: () => false, add: () => {}, remove: () => {} },
                         options: [],
                     };
@@ -327,6 +334,35 @@ if (!nonDbCard.includes('LINUX SERVER')) {
             if (!alListHtml.includes('#INC-991') || !alListHtml.includes('dev_user') || !alListHtml.includes('PORT 6412')) {
                 throw new Error('DB Alerts list row missing detail/evidence HTML');
             }
+            // Verify DB Alerts click handler works from cold modal state (even before instances populate dropdown)
+            sandbox.activeModalServerId = 78;
+            sandbox.window._spDbContextState = {};
+            fakeNodes['modal-db-al-port'].options = [];
+            fakeNodes['modal-db-al-port'].value = '';
+            sandbox.spOpenDbAlertsForInstance('modal', '6412', 'postgresql:6412');
+            if (fakeNodes['modal-db-subview-alerts'].style.display !== 'block' || fakeNodes['modal-db-subview-inventory'].style.display !== 'none') {
+                throw new Error('spOpenDbAlertsForInstance failed to switch modal DB subview to alerts');
+            }
+            if (fakeNodes['modal-db-al-port'].value !== '6412') {
+                throw new Error('spOpenDbAlertsForInstance failed to select port 6412, got: ' + fakeNodes['modal-db-al-port'].value);
+            }
+            // Verify Group C DB Sessions renders Logout Time + Focus view collapsing rapid local pool churn
+            const sessSamples = [
+                { db_engine: 'postgresql', port: 6412, db_user: 'postgres', db_name: 'postgres', client_ip: 'local', login_time: '2026-12-17T12:38:00+00:00', logout_time: '2026-12-17T12:40:00+00:00', duration_seconds: 120, status: 'closed' },
+            ];
+            for (let k = 0; k < 6; k++) {
+                sessSamples.unshift({ db_engine: 'postgresql', port: 6412, db_user: 'mdm_deployment', db_name: 'meterdata_bescom', client_ip: 'local', login_time: '2026-12-17T12:40:0' + k + '+00:00', logout_time: '2026-12-17T12:40:3' + k + '+00:00', duration_seconds: 29, status: 'closed' });
+            }
+            sandbox.window._spDbSessShowPool = false;
+            sandbox.spRenderDbSessions('i3t-db-sessions-list', 'i3t-db-sessions-count', sessSamples);
+            const focusHtml = fakeNodes['i3t-db-sessions-list'].innerHTML;
+            if (!focusHtml.includes('Logout Time') || !focusHtml.includes('postgres') || focusHtml.includes('meterdata_bescom') || !focusHtml.includes('Show App-Pool (6: mdm_deployment)')) {
+                throw new Error('DB Sessions Focus View did not isolate human login from rapid pool churn: ' + focusHtml);
+            }
+            sandbox.spToggleDbSessionsPoolFilter('i3t-db-sessions-list', 'i3t-db-sessions-count', true);
+            if (!fakeNodes['i3t-db-sessions-list'].innerHTML.includes('meterdata_bescom')) {
+                throw new Error('spToggleDbSessionsPoolFilter(true) did not reveal collapsed pool rows');
+            }
             console.log('PHASE3_UI_JS_ASSERTIONS_OK');
 """
             res = subprocess.run(["node", "-e", node_script, js_path], capture_output=True, text=True)
@@ -335,7 +371,7 @@ if (!nonDbCard.includes('LINUX SERVER')) {
 
         for rel_path, tokens in (
             (os.path.join("templates", "alerts.html"), ("spIsDbAlert", "DB SIEM")),
-            (os.path.join("templates", "dashboard.html"), ("spIsDbAlert", "i3t-db-sessions-list", "DB SIEM")),
+            (os.path.join("templates", "dashboard.html"), ("spIsDbAlert", "i3t-db-sessions-list", "i3t-db-alerts-panel", "modal-db-subview-alerts", "spSwitchDbSubView", "DB SIEM")),
             (os.path.join("templates", "servers.html"), ("spIsDbAlert", "i3t-db-sessions-list", "DB SIEM")),
             (os.path.join("templates", "server_detail.html"), ("detail-db-sessions-list", "spRefreshDbInstances")),
             (os.path.join("templates", "rules.html"), ("pg_deadlock", "pg_crash_oom", "pg_config_reload")),
@@ -507,6 +543,55 @@ if (!nonDbCard.includes('LINUX SERVER')) {
             closed_hba = asyncio.run(app_module.api_get_server_db_alerts(78, status="closed", read="read", severity="high", port=6413, alert_type="PG_HBA_INSECURE"))
             self.assertEqual(closed_hba["total"], 1)
             self.assertEqual(closed_hba["items"][0]["db_port"], 6413)
+
+    def test_db_sessions_orphan_active_reconcile_and_human_priority_survival(self):
+        with self._sqlite_env():
+            # 1. Human postgres session (18:08 -> 18:10 IST = 120s) + an orphan active mdm_deployment at 18:05 IST
+            seed_events = [
+                {
+                    "db_engine": "postgresql", "instance_id": "postgresql:6412:data:abc123", "port": 6412, "pid": 5001,
+                    "timestamp": "2026-12-17 18:05:00.000 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": "[2026-12-17 18:05:00.000 IST]mdm_deployment@[local]->meter:[unknown] [5001] LOG:  connection authorized: user=mdm_deployment database=meterdata_bescom",
+                },
+                {
+                    "db_engine": "postgresql", "instance_id": "postgresql:6412:data:abc123", "port": 6412, "pid": 5100,
+                    "timestamp": "2026-12-17 18:08:00.000 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": "[2026-12-17 18:08:00.000 IST]postgres@[local]->postgres:[unknown] [5100] LOG:  connection authorized: user=postgres database=postgres application_name=psql",
+                },
+                {
+                    "db_engine": "postgresql", "instance_id": "postgresql:6412:data:abc123", "port": 6412, "pid": 5100,
+                    "timestamp": "2026-12-17 18:10:00.000 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": "[2026-12-17 18:10:00.000 IST]postgres@[local]->postgres:psql [5100] LOG:  disconnection: session time: 0:02:00.000 user=postgres database=postgres host=[local]",
+                },
+            ]
+            # Follow with 110 rapid 29s mdm_deployment sessions at 18:10..18:12 (> LIMIT 100!)
+            burst_events = []
+            for idx in range(110):
+                mm = 10 + (idx // 60)
+                ss = idx % 60
+                burst_events.append({
+                    "db_engine": "postgresql", "instance_id": "postgresql:6412:data:abc123", "port": 6412, "pid": 7000 + idx,
+                    "timestamp": f"2026-12-17 18:{mm:02d}:{ss:02d}.000 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": f"[2026-12-17 18:{mm:02d}:{ss:02d}.000 IST]mdm_deployment@[local]->meter:app [{7000+idx}] LOG:  disconnection: session time: 0:00:29.000 user=mdm_deployment database=meterdata_bescom host=[local]",
+                })
+            self.assertEqual(db.record_db_audit_sessions(78, seed_events), 3)
+            self.assertEqual(db.record_db_audit_sessions(78, burst_events), 110)
+
+            res = asyncio.run(app_module.api_get_server_db_sessions(78, limit=100))
+            sessions = res["sessions"]
+            self.assertEqual(len(sessions), 100)
+            pg_rows = [s for s in sessions if s["db_user"] == "postgres"]
+            self.assertEqual(len(pg_rows), 1, "Human postgres login from 18:08->18:10 must NOT be buried past LIMIT 100 by mdm_deployment")
+            self.assertEqual(pg_rows[0]["status"], "closed")
+            self.assertEqual(pg_rows[0]["duration_seconds"], 120)
+            self.assertIsNotNone(pg_rows[0].get("logout_time"))
+
+            # Orphaned 18:05 mdm_deployment active row (pid 5001) must have been auto-closed by stale pool reconciliation
+            with db.get_db_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT status FROM db_audit_sessions WHERE server_id = %s AND pid = 5001;", (78,))
+                    row5001 = cur.fetchone()
+                    self.assertEqual(row5001["status"], "closed")
 
 
 if __name__ == "__main__":

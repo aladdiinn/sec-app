@@ -94,6 +94,8 @@ def _reset_agent_db_state(target, checkpoint_path):
     ns["_db_checkpoint_state"] = None
     ns["_db_pending_checkpoint_updates"].clear()
     ns["_db_rate_counters"].clear()
+    if "_db_active_conn_pids" in ns:
+        ns["_db_active_conn_pids"].clear()
     ns["_db_siem_managed_paths"].clear()
     ns["_pending_log_gaps"].clear()
     return ns
@@ -690,6 +692,26 @@ class TestPhase1DbDiscoveryAndTailer(unittest.TestCase):
             )
             self.assertIsNotNone(m_inline)
             self.assertEqual(m_inline.group(1), "2026-12-17 17:47:46.428 IST")
+
+            # Paired disconnection survival: 60 opens followed by 60 disconnections across throttle limit
+            agent_extracted.commit_db_checkpoint()
+            agent_extracted._db_rate_counters.clear()
+            agent_extracted._db_active_conn_pids.clear()
+            with open(log_f, "a", encoding="utf-8") as f:
+                for i in range(60):
+                    f.write(f"[2026-12-17 18:08:{i:02d}.000 IST]mdm_deployment@[local]->meter:[unknown] [{2000+i}] LOG:  connection authorized: user=mdm_deployment database=meterdata_bescom\n")
+                for i in range(60):
+                    f.write(f"[2026-12-17 18:09:{i:02d}.000 IST]mdm_deployment@[local]->meter:app [{2000+i}] LOG:  disconnection: session time: 0:01:00.000 user=mdm_deployment database=meterdata_bescom host=[local]\n")
+                f.write('[2026-12-17 18:09:59.000 IST]mannan@[local]->postgres:psql [3999] LOG:  connection authorized: user=mannan database=postgres application_name=psql\n')
+            res_pairs = agent_extracted.collect_db_siem_telemetry(force_discovery=True)
+            evts_p = res_pairs["db_logs"]
+            opens = [e for e in evts_p if "user=mdm_deployment" in e["excerpt"] and "connection authorized:" in e["excerpt"]]
+            closes = [e for e in evts_p if "user=mdm_deployment" in e["excerpt"] and "disconnection:" in e["excerpt"]]
+            self.assertEqual(len(opens), 60)
+            self.assertEqual(len(closes), 60, "All 60 opened mdm_deployment PIDs MUST receive their closing disconnection past 100/min cap")
+            psql_evs = [e for e in evts_p if "user=mannan" in e["excerpt"]]
+            self.assertEqual(len(psql_evs), 1)
+            self.assertEqual(psql_evs[0]["priority"], 1)
 
 
 if __name__ == "__main__":

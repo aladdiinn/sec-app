@@ -13388,21 +13388,29 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
     if not server_id or not isinstance(db_logs, list) or not db_logs:
         return 0
     parsed_events = []
-    for dbev in db_logs[:150]:
+    for dbev in db_logs[:400]:
         pe = _parse_db_session_event(dbev, tz_offset_seconds=tz_offset_seconds)
         if pe:
             parsed_events.append(pe)
     if not parsed_events:
         return 0
 
+    parsed_events.sort(key=lambda pe: (pe["event_dt"], 0 if pe["action"] == "open" else 1))
+
     conn = get_db_connection()
     if not conn:
         return 0
     written = 0
+    latest_dt_by_inst = {}
     try:
         with conn.cursor() as cur:
             is_sq = _is_sqlite_cursor(cur)
             for ev in parsed_events:
+                inst_id = ev["instance_id"]
+                prev_dt = latest_dt_by_inst.get(inst_id)
+                if prev_dt is None or ev["event_dt"] > prev_dt:
+                    latest_dt_by_inst[inst_id] = ev["event_dt"]
+
                 ev_ts = _db_ts_param(ev["event_dt"], is_sq)
                 if ev["action"] == "open":
                     cur.execute(
@@ -13415,6 +13423,15 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
                     )
                     if cur.fetchone():
                         continue
+                    if ev["pid"] is not None:
+                        cur.execute(
+                            """UPDATE db_audit_sessions
+                               SET logout_time = COALESCE(logout_time, %s),
+                                   status = 'closed'
+                               WHERE server_id = %s AND instance_id = %s AND pid = %s
+                                 AND status = 'active' AND login_time < %s;""",
+                            (ev_ts, server_id, ev["instance_id"], ev["pid"], ev_ts),
+                        )
                     cur.execute(
                         """INSERT INTO db_audit_sessions (
                                server_id, db_engine, instance_id, port, db_user, db_name,
@@ -13428,7 +13445,7 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
                     )
                     written += 1
                 else:
-                    # Match active open session by pid or (instance_id, db_user, db_name)
+                    # Match active open session by pid or (instance_id, db_user)
                     open_row = None
                     if ev["pid"] is not None:
                         cur.execute(
@@ -13459,6 +13476,15 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
                                WHERE id = %s;""",
                             (ev_ts, dur, rid),
                         )
+                        if ev["pid"] is not None:
+                            cur.execute(
+                                """UPDATE db_audit_sessions
+                                   SET logout_time = COALESCE(logout_time, %s),
+                                       status = 'closed'
+                                   WHERE server_id = %s AND instance_id = %s AND pid = %s
+                                     AND status = 'active' AND id < %s;""",
+                                (ev_ts, server_id, ev["instance_id"], ev["pid"], rid),
+                            )
                         written += 1
                     else:
                         est_login = ev["event_dt"] - timedelta(seconds=int(ev["duration_seconds"] or 0))
@@ -13476,6 +13502,31 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
                             ),
                         )
                         written += 1
+
+            # Reconcile orphaned local short-lived pool/cron 'active' rows whose close log was throttled earlier
+            for inst_id, latest_dt in latest_dt_by_inst.items():
+                cutoff_ts = _db_ts_param(latest_dt - timedelta(seconds=180), is_sq)
+                cur.execute(
+                    """UPDATE db_audit_sessions
+                       SET status = 'closed'
+                       WHERE server_id = %s
+                         AND instance_id = %s
+                         AND status = 'active'
+                         AND COALESCE(client_ip, '') IN ('', 'local', 'localhost', '127.0.0.1', '::1')
+                         AND LOWER(db_user) NOT IN ('postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser')
+                         AND login_time < %s
+                         AND EXISTS (
+                             SELECT 1 FROM db_audit_sessions AS c
+                             WHERE c.server_id = db_audit_sessions.server_id
+                               AND c.instance_id = db_audit_sessions.instance_id
+                               AND c.db_user = db_audit_sessions.db_user
+                               AND c.status = 'closed'
+                               AND c.login_time > db_audit_sessions.login_time
+                               AND COALESCE(c.duration_seconds, 0) <= 60
+                         );""",
+                    (server_id, inst_id, cutoff_ts),
+                )
+
             conn.commit()
         return written
     except Exception as e:
@@ -13495,6 +13546,27 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
     try:
         safe_limit = max(1, min(int(limit or 100), 500))
         with conn.cursor() as cur:
+            # Reserve priority slots for DBA/privileged, remote IP, long (>=45s), psql interactive, or active sessions
+            # so rapid local pool/cron traffic cannot bury real logins below LIMIT 100.
+            cur.execute(
+                """SELECT id, server_id, db_engine, instance_id, port, db_user, db_name,
+                          client_ip, pid, auth_method, login_time, logout_time,
+                          duration_seconds, status, raw_excerpt
+                   FROM db_audit_sessions
+                   WHERE server_id = %s
+                     AND (
+                         LOWER(db_user) IN ('postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser')
+                         OR COALESCE(client_ip, '') NOT IN ('', 'local', 'localhost', '127.0.0.1', '::1')
+                         OR COALESCE(duration_seconds, 0) >= 45
+                         OR status = 'active'
+                         OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=psql%%'
+                     )
+                   ORDER BY login_time DESC, id DESC
+                   LIMIT %s;""",
+                (server_id, safe_limit),
+            )
+            priority_rows = cur.fetchall() or []
+
             cur.execute(
                 """SELECT id, server_id, db_engine, instance_id, port, db_user, db_name,
                           client_ip, pid, auth_method, login_time, logout_time,
@@ -13505,11 +13577,36 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
                    LIMIT %s;""",
                 (server_id, safe_limit),
             )
-            rows = cur.fetchall() or []
-            out = []
-            for r in rows:
+            recent_rows = cur.fetchall() or []
+
+            prio_cap = max(50, int(safe_limit * 0.7)) if len(recent_rows) > safe_limit // 2 else safe_limit
+            merged = []
+            seen_ids = set()
+            for r in priority_rows[:prio_cap]:
                 d = dict(r)
+                seen_ids.add(d.get("id"))
+                merged.append(d)
+            for r in recent_rows:
+                if len(merged) >= safe_limit:
+                    break
+                d = dict(r)
+                rid = d.get("id")
+                if rid not in seen_ids:
+                    seen_ids.add(rid)
+                    merged.append(d)
+            for r in priority_rows[prio_cap:]:
+                if len(merged) >= safe_limit:
+                    break
+                d = dict(r)
+                rid = d.get("id")
+                if rid not in seen_ids:
+                    seen_ids.add(rid)
+                    merged.append(d)
+
+            out = []
+            for d in merged:
                 lt_utc = _parse_db_dt(d.get("login_time"))
+                d["_sort_ts"] = lt_utc.timestamp() if lt_utc is not None else 0.0
                 if lt_utc is not None:
                     d["login_time"] = lt_utc.isoformat()
                 lo_utc = _parse_db_dt(d.get("logout_time"))
@@ -13517,6 +13614,7 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
                     d["logout_time"] = lo_utc.isoformat()
                 d["duration_human"] = _format_duration_human(d.get("duration_seconds"))
                 out.append(d)
+            out.sort(key=lambda item: (item.pop("_sort_ts", 0.0), item.get("id") or 0), reverse=True)
             return out
     except Exception as e:
         logger.debug(f"get_db_audit_sessions error: {e}")
