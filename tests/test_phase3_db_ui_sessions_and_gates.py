@@ -346,18 +346,19 @@ if (!nonDbCard.includes('LINUX SERVER')) {
             if (fakeNodes['modal-db-al-port'].value !== '6412') {
                 throw new Error('spOpenDbAlertsForInstance failed to select port 6412, got: ' + fakeNodes['modal-db-al-port'].value);
             }
-            // Verify Group C DB Sessions renders Logout Time + Focus view collapsing rapid local pool churn
+            // Verify Group C DB Sessions renders Logout Time + Focus view collapsing rapid service pool churn (incl. app IP 10.0.0.27)
             const sessSamples = [
                 { db_engine: 'postgresql', port: 6412, db_user: 'postgres', db_name: 'postgres', client_ip: 'local', login_time: '2026-12-17T12:38:00+00:00', logout_time: '2026-12-17T12:40:00+00:00', duration_seconds: 120, status: 'closed' },
+                { db_engine: 'postgresql', port: 6412, db_user: 'dev_nav', db_name: 'prod', client_ip: '192.168.10.50', login_time: '2026-12-17T12:39:00+00:00', logout_time: '2026-12-17T12:39:15+00:00', duration_seconds: 15, status: 'closed', raw_excerpt: 'application_name=Navicat' },
             ];
             for (let k = 0; k < 6; k++) {
-                sessSamples.unshift({ db_engine: 'postgresql', port: 6412, db_user: 'mdm_deployment', db_name: 'meterdata_bescom', client_ip: 'local', login_time: '2026-12-17T12:40:0' + k + '+00:00', logout_time: '2026-12-17T12:40:3' + k + '+00:00', duration_seconds: 29, status: 'closed' });
+                sessSamples.unshift({ db_engine: 'postgresql', port: 6412, db_user: 'mdm_deployment', db_name: 'meterdata_bescom', client_ip: '10.0.0.27', login_time: '2026-12-17T12:40:0' + k + '+00:00', logout_time: '2026-12-17T12:40:3' + k + '+00:00', duration_seconds: 29, status: 'closed' });
             }
             sandbox.window._spDbSessShowPool = false;
             sandbox.spRenderDbSessions('i3t-db-sessions-list', 'i3t-db-sessions-count', sessSamples);
             const focusHtml = fakeNodes['i3t-db-sessions-list'].innerHTML;
-            if (!focusHtml.includes('Logout Time') || !focusHtml.includes('postgres') || focusHtml.includes('meterdata_bescom') || !focusHtml.includes('Show App-Pool (6: mdm_deployment)')) {
-                throw new Error('DB Sessions Focus View did not isolate human login from rapid pool churn: ' + focusHtml);
+            if (!focusHtml.includes('Logout Time') || !focusHtml.includes('postgres') || !focusHtml.includes('dev_nav') || focusHtml.includes('meterdata_bescom') || !focusHtml.includes('Show App-Pool (6: mdm_deployment@10.0.0.27)')) {
+                throw new Error('DB Sessions Focus View did not isolate human/Navicat logins from rapid 10.0.0.27 pool churn: ' + focusHtml);
             }
             sandbox.spToggleDbSessionsPoolFilter('i3t-db-sessions-list', 'i3t-db-sessions-count', true);
             if (!fakeNodes['i3t-db-sessions-list'].innerHTML.includes('meterdata_bescom')) {
@@ -546,12 +547,17 @@ if (!nonDbCard.includes('LINUX SERVER')) {
 
     def test_db_sessions_orphan_active_reconcile_and_human_priority_survival(self):
         with self._sqlite_env():
-            # 1. Human postgres session (18:08 -> 18:10 IST = 120s) + an orphan active mdm_deployment at 18:05 IST
+            # 1. Human postgres session + direct Navicat prefix IP (user@IP->db without host=) + orphan mdm_deployment@10.0.0.27 active row
             seed_events = [
                 {
                     "db_engine": "postgresql", "instance_id": "postgresql:6412:data:abc123", "port": 6412, "pid": 5001,
                     "timestamp": "2026-12-17 18:05:00.000 IST", "level": "LOG", "category": "PG_CONNECTION",
-                    "excerpt": "[2026-12-17 18:05:00.000 IST]mdm_deployment@[local]->meter:[unknown] [5001] LOG:  connection authorized: user=mdm_deployment database=meterdata_bescom",
+                    "excerpt": "[2026-12-17 18:05:00.000 IST]mdm_deployment@10.0.0.27->meter:[unknown] [5001] LOG:  connection authorized: user=mdm_deployment database=meterdata_bescom",
+                },
+                {
+                    "db_engine": "postgresql", "instance_id": "postgresql:6412:data:abc123", "port": 6412, "pid": 5055,
+                    "timestamp": "2026-12-17 18:07:30.000 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": "[2026-12-17 18:07:30.000 IST]appuser@192.168.10.50->prod_db:Navicat [5055] LOG:  connection authorized: user=appuser database=prod_db application_name=Navicat",
                 },
                 {
                     "db_engine": "postgresql", "instance_id": "postgresql:6412:data:abc123", "port": 6412, "pid": 5100,
@@ -564,7 +570,7 @@ if (!nonDbCard.includes('LINUX SERVER')) {
                     "excerpt": "[2026-12-17 18:10:00.000 IST]postgres@[local]->postgres:psql [5100] LOG:  disconnection: session time: 0:02:00.000 user=postgres database=postgres host=[local]",
                 },
             ]
-            # Follow with 110 rapid 29s mdm_deployment sessions at 18:10..18:12 (> LIMIT 100!)
+            # Follow with 110 rapid 29s mdm_deployment@10.0.0.27 sessions at 18:10..18:12 (> LIMIT 100!)
             burst_events = []
             for idx in range(110):
                 mm = 10 + (idx // 60)
@@ -572,21 +578,25 @@ if (!nonDbCard.includes('LINUX SERVER')) {
                 burst_events.append({
                     "db_engine": "postgresql", "instance_id": "postgresql:6412:data:abc123", "port": 6412, "pid": 7000 + idx,
                     "timestamp": f"2026-12-17 18:{mm:02d}:{ss:02d}.000 IST", "level": "LOG", "category": "PG_CONNECTION",
-                    "excerpt": f"[2026-12-17 18:{mm:02d}:{ss:02d}.000 IST]mdm_deployment@[local]->meter:app [{7000+idx}] LOG:  disconnection: session time: 0:00:29.000 user=mdm_deployment database=meterdata_bescom host=[local]",
+                    "excerpt": f"[2026-12-17 18:{mm:02d}:{ss:02d}.000 IST]mdm_deployment@10.0.0.27->meter:app [{7000+idx}] LOG:  disconnection: session time: 0:00:29.000 user=mdm_deployment database=meterdata_bescom host=10.0.0.27",
                 })
-            self.assertEqual(db.record_db_audit_sessions(78, seed_events), 3)
+            self.assertEqual(db.record_db_audit_sessions(78, seed_events), 4)
             self.assertEqual(db.record_db_audit_sessions(78, burst_events), 110)
 
             res = asyncio.run(app_module.api_get_server_db_sessions(78, limit=100))
             sessions = res["sessions"]
             self.assertEqual(len(sessions), 100)
             pg_rows = [s for s in sessions if s["db_user"] == "postgres"]
-            self.assertEqual(len(pg_rows), 1, "Human postgres login from 18:08->18:10 must NOT be buried past LIMIT 100 by mdm_deployment")
+            self.assertEqual(len(pg_rows), 1, "Human postgres login must NOT be buried by mdm_deployment@10.0.0.27")
             self.assertEqual(pg_rows[0]["status"], "closed")
             self.assertEqual(pg_rows[0]["duration_seconds"], 120)
             self.assertIsNotNone(pg_rows[0].get("logout_time"))
 
-            # Orphaned 18:05 mdm_deployment active row (pid 5001) must have been auto-closed by stale pool reconciliation
+            nav_rows = [s for s in sessions if s["db_user"] == "appuser"]
+            self.assertEqual(len(nav_rows), 1, "Direct Navicat login must NOT be buried by mdm_deployment@10.0.0.27")
+            self.assertEqual(nav_rows[0]["client_ip"], "192.168.10.50")
+
+            # Orphaned 18:05 mdm_deployment@10.0.0.27 active row (pid 5001) must have been auto-closed by stale pool reconciliation
             with db.get_db_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT status FROM db_audit_sessions WHERE server_id = %s AND pid = 5001;", (78,))

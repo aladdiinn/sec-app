@@ -699,19 +699,21 @@ class TestPhase1DbDiscoveryAndTailer(unittest.TestCase):
             agent_extracted._db_active_conn_pids.clear()
             with open(log_f, "a", encoding="utf-8") as f:
                 for i in range(60):
-                    f.write(f"[2026-12-17 18:08:{i:02d}.000 IST]mdm_deployment@[local]->meter:[unknown] [{2000+i}] LOG:  connection authorized: user=mdm_deployment database=meterdata_bescom\n")
+                    f.write(f"[2026-12-17 18:08:{i:02d}.000 IST]mdm_deployment@10.0.0.27->meter:[unknown] [{2000+i}] LOG:  connection authorized: user=mdm_deployment database=meterdata_bescom\n")
                 for i in range(60):
-                    f.write(f"[2026-12-17 18:09:{i:02d}.000 IST]mdm_deployment@[local]->meter:app [{2000+i}] LOG:  disconnection: session time: 0:01:00.000 user=mdm_deployment database=meterdata_bescom host=[local]\n")
+                    f.write(f"[2026-12-17 18:09:{i:02d}.000 IST]mdm_deployment@10.0.0.27->meter:app [{2000+i}] LOG:  disconnection: session time: 0:01:00.000 user=mdm_deployment database=meterdata_bescom host=10.0.0.27\n")
                 f.write('[2026-12-17 18:09:59.000 IST]mannan@[local]->postgres:psql [3999] LOG:  connection authorized: user=mannan database=postgres application_name=psql\n')
+                f.write('[2026-12-17 18:09:59.500 IST]dev1@192.168.10.50->prod:Navicat [4001] LOG:  connection authorized: user=dev1 database=prod application_name=Navicat\n')
             res_pairs = agent_extracted.collect_db_siem_telemetry(force_discovery=True)
             evts_p = res_pairs["db_logs"]
             opens = [e for e in evts_p if "user=mdm_deployment" in e["excerpt"] and "connection authorized:" in e["excerpt"]]
             closes = [e for e in evts_p if "user=mdm_deployment" in e["excerpt"] and "disconnection:" in e["excerpt"]]
             self.assertEqual(len(opens), 60)
             self.assertEqual(len(closes), 60, "All 60 opened mdm_deployment PIDs MUST receive their closing disconnection past 100/min cap")
-            psql_evs = [e for e in evts_p if "user=mannan" in e["excerpt"]]
-            self.assertEqual(len(psql_evs), 1)
-            self.assertEqual(psql_evs[0]["priority"], 1)
+            self.assertTrue(all(e["priority"] == 2 for e in closes), "Internal 10.0.0.27 pool user closes must stay priority 2 behind human/DBA logins")
+            psql_evs = [e for e in evts_p if "user=mannan" in e["excerpt"] or "user=dev1" in e["excerpt"]]
+            self.assertEqual(len(psql_evs), 2)
+            self.assertTrue(all(e["priority"] == 1 for e in psql_evs))
 
 
 if __name__ == "__main__":

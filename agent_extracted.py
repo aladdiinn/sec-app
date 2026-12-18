@@ -3410,9 +3410,27 @@ _PG_CRIT_AUTH_EXEC_RE = re.compile(
 _PG_CONNECTION_RE = re.compile(r'^(?:connection authorized:|disconnection:)', re.I)
 _PG_CONN_USER_RE = re.compile(r'\buser=([^\s,]+)', re.I)
 _PG_CONN_HOST_RE = re.compile(r'\bhost=([^\s,]+)', re.I)
+_PG_CONN_PREFIX_HOST_RE = re.compile(
+    r'[^\s@\]\[]+@(\[?(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]{2,}|local|localhost)\]?)->',
+    re.I,
+)
 _PG_CONN_APP_RE = re.compile(r'\bapplication_name=([^\s,]+)', re.I)
 _PG_PRIV_CONN_USERS = {"postgres", "root", "admin", "dba", "rdsadmin", "superuser"}
 _PG_INTERACTIVE_APPS = {"psql", "pgadmin", "dbeaver", "datagrip", "navicat"}
+
+
+def _is_private_or_local_db_host(ch):
+    if not ch or ch in ("local", "localhost", "::1"):
+        return True
+    if ch.startswith(("127.", "10.", "192.168.")):
+        return True
+    if ch.startswith("172."):
+        try:
+            oct2 = int(ch.split(".")[1])
+            return 16 <= oct2 <= 31
+        except Exception:
+            return False
+    return False
 
 _DB_SCRUB_DOLLAR_QUOTE_RE = re.compile(r'(\$[A-Za-z_0-9]{0,24}\$).*?\1', re.S)
 _DB_SCRUB_WITH_PASS_RE = re.compile(
@@ -4124,10 +4142,13 @@ def _is_pg_noise_and_classify(level, block_text):
         am = _PG_CONN_APP_RE.search(after_lvl)
         cu = um.group(1).strip().lower() if um else ""
         ch = hm.group(1).strip("[]").lower() if hm else ""
+        if not ch:
+            pm = _PG_CONN_PREFIX_HOST_RE.search(block_text)
+            ch = pm.group(1).strip("[]").lower() if pm else ""
         ca = am.group(1).strip().lower() if am else ""
-        is_remote = bool(ch and ch not in ("local", "localhost", "127.0.0.1", "::1"))
+        is_public_remote = bool(ch and not _is_private_or_local_db_host(ch))
         is_interactive = any(ca.startswith(pfx) for pfx in _PG_INTERACTIVE_APPS) if ca else False
-        conn_prio = 1 if (cu in _PG_PRIV_CONN_USERS or is_remote or is_interactive) else 2
+        conn_prio = 1 if (cu in _PG_PRIV_CONN_USERS or is_public_remote or is_interactive) else 2
         return False, "PG_CONNECTION", conn_prio
 
     if dur_m:
@@ -4250,7 +4271,6 @@ def _read_and_parse_pg_chunk(target_path, seek_pos, chunk_cap, inst, inst_id):
             if "disconnection:" in raw_low and conn_key is not None and conn_key in _db_active_conn_pids:
                 _db_active_conn_pids.pop(conn_key, None)
                 is_tracked_close = True
-                priority = min(priority, 1)
         if not is_tracked_close:
             rl_action, _ = _check_db_rate_limit(inst_id, category, sub_key=rl_sub)
             if rl_action == "suppress":

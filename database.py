@@ -13244,6 +13244,10 @@ _PG_DISCONN_SESS_RE = re.compile(
     re.IGNORECASE,
 )
 _DB_HOST_IP_EXTRACT_RE = re.compile(r'\b(?:host|remote|client)[=:\s]+(\[?[^\s,\]]+\]?)', re.IGNORECASE)
+_DB_PREFIX_HOST_RE = re.compile(
+    r'[^\s@\]\[]+@(\[?(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]{2,}|local|localhost)\]?)->',
+    re.IGNORECASE,
+)
 
 
 _DB_TZ_NUM_SUFFIX_RE = re.compile(r'([+-])(\d{2})(?::?(\d{2}))?\s*$')
@@ -13333,6 +13337,10 @@ def _parse_db_session_event(dbev: dict, tz_offset_seconds=None) -> Optional[dict
     hm = _DB_HOST_IP_EXTRACT_RE.search(excerpt)
     if hm:
         client_ip = hm.group(1).strip("[]")[:64]
+    if not client_ip:
+        pm = _DB_PREFIX_HOST_RE.search(excerpt)
+        if pm:
+            client_ip = pm.group(1).strip("[]")[:64]
 
     m_auth = _PG_AUTHZ_SESS_RE.search(excerpt)
     if m_auth:
@@ -13472,9 +13480,13 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
                             dur = max(0, int((ev["event_dt"] - lt).total_seconds())) if lt else 0
                         cur.execute(
                             """UPDATE db_audit_sessions
-                               SET logout_time = %s, duration_seconds = %s, status = 'closed'
+                               SET logout_time = %s, duration_seconds = %s, status = 'closed',
+                                   client_ip = CASE
+                                       WHEN COALESCE(client_ip, '') IN ('', 'local') AND %s <> '' THEN %s
+                                       ELSE client_ip
+                                   END
                                WHERE id = %s;""",
-                            (ev_ts, dur, rid),
+                            (ev_ts, dur, ev["client_ip"], ev["client_ip"], rid),
                         )
                         if ev["pid"] is not None:
                             cur.execute(
@@ -13503,7 +13515,7 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
                         )
                         written += 1
 
-            # Reconcile orphaned local short-lived pool/cron 'active' rows whose close log was throttled earlier
+            # Reconcile orphaned short-lived non-privileged pool/cron 'active' rows whose close log was throttled earlier
             for inst_id, latest_dt in latest_dt_by_inst.items():
                 cutoff_ts = _db_ts_param(latest_dt - timedelta(seconds=180), is_sq)
                 cur.execute(
@@ -13512,14 +13524,19 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
                        WHERE server_id = %s
                          AND instance_id = %s
                          AND status = 'active'
-                         AND COALESCE(client_ip, '') IN ('', 'local', 'localhost', '127.0.0.1', '::1')
                          AND LOWER(db_user) NOT IN ('postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser')
+                         AND LOWER(COALESCE(raw_excerpt, '')) NOT LIKE '%%application_name=psql%%'
+                         AND LOWER(COALESCE(raw_excerpt, '')) NOT LIKE '%%application_name=navicat%%'
+                         AND LOWER(COALESCE(raw_excerpt, '')) NOT LIKE '%%application_name=pgadmin%%'
+                         AND LOWER(COALESCE(raw_excerpt, '')) NOT LIKE '%%application_name=dbeaver%%'
+                         AND LOWER(COALESCE(raw_excerpt, '')) NOT LIKE '%%application_name=datagrip%%'
                          AND login_time < %s
                          AND EXISTS (
                              SELECT 1 FROM db_audit_sessions AS c
                              WHERE c.server_id = db_audit_sessions.server_id
                                AND c.instance_id = db_audit_sessions.instance_id
                                AND c.db_user = db_audit_sessions.db_user
+                               AND COALESCE(c.client_ip, '') = COALESCE(db_audit_sessions.client_ip, '')
                                AND c.status = 'closed'
                                AND c.login_time > db_audit_sessions.login_time
                                AND COALESCE(c.duration_seconds, 0) <= 60
@@ -13546,8 +13563,7 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
     try:
         safe_limit = max(1, min(int(limit or 100), 500))
         with conn.cursor() as cur:
-            # Reserve priority slots for DBA/privileged, remote IP, long (>=45s), psql interactive, or active sessions
-            # so rapid local pool/cron traffic cannot bury real logins below LIMIT 100.
+            # Tier 1: DBA/privileged, active, >=45s, or interactive GUI/CLI tools (never buried by app pool IPs like 10.0.0.27)
             cur.execute(
                 """SELECT id, server_id, db_engine, instance_id, port, db_user, db_name,
                           client_ip, pid, auth_method, login_time, logout_time,
@@ -13556,10 +13572,13 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
                    WHERE server_id = %s
                      AND (
                          LOWER(db_user) IN ('postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser')
-                         OR COALESCE(client_ip, '') NOT IN ('', 'local', 'localhost', '127.0.0.1', '::1')
-                         OR COALESCE(duration_seconds, 0) >= 45
                          OR status = 'active'
+                         OR COALESCE(duration_seconds, 0) >= 45
                          OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=psql%%'
+                         OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=navicat%%'
+                         OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=pgadmin%%'
+                         OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=dbeaver%%'
+                         OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=datagrip%%'
                      )
                    ORDER BY login_time DESC, id DESC
                    LIMIT %s;""",
@@ -13567,6 +13586,7 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
             )
             priority_rows = cur.fetchall() or []
 
+            scan_limit = max(safe_limit * 3, 250)
             cur.execute(
                 """SELECT id, server_id, db_engine, instance_id, port, db_user, db_name,
                           client_ip, pid, auth_method, login_time, logout_time,
@@ -13575,21 +13595,48 @@ def get_db_audit_sessions(server_id: int, limit: int = 100) -> list:
                    WHERE server_id = %s
                    ORDER BY login_time DESC, id DESC
                    LIMIT %s;""",
-                (server_id, safe_limit),
+                (server_id, scan_limit),
             )
-            recent_rows = cur.fetchall() or []
+            recent_scan = [dict(r) for r in (cur.fetchall() or [])]
 
-            prio_cap = max(50, int(safe_limit * 0.7)) if len(recent_rows) > safe_limit // 2 else safe_limit
+            # Identify repetitive rapid pool/cron (user, ip) pairs (>=5 short <45s closed rows) so rare user logins also stay visible
+            pool_pair_counts = {}
+            for d in recent_scan:
+                if str(d.get("status") or "").lower() == "closed" and (d.get("duration_seconds") is None or int(d.get("duration_seconds") or 0) < 45):
+                    pk = (str(d.get("db_user") or "").strip().lower(), str(d.get("client_ip") or "").strip().lower())
+                    pool_pair_counts[pk] = pool_pair_counts.get(pk, 0) + 1
+
+            rare_recent = []
+            pool_recent = []
+            for d in recent_scan:
+                pk = (str(d.get("db_user") or "").strip().lower(), str(d.get("client_ip") or "").strip().lower())
+                is_pool_spam = (
+                    str(d.get("status") or "").lower() == "closed"
+                    and (d.get("duration_seconds") is None or int(d.get("duration_seconds") or 0) < 45)
+                    and pool_pair_counts.get(pk, 0) >= 5
+                )
+                if is_pool_spam:
+                    pool_recent.append(d)
+                else:
+                    rare_recent.append(d)
+
+            prio_cap = max(60, int(safe_limit * 0.7)) if len(pool_recent) > safe_limit // 2 else safe_limit
             merged = []
             seen_ids = set()
             for r in priority_rows[:prio_cap]:
                 d = dict(r)
                 seen_ids.add(d.get("id"))
                 merged.append(d)
-            for r in recent_rows:
+            for d in rare_recent:
                 if len(merged) >= safe_limit:
                     break
-                d = dict(r)
+                rid = d.get("id")
+                if rid not in seen_ids:
+                    seen_ids.add(rid)
+                    merged.append(d)
+            for d in pool_recent:
+                if len(merged) >= safe_limit:
+                    break
                 rid = d.get("id")
                 if rid not in seen_ids:
                     seen_ids.add(rid)
