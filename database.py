@@ -2661,40 +2661,155 @@ def _run_heavy_data_migrations(conn, cur, is_sqlite: bool = False):
                 except Exception: pass
             logger.debug(f"Rule migration notice: {ex_mig}")
 
-    if is_sqlite or not _has_migration_applied(cur, "20261218_close_daemon_chmod_sudoers_v1"):
+    if is_sqlite or not _has_migration_applied(cur, "20261218_close_daemon_chmod_sudoers_v2"):
         try:
-            cur.execute("""
+            _ts_now_d = "CURRENT_TIMESTAMP" if is_sqlite else "NOW()"
+            _cmp_d = "LIKE" if is_sqlite else "ILIKE"
+            _res_true_d = "1" if is_sqlite else "TRUE"
+            _unres_cond_d = "(is_resolved IS NULL OR is_resolved = 0)" if is_sqlite else "is_resolved IS NOT TRUE"
+            cur.execute(f"""
                 UPDATE incidents
                 SET status = 'closed',
-                    resolution = 'Auto-closed: Benign system daemon permission/ownership metadata maintenance (chmod/chown on protected file)',
-                    closed_at = NOW(),
-                    updated_at = NOW()
+                    closed_by = 'system',
+                    closed_note = 'Auto-closed: Benign system daemon permission/ownership metadata maintenance (chmod/chown on protected file)',
+                    closed_at = {_ts_now_d},
+                    updated_at = {_ts_now_d}
                 WHERE status IN ('open', 'investigating', 'active')
-                  AND (title ILIKE '%Alert by system daemon%' OR description ILIKE '%user ''system daemon''%')
-                  AND (description ILIKE '%AUID: 4294967295%' OR description ILIKE '%AUID: -1%' OR description ILIKE '%AUID: unset%')
-                  AND (description ILIKE '%using ''chmod''%' OR description ILIKE '%using ''chown''%' OR description ILIKE '%(/usr/bin/chmod)%' OR description ILIKE '%(/bin/chmod)%')
-                  AND (description ILIKE '%/etc/sudoers%' OR description ILIKE '%/etc/shadow%' OR description ILIKE '%/etc/gshadow%');
-
+                  AND (title {_cmp_d} '%Alert by system daemon%' OR description {_cmp_d} '%user ''system daemon''%')
+                  AND (description {_cmp_d} '%AUID: 4294967295%' OR description {_cmp_d} '%AUID: -1%' OR description {_cmp_d} '%AUID: unset%')
+                  AND (description {_cmp_d} '%using ''chmod''%' OR description {_cmp_d} '%using ''chown''%' OR description {_cmp_d} '%(/usr/bin/chmod)%' OR description {_cmp_d} '%(/bin/chmod)%')
+                  AND (description {_cmp_d} '%/etc/sudoers%' OR description {_cmp_d} '%/etc/shadow%' OR description {_cmp_d} '%/etc/gshadow%')
+            """)
+            cur.execute(f"""
                 UPDATE alerts
-                SET is_resolved = TRUE,
-                    resolved_at = NOW(),
-                    status = 'closed',
-                    closed_note = 'Auto-closed: Benign system daemon chmod/chown metadata maintenance'
-                WHERE is_resolved IS NOT TRUE
-                  AND (title ILIKE '%Alert by system daemon%' OR message ILIKE '%user ''system daemon''%')
-                  AND (message ILIKE '%AUID: 4294967295%' OR message ILIKE '%AUID: -1%' OR message ILIKE '%AUID: unset%')
-                  AND (message ILIKE '%using ''chmod''%' OR message ILIKE '%using ''chown''%' OR message ILIKE '%(/usr/bin/chmod)%' OR message ILIKE '%(/bin/chmod)%')
-                  AND (message ILIKE '%/etc/sudoers%' OR message ILIKE '%/etc/shadow%' OR message ILIKE '%/etc/gshadow%');
+                SET is_resolved = {_res_true_d},
+                    resolved_at = {_ts_now_d}
+                WHERE {_unres_cond_d}
+                  AND (title {_cmp_d} '%Alert by system daemon%' OR message {_cmp_d} '%user ''system daemon''%')
+                  AND (message {_cmp_d} '%AUID: 4294967295%' OR message {_cmp_d} '%AUID: -1%' OR message {_cmp_d} '%AUID: unset%')
+                  AND (message {_cmp_d} '%using ''chmod''%' OR message {_cmp_d} '%using ''chown''%' OR message {_cmp_d} '%(/usr/bin/chmod)%' OR message {_cmp_d} '%(/bin/chmod)%')
+                  AND (message {_cmp_d} '%/etc/sudoers%' OR message {_cmp_d} '%/etc/shadow%' OR message {_cmp_d} '%/etc/gshadow%')
             """)
             if hasattr(conn, "commit"):
                 conn.commit()
             if not is_sqlite:
-                _mark_migration_applied(conn, cur, "20261218_close_daemon_chmod_sudoers_v1")
+                _mark_migration_applied(conn, cur, "20261218_close_daemon_chmod_sudoers_v2")
         except Exception as ex_daemon_mig:
             if hasattr(conn, "rollback"):
                 try: conn.rollback()
                 except Exception: pass
             logger.debug(f"Daemon chmod cleanup notice: {ex_daemon_mig}")
+
+    if is_sqlite or not _has_migration_applied(cur, "20261218_close_os_lifecycle_audit_noise_v1"):
+        try:
+            _ts_now = "CURRENT_TIMESTAMP" if is_sqlite else "NOW()"
+            _cmp = "LIKE" if is_sqlite else "ILIKE"
+            _res_true = "1" if is_sqlite else "TRUE"
+            _unres_cond = "(is_resolved IS NULL OR is_resolved = 0)" if is_sqlite else "is_resolved IS NOT TRUE"
+            cur.execute(f"""
+                UPDATE incidents
+                SET status = 'closed',
+                    closed_by = 'system',
+                    closed_note = 'Auto-closed: Benign OS/systemd/desktop session lifecycle signal or X11 helper noise',
+                    closed_at = {_ts_now},
+                    updated_at = {_ts_now}
+                WHERE status IN ('open', 'investigating', 'active')
+                  AND (
+                    (
+                      (title {_cmp} '%Process Kill%' OR dedup_key {_cmp} '%PROCESS_KILL%')
+                      AND (
+                        description {_cmp} '%(/usr/lib/systemd/systemd)%'
+                        OR description {_cmp} '%(/lib/systemd/systemd)%'
+                        OR description {_cmp} '%(sd-pam)%'
+                        OR description {_cmp} '%(/usr/bin/pulseaudio)%'
+                        OR description {_cmp} '%(/usr/bin/pipewire)%'
+                        OR description {_cmp} '%(/usr/bin/dbus-daemon)%'
+                        OR title {_cmp} '%-> null-sink%'
+                        OR description {_cmp} '%targeting null-sink%'
+                      )
+                      AND description NOT {_cmp} '%postgres%'
+                      AND description NOT {_cmp} '%securepulse%'
+                      AND description NOT {_cmp} '%auditd%'
+                      AND description NOT {_cmp} '%tomcat%'
+                      AND description NOT {_cmp} '%nginx%'
+                      AND description NOT {_cmp} '%targeting java%'
+                    )
+                    OR (
+                      (
+                        description {_cmp} '%using ''xauth''%'
+                        OR description {_cmp} '%(/usr/bin/xauth)%'
+                        OR description {_cmp} '%''pulseaudio''%'
+                        OR description {_cmp} '%''pipewire''%'
+                        OR description {_cmp} '%''dbus-daemon''%'
+                      )
+                      AND (
+                        description {_cmp} '%.Xauthority%'
+                        OR description {_cmp} '%.ICEauthority%'
+                        OR description {_cmp} '%.pulse-cookie%'
+                        OR description {_cmp} '%/.cache/%'
+                        OR description {_cmp} '%/.config/pulse%'
+                      )
+                      AND description NOT {_cmp} '%/etc/shadow%'
+                      AND description NOT {_cmp} '%/etc/sudoers%'
+                      AND description NOT {_cmp} '%authorized_keys%'
+                    )
+                  )
+            """)
+            cur.execute(f"""
+                UPDATE alerts
+                SET is_resolved = {_res_true},
+                    resolved_at = {_ts_now}
+                WHERE {_unres_cond}
+                  AND (
+                    (
+                      (title {_cmp} '%Process Kill%' OR alert_type {_cmp} '%PROCESS_KILL%')
+                      AND (
+                        message {_cmp} '%(/usr/lib/systemd/systemd)%'
+                        OR message {_cmp} '%(/lib/systemd/systemd)%'
+                        OR message {_cmp} '%(sd-pam)%'
+                        OR message {_cmp} '%(/usr/bin/pulseaudio)%'
+                        OR message {_cmp} '%(/usr/bin/pipewire)%'
+                        OR message {_cmp} '%(/usr/bin/dbus-daemon)%'
+                        OR title {_cmp} '%-> null-sink%'
+                        OR message {_cmp} '%targeting null-sink%'
+                      )
+                      AND message NOT {_cmp} '%postgres%'
+                      AND message NOT {_cmp} '%securepulse%'
+                      AND message NOT {_cmp} '%auditd%'
+                      AND message NOT {_cmp} '%tomcat%'
+                      AND message NOT {_cmp} '%nginx%'
+                      AND message NOT {_cmp} '%targeting java%'
+                    )
+                    OR (
+                      (
+                        message {_cmp} '%using ''xauth''%'
+                        OR message {_cmp} '%(/usr/bin/xauth)%'
+                        OR message {_cmp} '%''pulseaudio''%'
+                        OR message {_cmp} '%''pipewire''%'
+                        OR message {_cmp} '%''dbus-daemon''%'
+                      )
+                      AND (
+                        message {_cmp} '%.Xauthority%'
+                        OR message {_cmp} '%.ICEauthority%'
+                        OR message {_cmp} '%.pulse-cookie%'
+                        OR message {_cmp} '%/.cache/%'
+                        OR message {_cmp} '%/.config/pulse%'
+                      )
+                      AND message NOT {_cmp} '%/etc/shadow%'
+                      AND message NOT {_cmp} '%/etc/sudoers%'
+                      AND message NOT {_cmp} '%authorized_keys%'
+                    )
+                  )
+            """)
+            if hasattr(conn, "commit"):
+                conn.commit()
+            if not is_sqlite:
+                _mark_migration_applied(conn, cur, "20261218_close_os_lifecycle_audit_noise_v1")
+        except Exception as ex_os_mig:
+            if hasattr(conn, "rollback"):
+                try: conn.rollback()
+                except Exception: pass
+            logger.debug(f"OS lifecycle audit noise cleanup notice: {ex_os_mig}")
 
     # 4. Historical domain user attribution backfill
     if is_sqlite or not _has_migration_applied(cur, "20261204_hist_audit_attr_v1"):

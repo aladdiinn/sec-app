@@ -4496,6 +4496,215 @@ def _is_allowed_system_daemon_audit_event(
         return True
     return False
 
+
+_OS_SESSION_KILLER_EXES = frozenset({
+    "systemd", "systemd-executor", "(sd-pam)", "sd-pam",
+    "systemd-logind", "systemd-udevd", "systemd-journald",
+    "dbus-daemon", "dbus-broker", "pulseaudio", "pipewire",
+    "pipewire-pulse", "pipewire-media-session", "wireplumber",
+    "xrdp", "xrdp-sesman", "xrdp-chansrv", "gdm-session-worker",
+    "lightdm", "gnome-session-binary", "gnome-shell", "xfce4-session",
+    "gvfsd", "xdg-desktop-portal", "xdg-document-portal",
+    "sshd", "cron", "atd", "dockerd", "containerd",
+    "containerd-shim", "containerd-shim-runc-v2", "runc", "kubelet",
+    "snapd", "packagekitd", "unattended-upgrade", "dpkg", "apt", "apt-get",
+})
+_BENIGN_DESKTOP_TARGET_PROCS = frozenset({
+    "null-sink", "pulseaudio", "pipewire", "pipewire-pulse",
+    "pipewire-media-session", "wireplumber", "dbus-daemon", "dbus-broker",
+    "dbus-launch", "gvfsd", "gvfsd-trash", "gvfsd-fuse", "gvfsd-metadata",
+    "gvfs-udisks2-volume-monitor", "xdg-desktop-portal",
+    "xdg-desktop-portal-gtk", "xdg-document-portal", "xdg-permission-store",
+    "at-spi-bus-launcher", "at-spi2-registryd", "dconf-service",
+    "tracker-miner-fs", "tracker-miner-fs-3", "tracker-store",
+    "gnome-keyring-daemon", "gnome-shell", "gnome-session-binary",
+    "xfce4-session", "xfce4-panel", "xfsettingsd", "xfwm4",
+    "xrdp", "xrdp-sesman", "xrdp-chansrv", "(sd-pam)", "sd-pam",
+    "gmain", "gdbus", "snapd", "fwupd", "colord", "rtkit-daemon",
+    "avahi-daemon", "packagekitd", "polkitd", "udisksd", "upowerd",
+    "accounts-daemon", "modemmanager",
+})
+_CRITICAL_SERVICE_KILL_TARGETS = frozenset({
+    "securepulse", "node_push_agent", "auditd", "rsyslogd",
+    "postgres", "postmaster", "postgresql", "java", "tomcat",
+    "nginx", "haproxy", "apache2", "httpd", "mysqld", "mariadbd",
+    "mongod", "redis-server", "uvicorn", "gunicorn", "sshd", "cron",
+})
+_BENIGN_DESKTOP_OR_OS_TOOLS = frozenset({
+    "xauth", "pulseaudio", "pipewire", "pipewire-pulse",
+    "pipewire-media-session", "wireplumber", "dbus-daemon", "dbus-broker",
+    "dbus-launch", "gvfsd", "gvfsd-trash", "gvfsd-fuse", "gvfsd-metadata",
+    "gvfs-udisks2-volume-monitor", "xdg-desktop-portal",
+    "xdg-document-portal", "xdg-permission-store", "xdg-user-dirs-update",
+    "dconf-service", "at-spi-bus-launcher", "at-spi2-registryd",
+    "gnome-keyring-daemon", "gnome-session-binary", "gnome-shell",
+    "xfce4-session", "xfce4-panel", "xfsettingsd", "xfwm4",
+    "xrdp", "xrdp-sesman", "xrdp-chansrv", "xorg", "xvnc", "gsettings",
+    "fc-cache", "update-mime-database", "mandb", "updatedb", "ldconfig",
+    "depmod", "dkms", "update-initramfs", "update-ca-certificates",
+    "glib-compile-schemas", "logrotate", "systemd-tmpfiles",
+    "systemd-udevd", "systemd-journald", "systemd-logind",
+    "systemd-resolved", "systemd-networkd", "systemd-timesyncd",
+    "chronyd", "ntpd", "containerd", "dockerd", "containerd-shim",
+    "containerd-shim-runc-v2", "runc", "kubelet", "podman",
+    "snapd", "snap-confine", "fwupd", "packagekitd",
+    "dpkg", "dpkg-divert", "dpkg-trigger", "apt", "apt-get",
+    "unattended-upgrade",
+})
+_SENSITIVE_SECURITY_PATH_PREFIXES = (
+    "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow",
+    "/etc/sudoers", "/etc/ssh/", "/root/.ssh/", "/etc/crontab",
+    "/etc/cron.", "/var/spool/cron/",
+)
+_BENIGN_EPHEMERAL_DESKTOP_TOKENS = (
+    "/.xauthority", ".xauthority", "/.iceauthority", ".iceauthority",
+    "/.xsession-errors", "/.pulse-cookie", ".pulse-cookie",
+    "/run/user/", "/dev/pts/", "/dev/snd/", "/dev/shm/",
+    "/.cache/", "/.config/pulse", "/.config/dconf",
+    "/.local/share/gvfs-metadata", "/.dbus/", "/.x11-unix/",
+    "/.ice-unix/", "/var/cache/", "/var/lib/apt/", "/var/lib/dpkg/",
+    "/var/lib/snapd/", "/var/log/",
+)
+
+
+def _normalized_exe_comm(comm: str = "", exe: str = "") -> tuple[str, str, str]:
+    """Return normalized lowercase `(comm, exe, exe_basename)` stripping ` (deleted)`."""
+    comm_low = (comm or "").strip().lower()
+    exe_low = (exe or "").strip().lower()
+    if exe_low.endswith(" (deleted)"):
+        exe_low = exe_low[:-10].strip()
+    exe_base = os.path.basename(exe_low) if exe_low else ""
+    return comm_low, exe_low, exe_base
+
+
+def _is_sensitive_security_path(filename_str: str) -> bool:
+    """True when `filename_str` points to credentials, sudoers, SSH, or cron persistence paths."""
+    f_low = (filename_str or "").strip().lower()
+    if not f_low:
+        return False
+    return f_low.endswith("/.ssh/authorized_keys") or any(
+        f_low == p or f_low.startswith(p) for p in _SENSITIVE_SECURITY_PATH_PREFIXES
+    )
+
+
+def _is_benign_os_process_kill(
+    comm: str,
+    exe: str,
+    cmdline: str,
+    raw_line: str,
+    kill_target: Optional[dict] = None,
+) -> bool:
+    """
+    Suppress OS/session/desktop lifecycle SIGKILL syscalls (e.g. `systemd --user`
+    terminating PulseAudio/PipeWire `null-sink` or desktop helpers on logout,
+    internal SOC agent restarts, read-only pgrep, and duplicate pkill syscall=62)
+    while keeping genuine operator `kill`/`pkill`/`killall` and tracked service kills CRITICAL.
+    """
+    cmd_check_low = f"{cmdline} {raw_line}".lower()
+    if any(ag in cmd_check_low for ag in ("node_push_agent", "securepulse", "bsmart-agent", "bsmart_agent", "agent-2.1")):
+        return True
+
+    comm_low, exe_low, exe_base = _normalized_exe_comm(comm, exe)
+    if comm_low == "pgrep" and not (cmdline or "").strip().lower().startswith("pkill"):
+        return True
+    if re.search(r'\bsyscall=62\b', raw_line or "") and comm_low in ("pkill", "killall"):
+        return True
+
+    obj_comm = (_extract_obj_pid_info(raw_line).get("ocomm") or "").strip().lower()
+    kt_proc = ((kill_target or {}).get("target_process") or "").strip().lower()
+    kt_svc = ((kill_target or {}).get("target_service") or "").strip().lower()
+    target_names = [n for n in (obj_comm, kt_proc, kt_svc) if n]
+
+    if any(t in _BENIGN_DESKTOP_TARGET_PROCS for t in target_names):
+        return True
+
+    is_cli_kill_tool = (
+        comm_low in ("kill", "pkill", "killall", "skill")
+        or exe_base in ("kill", "pkill", "killall", "skill")
+    )
+    has_execve = bool(re.search(r'\btype=EXECVE\b', raw_line or "", re.IGNORECASE))
+    targets_critical_service = any(
+        any(crit in t for crit in _CRITICAL_SERVICE_KILL_TARGETS) for t in target_names
+    )
+
+    if not is_cli_kill_tool and not has_execve and not targets_critical_service:
+        if (
+            exe_base in _OS_SESSION_KILLER_EXES
+            or comm_low in _OS_SESSION_KILLER_EXES
+            or exe_low.startswith("/usr/lib/systemd/")
+            or exe_low.startswith("/lib/systemd/")
+            or "/libexec/gvfs" in exe_low
+            or "/libexec/xdg-" in exe_low
+        ):
+            return True
+
+    return False
+
+
+def _is_benign_os_lifecycle_audit_event(
+    key: str,
+    filename_str: str,
+    comm: str = "",
+    exe: str = "",
+    cmdline: str = "",
+    line: str = "",
+) -> bool:
+    """
+    Central filter for benign OS, systemd, X11/desktop, container runtime, and package
+    manager lifecycle events across audit/FIM rules so operator-inherited AUIDs do not
+    trigger false alerts while real tampering/backdoors keep firing CRITICAL.
+    """
+    key_low = (key or "").strip().lower()
+    if key_low in ("c2_tools", "ssh_persistence", "firewall_change", "user_deleted"):
+        return False
+
+    comm_low, exe_low, exe_base = _normalized_exe_comm(comm, exe)
+    f_low = (filename_str or "").strip().lower()
+
+    if _is_sensitive_security_path(f_low):
+        if key_low in ("perm_mod", "mac-policy", "scope") and (
+            exe_base in _BENIGN_PKG_MANAGER_BINS or comm_low in _BENIGN_PKG_MANAGER_BINS
+        ):
+            return _is_benign_daemon_perm_maintenance(
+                key_low, f_low, comm=comm, exe=exe, cmdline=cmdline, line=line
+            )
+        return False
+
+    if key_low in ("home_mod", "delete", "perm_mod", "session", "logins", "(null)", "null", ""):
+        f_base = os.path.basename(f_low) if f_low else ""
+        if f_base.startswith((".xauthority", ".iceauthority", ".pulse-cookie", ".xsession-errors")):
+            return True
+        if any(tok in f_low for tok in _BENIGN_EPHEMERAL_DESKTOP_TOKENS):
+            return True
+        if (
+            key_low == "perm_mod"
+            and exe_base in ("sudo", "su", "sshd", "login", "screen", "tmux", "gnome-pty-helper", "pt_chown", "chvt")
+            and (f_low.startswith("/dev/pts/") or f_low.startswith("/dev/tty"))
+        ):
+            return True
+
+    if key_low in ("home_mod", "delete", "perm_mod", "mac-policy", "session", "time-change", "system-locale", "mounts", "app_mod", "data_mod", "(null)", "null", ""):
+        if key_low == "delete" and f_low.startswith(("/application", "/data", "/var/log/audit")):
+            return False
+        if key_low == "time-change":
+            return exe_base in ("chronyd", "systemd-timesyncd", "ntpd", "ntpdate") or comm_low in ("chronyd", "systemd-timesyncd", "ntpd", "ntpdate")
+        if key_low == "mounts":
+            return exe_base in ("snapd", "snap-confine", "udisksd", "systemd", "dockerd", "containerd", "kubelet")
+        if (
+            exe_base in _BENIGN_DESKTOP_OR_OS_TOOLS
+            or comm_low in _BENIGN_DESKTOP_OR_OS_TOOLS
+            or exe_low.startswith("/usr/lib/systemd/")
+            or exe_low.startswith("/lib/systemd/")
+            or "/libexec/gvfs" in exe_low
+            or "/libexec/xdg-" in exe_low
+        ):
+            return True
+        if key_low == "mac-policy" and exe_base == "apparmor_parser":
+            if not any(flag in (cmdline or "").lower() for flag in ("-r", "--remove", "disable", "teardown")):
+                return True
+
+    return False
+
 def _build_securepulse_audit_rules_snippet() -> str:
     """
     Shared shell snippet that writes /etc/audit/rules.d/10-securepulse-base.rules
@@ -4661,12 +4870,6 @@ BASE_EOF
 
 # 9. System Mounts
 -a always,exit -F arch=b64 -S mount -F auid>=1000 -F auid!=-1 -k mounts
-
-# 11. Command Execution Tracking (user attribution for tools attackers/operators abuse)
-# Known shell builtin gaps:
-#   - Interactive bash/sh `kill` without `-9` (e.g. SIGTERM) is a shell builtin and bypasses /bin/kill;
-#   - `history -c` / `unset HISTFILE` are shell builtins unwatchable via execve;
--a always,exit -F arch=b64 -S kill -F a1=9 -F auid>=1000 -F auid!=-1 -k process_kill
 AUDIT_EOF
 
     # 1. Identity and Privilege Escalation (guarded path & canonical binary watches)
@@ -4722,7 +4925,7 @@ AUDIT_EOF
     add_path_watch /var/log/wtmp wa session
     add_path_watch /var/log/btmp wa session
 
-    # Never-rules FIRST to skip busy java/postgres file writes inside /application and /data
+    # Never-rules FIRST to skip busy java/postgres/desktop-noise writes inside /application, /data, and /home
     # (Placed before dir watches so rename/delete syscall rules above still audit everything)
     for bin in $(discover_busy_bins); do
         case "$bin" in
@@ -4738,6 +4941,40 @@ AUDIT_EOF
             fi
         done
     done
+
+    # Skip desktop/X11/audio/session helper writes inside /home (xauth .Xauthority, pulseaudio, pipewire, dbus)
+    if [ -d /home ]; then
+        home_real=$(readlink -f /home 2>/dev/null || echo /home)
+        for hbin_name in xauth pulseaudio pipewire pipewire-pulse wireplumber dbus-daemon dbus-broker gvfsd dconf-service xdg-desktop-portal; do
+            hbin=$(resolve_canonical_bin "$hbin_name")
+            if [ -z "$hbin" ] && [ -x "/usr/libexec/$hbin_name" ]; then
+                hbin=$(readlink -f "/usr/libexec/$hbin_name" 2>/dev/null || echo "/usr/libexec/$hbin_name")
+            fi
+            if [ -n "$hbin" ] && [ -x "$hbin" ]; then
+                case "$hbin" in
+                    *" "*|*"	"*|*"("*|*")"*|"") ;;
+                    *) append_unique_rule "-a never,exit -F arch=b64 -F exe=$hbin -F dir=$home_real" ;;
+                esac
+            fi
+        done
+    fi
+
+    # Never-rules for OS/systemd SIGKILL cleanup BEFORE process_kill (first-match semantics)
+    # Prevents systemd --user audio/session teardown (e.g. pulseaudio/pipewire null-sink) from flooding process_kill
+    for sysd in /usr/lib/systemd/systemd /lib/systemd/systemd /usr/lib/systemd/systemd-executor /lib/systemd/systemd-executor; do
+        if [ -x "$sysd" ]; then
+            sysd_real=$(readlink -f "$sysd" 2>/dev/null || echo "$sysd")
+            case "$sysd_real" in
+                *" "*|*"	"*|*"("*|*")"*|"") ;;
+                *) append_unique_rule "-a never,exit -F arch=b64 -S kill -F exe=$sysd_real" ;;
+            esac
+        fi
+    done
+    # 11a. Command Execution Tracking (user attribution for tools attackers/operators abuse)
+    # Known shell builtin gaps:
+    #   - Interactive bash/sh `kill` without `-9` (e.g. SIGTERM) is a shell builtin and bypasses /bin/kill;
+    #   - `history -c` / `unset HISTFILE` are shell builtins unwatchable via execve;
+    append_unique_rule "-a always,exit -F arch=b64 -S kill -F a1=9 -F auid>=1000 -F auid!=-1 -k process_kill"
 
     # 10. Custom Directory Monitoring (real logged-in users only: auid>=1000, auid!=-1)
     add_user_dir_watch /application app_mod
@@ -5423,6 +5660,15 @@ def _check_sudo_misuse(server_id, data):
             continue
         ae_cmd = (_extract_audit_cmdline(raw_line) or ae.get("comm") or "").strip()
         if ae_cmd and any(cmd in ae_cmd.lower() for cmd in ["userdel", "passwd", "usermod", "useradd", "chmod", "chown", "dropdb", "pkill", "killall"]):
+            _ae_cm = re.search(r'comm="?([^"\s]+)"?', raw_line or "")
+            _ae_em = re.search(r'exe="?([^"\s]+)"?', raw_line or "")
+            _ae_fm = re.search(r'name="?([^"\s]+)"?', raw_line or "") or re.search(r'filename="?([^"\s]+)"?', raw_line or "")
+            _ae_key = str(ae.get("key") or "perm_mod")
+            _ae_comm = _ae_cm.group(1) if _ae_cm else str(ae.get("comm") or "")
+            _ae_exe = _ae_em.group(1) if _ae_em else str(ae.get("exe") or "")
+            _ae_file = _ae_fm.group(1) if _ae_fm else str(ae.get("path") or "")
+            if _is_benign_os_lifecycle_audit_event(_ae_key, _ae_file, comm=_ae_comm, exe=_ae_exe, cmdline=ae_cmd, line=raw_line):
+                continue
             candidates.append((ae_cmd, ae.get("username", ""), raw_line))
 
     batch_tz_offset = db._extract_batch_tz_offset_seconds(
@@ -5639,22 +5885,20 @@ def _check_unified_fim(server_id, data):
                 continue
             c_m = re.search(r'comm="?([^"\s]+)"?', last_event.get("line", "")) if last_event else None
             e_m = re.search(r'exe="?([^"\s]+)"?', last_event.get("line", "")) if last_event else None
+            fc_line = last_event.get("line", "") if last_event else ""
+            fc_comm = (c_m.group(1) if c_m else (last_event.get("comm") if isinstance(last_event, dict) else "")) or ""
+            fc_exe = (e_m.group(1) if e_m else (last_event.get("exe") if isinstance(last_event, dict) else "")) or ""
+            fc_cmd = _extract_audit_cmdline(fc_line) or fc_comm
             fc_auid_low = str(auid_str or "").strip().lower()
             if not fc_auid_low and last_event:
-                _am_fc = re.search(r'\bauid=(\d+|-1)', last_event.get("line", "") or "")
+                _am_fc = re.search(r'\bauid=(\d+|-1)', fc_line or "")
                 fc_auid_low = _am_fc.group(1).strip().lower() if _am_fc else ""
             if fc_auid_low in ("4294967295", "-1", "unset") or str(actor or "").strip().lower() == "system daemon":
-                fc_line = last_event.get("line", "") if last_event else ""
-                fc_comm = (c_m.group(1) if c_m else (last_event.get("comm") if isinstance(last_event, dict) else "")) or ""
-                fc_exe = (e_m.group(1) if e_m else (last_event.get("exe") if isinstance(last_event, dict) else "")) or ""
-                fc_cmd = _extract_audit_cmdline(fc_line) or fc_comm
                 if not _is_allowed_system_daemon_audit_event(matched_key, path, comm=fc_comm, exe=fc_exe, cmdline=fc_cmd, line=fc_line):
                     continue
+            if _is_benign_os_lifecycle_audit_event(matched_key, path, comm=fc_comm, exe=fc_exe, cmdline=fc_cmd, line=fc_line):
+                continue
             if matched_key == "delete":
-                comm_pre = (c_m.group(1).lower() if c_m else "")
-                exe_pre = (e_m.group(1).lower() if e_m else "")
-                if any(sd in exe_pre or sd in comm_pre for sd in ["systemd", "containerd", "dockerd", "journald", "logind", "udevd", "tmpfiles", "cron"]):
-                    continue
                 if str(path).strip() in ("/", "", "//"):
                     continue
             alerted_keys.add(matched_key)
@@ -5672,6 +5916,9 @@ def _check_unified_fim(server_id, data):
                 human_msg
             )
         else:
+            p_low = (path or "").strip().lower()
+            if any(tok in p_low for tok in _BENIGN_EPHEMERAL_DESKTOP_TOKENS) or os.path.basename(p_low).startswith((".xauthority", ".iceauthority", ".pulse-cookie")):
+                continue
             actor_str = f" by user '{actor}'" if actor else ""
             _create_alert_dedup(
                 server_id, f'FIM_{path.replace("/", "_")}', 'critical',
@@ -5701,10 +5948,19 @@ def _check_unified_fim(server_id, data):
             for ev in reversed(events):
                 ev_line = ev.get("line", "")
                 f_m = re.search(r'name="?([^"\s]+)"?', ev_line) or re.search(r'filename="?([^"\s]+)"?', ev_line)
-                fn = (f_m.group(1) if f_m else "").lower()
-                if not any(noise in fn for noise in [".bash_history", "/logs/", ".log", "/.git/"]):
-                    last_event = ev
-                    break
+                fn_raw = f_m.group(1) if f_m else (ev.get("path") or "")
+                fn = fn_raw.lower()
+                if any(noise in fn for noise in [".bash_history", "/logs/", ".log", "/.git/"]):
+                    continue
+                ev_cm = re.search(r'comm="?([^"\s]+)"?', ev_line)
+                ev_em = re.search(r'exe="?([^"\s]+)"?', ev_line)
+                ev_comm = (ev_cm.group(1) if ev_cm else (ev.get("comm") or ""))
+                ev_exe = (ev_em.group(1) if ev_em else (ev.get("exe") or ""))
+                ev_cmd = _extract_audit_cmdline(ev_line) or ev_comm
+                if _is_benign_os_lifecycle_audit_event(key, fn_raw, comm=ev_comm, exe=ev_exe, cmdline=ev_cmd, line=ev_line):
+                    continue
+                last_event = ev
+                break
             candidate_events = [last_event]
 
         for cur_event in candidate_events:
@@ -5777,13 +6033,12 @@ def _check_unified_fim(server_id, data):
                 ):
                     continue
 
-            # Suppress internal SOC agent self-restarts, read-only pgrep, and redundant syscall=62 from pkill/killall
+            # Suppress OS/systemd/desktop lifecycle SIGKILL noise (e.g. systemd --user -> null-sink),
+            # internal SOC agent self-restarts, read-only pgrep, and duplicate pkill/killall syscall=62
+            kill_target = None
             if key == "process_kill":
-                if any(ag in cmd_check_low for ag in ["node_push_agent", "securepulse", "bsmart-agent", "bsmart_agent", "agent-2.1"]):
-                    continue
-                if comm_raw_low == "pgrep" and not (cmdline or "").strip().lower().startswith("pkill"):
-                    continue
-                if re.search(r'\bsyscall=62\b', line or "") and comm_raw_low in ("pkill", "killall"):
+                kill_target = _resolve_kill_event_target(server_id, cmdline, line)
+                if _is_benign_os_process_kill(comm_raw_low, exe_str_val, cmdline, line, kill_target=kill_target):
                     continue
 
             # For interactive systemctl (service_control), alert only on state-changing subcommands
@@ -5836,15 +6091,13 @@ def _check_unified_fim(server_id, data):
 
             if _is_benign_bash_history_append(key, line, exe_str_val, filename_str):
                 continue
+            if _is_benign_os_lifecycle_audit_event(key, filename_str, comm=comm_raw_low, exe=exe_str_val, cmdline=cmdline, line=line):
+                continue
             if key in ("app_mod", "data_mod") and any(n in f_lower for n in ["/logs/", ".log", "/.git/", "/tmp/", "/temp/"]):
                 continue
             if key == "app_mod" and not _is_rule_enabled('AUDIT_APP_MOD', default=False) and not _is_rule_enabled('app_mod', default=False):
                 continue
             if key == "delete":
-                comm_val = (c_m.group(1) if c_m else "").lower()
-                exe_val = exe_str_val.lower()
-                if any(sd in exe_val or sd in comm_val for sd in ["systemd", "containerd", "dockerd", "journald", "logind", "udevd", "tmpfiles", "cron"]):
-                    continue
                 if filename_str in ("/", "", "//", None) or f_lower in ("/", "", "//"):
                     continue
                 if any(ephem in f_lower for ephem in ["/run/", "/tmp/", "/temp/", "/proc/", "/sys/", "/dev/", ".pid", ".socket", ".cgroup"]):
@@ -5880,7 +6133,8 @@ def _check_unified_fim(server_id, data):
             else:
                 severity = "warning"
 
-            kill_target = _resolve_kill_event_target(server_id, cmdline, line) if key == "process_kill" else None
+            if key != "process_kill":
+                kill_target = None
 
             display_key = "System Config" if key in ("(null)", "null", "") else key.replace('_', ' ').title()
             if key in _COMMAND_TRACKING_KEYS and cmdline:

@@ -1093,6 +1093,16 @@ class TestAuditdCoverageAndDedup(unittest.TestCase):
             self.assertIn(f"add_exec_rule {resolved_bin} ", script)
         self.assertIn("discover_busy_bins", script)
         self.assertIn("-a never,exit -F arch=b64 -F exe=$bin -F dir=$d_real", script)
+        self.assertIn("-a never,exit -F arch=b64 -S kill -F exe=$sysd_real", script)
+        self.assertIn("-a never,exit -F arch=b64 -F exe=$hbin -F dir=$home_real", script)
+        self.assertLess(
+            script.index("-a never,exit -F arch=b64 -S kill -F exe=$sysd_real"),
+            script.index('append_unique_rule "-a always,exit -F arch=b64 -S kill -F a1=9 -F auid>=1000 -F auid!=-1 -k process_kill"'),
+        )
+        self.assertLess(
+            script.index("-a never,exit -F arch=b64 -F exe=$hbin -F dir=$home_real"),
+            script.index("add_user_dir_watch /home home_mod"),
+        )
         self.assertIn("if [ -e /root/.ssh/authorized_keys ]; then", script)
         self.assertIn("elif [ -d /root/.ssh ]; then", script)
         self.assertIn("if [ -e /root/.bash_history ]; then", script)
@@ -1234,7 +1244,7 @@ exit 0
                 self.assertNotIn("app_mod", gen_rules)
                 self.assertNotIn("data_mod", gen_rules)
                 self.assertNotIn("home_mod", gen_rules)
-                self.assertNotIn("-a never,exit", gen_rules)
+                self.assertNotIn("-F dir=", gen_rules)
                 self.assertIn("-k process_kill", gen_rules)
                 self.assertTrue(os.path.exists(os.path.join(td, "loaded.rules")))
                 self.assertEqual(glob.glob(os.path.join(td, "var_missing", "backups", "securepulse-audit-*")), [])
@@ -1259,7 +1269,7 @@ exit 0
                     with open(bp, "w", encoding="utf-8", newline="\n") as fh:
                         fh.write("#!/usr/bin/env bash\nexit 0\n")
                     os.chmod(bp, 0o755)
-                for noisy_exec in ("tar", "zip", "base64", "curl"):
+                for noisy_exec in ("tar", "zip", "base64", "curl", "xauth", "pulseaudio"):
                     np_bin = os.path.join(fake_bin, noisy_exec)
                     with open(np_bin, "w", encoding="utf-8", newline="\n") as fh:
                         fh.write("#!/usr/bin/env bash\nexit 0\n")
@@ -1298,11 +1308,13 @@ exit 0
                 with open(os.path.join(rules_d, "50-securepulse.rules"), "r", encoding="utf-8") as fh:
                     busy_rules = fh.read()
 
-                # Busy runtime/DB never-rules exist and precede auid>=1000 dir watches
+                # Busy runtime/DB & home-desktop never-rules exist and precede auid>=1000 dir watches
                 self.assertIn("/bin/java -F dir=", busy_rules)
                 self.assertIn("/bin/postgres -F dir=", busy_rules)
                 self.assertIn("/bin/node -F dir=", busy_rules)
                 self.assertIn("/bin/redis-server -F dir=", busy_rules)
+                self.assertIn("/bin/xauth -F dir=", busy_rules)
+                self.assertIn("/bin/pulseaudio -F dir=", busy_rules)
                 self.assertNotIn("(deleted)", busy_rules)
                 self.assertIn("-F auid>=1000 -F auid!=-1 -k app_mod", busy_rules)
                 self.assertIn("-F auid>=1000 -F auid!=-1 -k data_mod", busy_rules)
@@ -1310,10 +1322,13 @@ exit 0
                 self.assertNotIn("-w /", "\n".join(ln for ln in busy_rules.splitlines() if "app_mod" in ln or "data_mod" in ln or "home_mod" in ln))
 
                 first_never_idx = busy_rules.index("-a never,exit -F arch=b64 -F exe=")
+                xauth_never_idx = busy_rules.index("/bin/xauth -F dir=")
                 app_watch_idx = busy_rules.index("-k app_mod")
                 data_watch_idx = busy_rules.index("-k data_mod")
+                home_watch_idx = busy_rules.index("-k home_mod")
                 self.assertLess(first_never_idx, app_watch_idx)
                 self.assertLess(first_never_idx, data_watch_idx)
+                self.assertLess(xauth_never_idx, home_watch_idx)
 
                 # Re-run must be idempotent and NOT create an extra empty backup dir
                 sim_res2 = subprocess.run([bash_bin, sim_path], capture_output=True, text=True, timeout=20)
@@ -1559,6 +1574,145 @@ exit 0
         self.assertEqual(len(files_res.get("files") or []), 1)
         self.assertEqual(files_res["files"][0]["source"], "/var/log/auth.log")
 
+    def test_os_desktop_lifecycle_noise_suppressed_while_genuine_threats_alert(self):
+        """
+        Ensure OS/systemd/X11/desktop lifecycle events never generate false incidents
+        (including #INC-8560 systemd --user SIGKILL -> null-sink and xauth .Xauthority),
+        while genuine operator kills/deletes/chmod/mixed-batch tamper STILL fire, and verify
+        historical backlog cleanup migration closes noisy incidents without touching genuine ones.
+        """
+        ts = time.time() - 2.0
+        kill_java_hex = "kill\x00-9\x002222".encode("utf-8").hex()
+        rm_app_hex = "rm\x00-rf\x00/application/app/prod.jar".encode("utf-8").hex()
+        chmod_777_sudoers_hex = "chmod\x00777\x00/etc/sudoers".encode("utf-8").hex()
+
+        with patch.object(app_module, "_is_rule_enabled", return_value=True):
+            # Server 14: All OS/systemd/desktop noise (0 incidents expected)
+            app_module._check_unified_fim(14, {
+                "audit_events": [
+                    {
+                        # Exact #INC-8560 reproduction: systemd --user SIGKILL targeting null-sink
+                        "serial": 9901, "epoch": ts, "key": "process_kill",
+                        "auid": "1742601378", "username": "manoj.kn", "effective_user": "manoj.kn",
+                        "comm": "systemd", "exe": "/usr/lib/systemd/systemd",
+                        "line": (
+                            f'type=SYSCALL msg=audit({ts:.3f}:9901): arch=c00000b7 syscall=62 success=yes exit=0 '
+                            f'a0=89698 a1=9 auid=1742601378 uid=1742601378 gid=1742600513 euid=1742601378 '
+                            f'comm="systemd" exe="/usr/lib/systemd/systemd" key="process_kill"\n'
+                            f'type=OBJ_PID msg=audit({ts:.3f}:9901): opid=562936 oauid=1742601378 ouid=1742601378 '
+                            f'oses=99 obj=unconfined ocomm="null-sink"'
+                        ),
+                    },
+                    {
+                        # xauth manipulating .Xauthority-c on SSH/RDP login
+                        "serial": 9902, "epoch": ts + 0.1, "key": "home_mod",
+                        "auid": "1742601378", "username": "manoj.kn",
+                        "comm": "xauth", "exe": "/usr/bin/xauth", "path": "/home/manoj.kn/.Xauthority-c",
+                        "line": f'type=SYSCALL msg=audit({ts+0.1:.3f}:9902): auid=1742601378 uid=1742601378 comm="xauth" exe="/usr/bin/xauth" name="/home/manoj.kn/.Xauthority-c" key="home_mod"',
+                    },
+                    {
+                        # desktop pipewire unlinking runtime file under delete
+                        "serial": 9903, "epoch": ts + 0.2, "key": "delete",
+                        "auid": "1742601378", "username": "manoj.kn",
+                        "comm": "pipewire", "exe": "/usr/bin/pipewire", "path": "/run/user/1000/pipewire-0",
+                        "line": f'type=SYSCALL msg=audit({ts+0.2:.3f}:9903): auid=1742601378 comm="pipewire" exe="/usr/bin/pipewire" name="/run/user/1000/pipewire-0" key="delete"',
+                    },
+                    {
+                        # chronyd NTP clock adjustment under time-change
+                        "serial": 9904, "epoch": ts + 0.3, "key": "time-change",
+                        "auid": "1002", "username": "mannan",
+                        "comm": "chronyd", "exe": "/usr/sbin/chronyd",
+                        "line": f'type=SYSCALL msg=audit({ts+0.3:.3f}:9904): auid=1002 comm="chronyd" exe="/usr/sbin/chronyd" key="time-change"',
+                    },
+                    {
+                        # sudo fchmodat on /dev/pts/3 PTY device
+                        "serial": 9905, "epoch": ts + 0.4, "key": "perm_mod",
+                        "auid": "1002", "username": "mannan",
+                        "comm": "sudo", "exe": "/usr/bin/sudo", "path": "/dev/pts/3",
+                        "line": f'type=SYSCALL msg=audit({ts+0.4:.3f}:9905): auid=1002 comm="sudo" exe="/usr/bin/sudo" name="/dev/pts/3" key="perm_mod"',
+                    },
+                ],
+                "file_changes": [
+                    {"path": "/home/manoj.kn/.Xauthority-n", "type": "modified", "detail": "X11 cookie update"},
+                    {"path": "/home/manoj.kn/.cache/dconf/user", "type": "modified", "detail": "desktop cache"},
+                ],
+            })
+            self.assertEqual(len(self._fetch_open_incidents(14)), 0, f"Expected 0 OS/desktop false incidents on server 14, got {self._fetch_open_incidents(14)}")
+
+            # Server 15: Mixed batch (real /home tamper followed by xauth noise) + real kill/delete/chmod 777 -> all 4 MUST fire
+            app_module._check_unified_fim(15, {
+                "audit_events": [
+                    {
+                        # Real user modification in /home followed by xauth noise in same batch
+                        "serial": 9910, "epoch": ts, "key": "home_mod",
+                        "auid": "1002", "username": "mannan",
+                        "comm": "vi", "exe": "/usr/bin/vim.basic", "path": "/home/mannan/prod.sql",
+                        "line": f'type=SYSCALL msg=audit({ts:.3f}:9910): auid=1002 comm="vi" exe="/usr/bin/vim.basic" name="/home/mannan/prod.sql" key="home_mod"',
+                    },
+                    {
+                        "serial": 9911, "epoch": ts + 0.05, "key": "home_mod",
+                        "auid": "1002", "username": "mannan",
+                        "comm": "xauth", "exe": "/usr/bin/xauth", "path": "/home/mannan/.Xauthority-c",
+                        "line": f'type=SYSCALL msg=audit({ts+0.05:.3f}:9911): auid=1002 comm="xauth" exe="/usr/bin/xauth" name="/home/mannan/.Xauthority-c" key="home_mod"',
+                    },
+                    {
+                        # Genuine CLI kill -9 targeting java
+                        "serial": 9912, "epoch": ts + 0.1, "key": "process_kill",
+                        "auid": "1002", "username": "mannan",
+                        "comm": "kill", "exe": "/usr/bin/kill",
+                        "line": (
+                            f'type=SYSCALL msg=audit({ts+0.1:.3f}:9912): syscall=62 auid=1002 comm="kill" exe="/usr/bin/kill" key="process_kill"\n'
+                            f'type=EXECVE msg=audit({ts+0.1:.3f}:9912): argc=3 a0="kill" a1="-9" a2="2222"\n'
+                            f'type=OBJ_PID msg=audit({ts+0.1:.3f}:9912): opid=2222 ocomm="java" proctitle={kill_java_hex}'
+                        ),
+                    },
+                    {
+                        # Genuine rm -rf inside /application
+                        "serial": 9913, "epoch": ts + 0.2, "key": "delete",
+                        "auid": "1002", "username": "mannan",
+                        "comm": "rm", "exe": "/usr/bin/rm", "path": "/application/app/prod.jar",
+                        "line": f'type=SYSCALL msg=audit({ts+0.2:.3f}:9913): syscall=263 auid=1002 comm="rm" exe="/usr/bin/rm" name="/application/app/prod.jar" key="delete" proctitle={rm_app_hex}',
+                    },
+                    {
+                        # Genuine chmod 777 on /etc/sudoers
+                        "serial": 9914, "epoch": ts + 0.3, "key": "scope",
+                        "auid": "1002", "username": "mannan",
+                        "comm": "chmod", "exe": "/usr/bin/chmod", "path": "/etc/sudoers",
+                        "line": f'type=SYSCALL msg=audit({ts+0.3:.3f}:9914): syscall=268 auid=1002 comm="chmod" exe="/usr/bin/chmod" name="/etc/sudoers" key="scope" proctitle={chmod_777_sudoers_hex}',
+                    },
+                ],
+                "file_changes": [],
+            })
+
+        incs_15 = self._fetch_open_incidents(15)
+        self.assertEqual(len(incs_15), 4, f"Expected all 4 genuine incidents (home_mod, kill java, rm /application, chmod 777 sudoers), got {incs_15}")
+
+        # Verify historical cleanup migration closes #INC-8560 + xauth noise while keeping genuine java kill OPEN
+        with db.get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO incidents (id, title, severity, description, status, assigned_to, server_id, dedup_key, occurrences)
+                    VALUES
+                    (8560, 'Process Kill (kill -9 562995 -> null-sink) by manoj.kn', 'critical',
+                     'Detection Rule [Kernel Audit]: process_kill event triggered by user ''manoj.kn'' (effective: ''manoj.kn'', AUID: 1742601378) executed ''kill -9 562995'' (/usr/lib/systemd/systemd) targeting null-sink PID 562936.',
+                     'open', 'Unassigned', 14, '14:AUDIT_PROCESS_KILL', 1),
+                    (8561, 'Home Mod Alert by manoj.kn', 'warning',
+                     'Detection Rule [Kernel Audit]: home_mod event triggered by user ''manoj.kn'' using ''xauth'' (/usr/bin/xauth) on file ''/home/manoj.kn/.Xauthority-c''.',
+                     'open', 'Unassigned', 14, '14:AUDIT_HOME_MOD', 1),
+                    (8562, 'Process Kill (kill -9 2222 -> java) by mannan', 'critical',
+                     'Detection Rule [Kernel Audit]: process_kill event triggered by user ''mannan'' (effective: ''mannan'', AUID: 1002) executed ''kill -9 2222'' (/usr/bin/kill) targeting java PID 2222.',
+                     'open', 'Unassigned', 14, '14:AUDIT_PROCESS_KILL_JAVA', 1);
+                    """
+                )
+        db.init_db()
+        with db.get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, status FROM incidents WHERE id IN (8560, 8561, 8562) ORDER BY id;")
+                statuses = {r["id"]: r["status"] for r in cur.fetchall()}
+        self.assertEqual(statuses.get(8560), "closed")
+        self.assertEqual(statuses.get(8561), "closed")
+        self.assertEqual(statuses.get(8562), "open")
 
 
 if __name__ == "__main__":
