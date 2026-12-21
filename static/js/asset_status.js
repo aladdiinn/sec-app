@@ -1908,6 +1908,10 @@ function spRenderDbSessions(containerId, countBadgeId, sessions, opts = {}) {
             <option value="ACTIVE" ${selectedStatus === 'ACTIVE' ? 'selected' : ''}>ACTIVE</option>
             <option value="CLOSED" ${selectedStatus === 'CLOSED' ? 'selected' : ''}>CLOSED</option>
         </select>
+        <label style="display:inline-flex; align-items:center; gap:5px; font-size:10.5px; font-weight:600; color:var(--text2); cursor:pointer; user-select:none;" title="Show automated app-pool &amp; monitoring sessions">
+            <input type="checkbox" ${window._spDbSessShowPool ? 'checked' : ''} onchange="spToggleDbSessionsPoolFilter('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', this.checked)" style="accent-color:#a855f7; cursor:pointer;" />
+            <span>Show Automated</span>
+        </label>
         <a href="/db-siem${meta.serverId ? '?server_id=' + encodeURIComponent(meta.serverId) : ''}" class="sp-db-purple-text" style="margin-left:auto; font-size:10.5px; text-decoration:none;">Fleet DB SIEM →</a>
     </div>`;
 

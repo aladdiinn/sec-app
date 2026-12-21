@@ -790,6 +790,13 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         self.assertEqual(dbs_metrics["focusBtnColor"], "rgb(255, 255, 255)")
         self.assertEqual(dbs_metrics["sqlBtnColor"], "rgb(120, 53, 15)")
         self.assertEqual(dbs_metrics["actCntColor"], "rgb(255, 255, 255)")
+
+        # Verify "Show Automated" toolbar checkbox reveals automated pool rows and syncs Focus bar button
+        page.click("#dbs-sess-show-auto")
+        page.wait_for_function("() => document.getElementById('dbs-sessions-tbody')?.innerText.includes('mdm_deployment')", timeout=8000)
+        self.assertTrue(page.is_checked("#dbs-sess-show-auto"))
+        self.assertIn("DBA/human", page.inner_text("#dbs-kpi-active-sess"))
+
         self._assert_clean_page(ctx, page, errs, s500, "Light theme contrast and modal tab layout")
 
 

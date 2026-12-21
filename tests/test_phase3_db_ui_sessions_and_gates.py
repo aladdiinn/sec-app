@@ -797,20 +797,48 @@ if (!nonDbCard.includes('LINUX SERVER')) {
                 self.assertIn(tok, rep_html)
             with open(os.path.join(root_dir, "templates", "db_siem.html"), "r", encoding="utf-8") as f:
                 dbs_html = f.read()
-            for tok in ("dbsClearSessionFilters", "dbs-sess-clear-btn", "dbs-sess-active-filters", "dbs-ip-clear"):
+            for tok in ("dbsClearSessionFilters", "dbs-sess-clear-btn", "dbs-sess-active-filters", "dbs-ip-clear", "dbs-sess-show-auto"):
                 self.assertIn(tok, dbs_html)
 
-            # Flood regression (>3000 automated mdm_deployment rows AFTER postgres): postgres MUST stay visible in suggestions & sessions
+            # Orphan 'local' mdm_deployment active row must reconcile to 'closed' when newer short closed pool rows have host IP 10.0.0.27 (<=120s)
+            orphan_evs = [
+                {
+                    "db_engine": "postgresql", "instance_id": "pg:6412:data", "port": 6412, "pid": 9901,
+                    "timestamp": "2026-12-18 11:50:00.000 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": "[2026-12-18 11:50:00.000 IST]mdm_deployment@[local]->prod:[unknown] [9901] LOG:  connection authorized: user=mdm_deployment database=meterdata_bescom",
+                },
+                {
+                    "db_engine": "postgresql", "instance_id": "pg:6412:data", "port": 6412, "pid": 9902,
+                    "timestamp": "2026-12-18 11:55:00.000 IST", "level": "LOG", "category": "PG_CONNECTION",
+                    "excerpt": "[2026-12-18 11:55:00.000 IST]mdm_deployment@10.0.0.27->prod:app [9902] LOG:  disconnection: session time: 0:01:02.000 user=mdm_deployment database=meterdata_bescom host=10.0.0.27",
+                },
+            ]
+            db.record_db_audit_sessions(78, orphan_evs)
+            with db.get_db_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT status FROM db_audit_sessions WHERE server_id = %s AND pid = 9901;", (78,))
+                    self.assertEqual(cur.fetchone()["status"], "closed", "Orphan local pool active row should reconcile against mdm_deployment@10.0.0.27 closed rows")
+
+            # Flood regression (>5000 automated mdm_deployment rows): overview KPI MUST count beyond 5000 AND human users stay visible
+            now_utc = db.datetime.now(db.timezone.utc)
+            recent_iso = now_utc.strftime("%Y-%m-%d %H:%M:%S")
             with db.get_db_connection() as conn:
                 with conn.cursor() as cur:
                     flood_params = [
                         (78, "postgresql", "pg:6412:data", 6412, "mdm_deployment", "meterdata_bescom", "10.0.0.27",
-                         40000 + idx, "md5", f"2026-12-18T11:{(idx // 60) % 60:02d}:{idx % 60:02d}+00:00",
-                         f"2026-12-18T11:{(idx // 60) % 60:02d}:{idx % 60:02d}+00:00", 29, "closed", "flood")
-                        for idx in range(3150)
+                         40000 + idx, "md5", recent_iso, recent_iso, 29, "closed", "flood")
+                        for idx in range(5150)
                     ]
-                    for chunk_start in range(0, len(flood_params), 500):
-                        for row_p in flood_params[chunk_start:chunk_start + 500]:
+                    raw_sq = getattr(conn, "conn", None)
+                    if raw_sq is not None:
+                        raw_sq.executemany(
+                            """INSERT INTO db_audit_sessions
+                               (server_id, db_engine, instance_id, port, db_user, db_name, client_ip, pid, auth_method, login_time, logout_time, duration_seconds, status, raw_excerpt)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
+                            flood_params,
+                        )
+                    else:
+                        for row_p in flood_params:
                             cur.execute(
                                 """INSERT INTO db_audit_sessions
                                    (server_id, db_engine, instance_id, port, db_user, db_name, client_ip, pid, auth_method, login_time, logout_time, duration_seconds, status, raw_excerpt)
@@ -821,15 +849,21 @@ if (!nonDbCard.includes('LINUX SERVER')) {
 
             with patch.object(app_module, "get_session_user", return_value=admin_user), \
                  patch.object(app_module, "is_admin_user", return_value=True):
+                r_ov_big = _call_asgi(app_module.app, "GET", "/api/db-siem/overview")
+                self.assertEqual(r_ov_big.status_code, 200)
+                ov_sum = r_ov_big.json()["summary"]
+                self.assertGreaterEqual(ov_sum["total_sessions_24h"], 5150, f"Overview KPI must NOT cap at 5000: {ov_sum}")
+                self.assertGreaterEqual(ov_sum["automated_sessions_24h"], 5150)
+
                 r_flood_sess = _call_asgi(app_module.app, "GET", "/api/db-siem/sessions?server_id=78&timeframe=all&include_automated=false")
                 self.assertEqual(r_flood_sess.status_code, 200)
                 fsj = r_flood_sess.json()
-                self.assertIn("postgres", [u["db_user"] for u in fsj["distinct_users"]], "postgres vanished from distinct_users behind 3150 pool rows")
-                self.assertIn("postgres", [s["db_user"] for s in fsj["sessions"]], "postgres vanished from Focus View behind 3150 pool rows")
+                self.assertIn("postgres", [u["db_user"] for u in fsj["distinct_users"]], "postgres vanished from distinct_users behind 5150 pool rows")
+                self.assertIn("postgres", [s["db_user"] for s in fsj["sessions"]], "postgres vanished from Focus View behind 5150 pool rows")
 
                 r_flood_users = _call_asgi(app_module.app, "GET", "/api/reports/db-sessions/users?server_id=78&timeframe=30d")
                 self.assertEqual(r_flood_users.status_code, 200)
-                self.assertIn("postgres", [u["db_user"] for u in r_flood_users.json()["users"]], "postgres vanished from Reports user suggestions behind 3150 pool rows")
+                self.assertIn("postgres", [u["db_user"] for u in r_flood_users.json()["users"]], "postgres vanished from Reports user suggestions behind 5150 pool rows")
 
                 r_flood_pick = _call_asgi(app_module.app, "GET", "/api/db-siem/sessions?server_id=78&db_user=postgres&timeframe=all")
                 self.assertEqual(r_flood_pick.status_code, 200)

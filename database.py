@@ -13929,10 +13929,13 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
                              WHERE c.server_id = db_audit_sessions.server_id
                                AND c.instance_id = db_audit_sessions.instance_id
                                AND c.db_user = db_audit_sessions.db_user
-                               AND COALESCE(c.client_ip, '') = COALESCE(db_audit_sessions.client_ip, '')
+                               AND (
+                                   COALESCE(c.client_ip, '') = COALESCE(db_audit_sessions.client_ip, '')
+                                   OR COALESCE(LOWER(TRIM(db_audit_sessions.client_ip)), '') IN ('', 'local')
+                               )
                                AND c.status = 'closed'
                                AND c.login_time > db_audit_sessions.login_time
-                               AND COALESCE(c.duration_seconds, 0) <= 60
+                               AND COALESCE(c.duration_seconds, 0) <= 120
                          );""",
                     (server_id, inst_id, cutoff_ts),
                 )
@@ -14563,6 +14566,7 @@ def get_fleet_db_siem_overview(
             "total_clusters": 0, "servers_with_db": 0, "needs_audit_config": 0,
             "hba_risk_clusters": 0, "open_alerts": 0, "critical_alerts": 0,
             "high_alerts": 0, "total_sessions_24h": 0, "active_sessions": 0,
+            "human_sessions_24h": 0, "automated_sessions_24h": 0,
         },
         "instances": [],
         "servers": [],
@@ -14634,35 +14638,98 @@ def get_fleet_db_siem_overview(
                 if sv_al in ("critical", "high"):
                     crit_by_srv_port[k_sp] = crit_by_srv_port.get(k_sp, 0) + 1
 
-            # Recent session counts (last 24h) mapped by (server_id, port)
-            sess_where = ""
+            # Recent session counts (last 24h) via true SQL GROUP BY (no 5,000-row cap)
+            is_sq = _is_sqlite_cursor(cur)
+            cutoff_24h = datetime.now(timezone.utc) - timedelta(hours=24)
+            sess_where_parts = []
             if scoped_ids is not None:
                 ph = ",".join(["%s"] * len(scoped_ids))
-                sess_where = f"WHERE server_id IN ({ph})"
+                sess_where_parts.append(f"server_id IN ({ph})")
+            sess_where_only = f"WHERE {' AND '.join(sess_where_parts)}" if sess_where_parts else ""
+
             cur.execute(
-                f"""SELECT server_id, port, status, login_time
+                f"""SELECT server_id,
+                           SUM(CASE WHEN LOWER(COALESCE(status, 'active')) = 'active' THEN 1 ELSE 0 END) AS active_cnt
                     FROM db_audit_sessions
-                    {sess_where}
-                    ORDER BY login_time DESC, id DESC
-                    LIMIT 5000;""",
+                    {sess_where_only}
+                    GROUP BY server_id;""",
                 srv_params,
             )
-            cutoff_24h = datetime.now(timezone.utc) - timedelta(hours=24)
-            total_sessions_24h = 0
             active_sessions = 0
-            sess_by_srv_port = {}
             srv_ids_with_sessions = set()
             for sr in (cur.fetchall() or []):
                 s_id = int(sr["server_id"] if isinstance(sr, dict) else sr[0])
-                s_port = int((sr["port"] if isinstance(sr, dict) else sr[1]) or 0)
-                s_stat = str((sr["status"] if isinstance(sr, dict) else sr[2]) or "").lower()
-                s_lt = _parse_db_dt(sr["login_time"] if isinstance(sr, dict) else sr[3])
                 srv_ids_with_sessions.add(s_id)
-                if s_stat == "active":
-                    active_sessions += 1
-                if s_lt is None or s_lt >= cutoff_24h:
-                    total_sessions_24h += 1
-                    sess_by_srv_port[(s_id, s_port)] = sess_by_srv_port.get((s_id, s_port), 0) + 1
+                active_sessions += int((sr["active_cnt"] if isinstance(sr, dict) else sr[1]) or 0)
+
+            if is_sq:
+                dt_cond = "(login_time IS NULL OR REPLACE(substr(CAST(login_time AS TEXT), 1, 19), 'T', ' ') >= %s)"
+                dt_param = cutoff_24h.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                dt_cond = "(login_time IS NULL OR login_time >= %s)"
+                dt_param = cutoff_24h
+
+            w24_parts = list(sess_where_parts) + [dt_cond]
+            w24_params = tuple(list(srv_params) + [dt_param])
+            cur.execute(
+                f"""SELECT server_id,
+                           COALESCE(port, 0) AS port,
+                           LOWER(COALESCE(NULLIF(TRIM(db_user), ''), 'unknown')) AS db_user,
+                           COUNT(*) AS cnt,
+                           SUM(CASE WHEN COALESCE(duration_seconds, 0) >= 120
+                                      OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=psql%%'
+                                      OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=navicat%%'
+                                      OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=pgadmin%%'
+                                      OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=dbeaver%%'
+                                      OR LOWER(COALESCE(raw_excerpt, '')) LIKE '%%application_name=datagrip%%'
+                               THEN 1 ELSE 0 END) AS prio_cnt,
+                           SUM(CASE WHEN LOWER(COALESCE(status, 'closed')) = 'closed'
+                                     AND COALESCE(duration_seconds, 0) < 120 THEN 1 ELSE 0 END) AS short_closed_cnt
+                    FROM db_audit_sessions
+                    WHERE {' AND '.join(w24_parts)}
+                    GROUP BY server_id, COALESCE(port, 0), LOWER(COALESCE(NULLIF(TRIM(db_user), ''), 'unknown'));""",
+                w24_params,
+            )
+            grouped_24h = cur.fetchall() or []
+            user_totals_24h = {}
+            for gr in grouped_24h:
+                u_low = str((gr["db_user"] if isinstance(gr, dict) else gr[2]) or "unknown")
+                cnt_v = int((gr["cnt"] if isinstance(gr, dict) else gr[3]) or 0)
+                prio_v = int((gr["prio_cnt"] if isinstance(gr, dict) else gr[4]) or 0)
+                sc_v = int((gr["short_closed_cnt"] if isinstance(gr, dict) else gr[5]) or 0)
+                st_u = user_totals_24h.setdefault(u_low, {"cnt": 0, "prio": 0, "short_closed": 0})
+                st_u["cnt"] += cnt_v
+                st_u["prio"] += prio_v
+                st_u["short_closed"] += sc_v
+
+            automated_users_24h = set()
+            for u_low, st_u in user_totals_24h.items():
+                if u_low in _PRIV_DB_USERS:
+                    continue
+                if bool(_AUTOMATED_DB_USER_RE.match(u_low)):
+                    automated_users_24h.add(u_low)
+                elif st_u["prio"] == 0 and (st_u["short_closed"] >= 3 or st_u["cnt"] >= 4):
+                    automated_users_24h.add(u_low)
+
+            total_sessions_24h = 0
+            human_sessions_24h = 0
+            automated_sessions_24h = 0
+            sess_by_srv_port = {}
+            for gr in grouped_24h:
+                s_id = int(gr["server_id"] if isinstance(gr, dict) else gr[0])
+                s_port = int((gr["port"] if isinstance(gr, dict) else gr[1]) or 0)
+                u_low = str((gr["db_user"] if isinstance(gr, dict) else gr[2]) or "unknown")
+                cnt_v = int((gr["cnt"] if isinstance(gr, dict) else gr[3]) or 0)
+                prio_v = int((gr["prio_cnt"] if isinstance(gr, dict) else gr[4]) or 0)
+                srv_ids_with_sessions.add(s_id)
+                total_sessions_24h += cnt_v
+                sess_by_srv_port[(s_id, s_port)] = sess_by_srv_port.get((s_id, s_port), 0) + cnt_v
+                if u_low in automated_users_24h:
+                    auto_part = max(0, cnt_v - prio_v)
+                    automated_sessions_24h += auto_part
+                    human_sessions_24h += prio_v
+                else:
+                    human_sessions_24h += cnt_v
 
             eng_filter = (engine or "").strip().lower()
             post_filter = (posture or "").strip().lower()
@@ -14766,6 +14833,8 @@ def get_fleet_db_siem_overview(
                     "high_alerts": high_alerts_total,
                     "total_sessions_24h": total_sessions_24h,
                     "active_sessions": active_sessions,
+                    "human_sessions_24h": human_sessions_24h,
+                    "automated_sessions_24h": automated_sessions_24h,
                 },
                 "instances": filtered_clusters,
                 "servers": servers_meta,
