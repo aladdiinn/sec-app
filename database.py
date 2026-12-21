@@ -13150,6 +13150,15 @@ def sanitize_services_list(services_list: list) -> list:
         if sunit == "tomcat8.service" or sid == "unit:tomcat8.service" or "tomcat8" in sunit:
             continue
 
+        # 1b. Purge ephemeral PostgreSQL child worker backends (e.g. "postgres: 14/data: mdm_deployment ...")
+        scmd = str(s.get("cmdline") or "").lstrip().lower()
+        sdesc = str(s.get("description") or "").lstrip().lower()
+        if s.get("managed_by") == "process" and (
+            scmd.startswith("postgres:") or sdesc.startswith("postgres:")
+            or (sid.startswith("proc:postgresql") and not s.get("ports") and str(s.get("status") or "").lower() == "stopped")
+        ):
+            continue
+
         # 2. Drop duplicate proc:haproxy if systemd haproxy exists
         if has_haproxy_systemd and s.get("managed_by") == "process" and ("haproxy" in sname or "haproxy" in sid):
             continue
@@ -13766,8 +13775,20 @@ def record_db_audit_sessions(server_id: int, db_logs: list, tz_offset_seconds=No
     """Persist Group C DB connection/disconnection sessions strictly isolated from Linux OS User Audit."""
     if not server_id or not isinstance(db_logs, list) or not db_logs:
         return 0
+    if len(db_logs) <= 800:
+        prioritized_logs = db_logs
+    else:
+        prioritized_logs = [
+            ev for _, ev in sorted(
+                enumerate(db_logs),
+                key=lambda pair: (
+                    int(pair[1].get("priority", 9)) if isinstance(pair[1], dict) and str(pair[1].get("priority", "")).lstrip("-").isdigit() else 9,
+                    pair[0],
+                ),
+            )[:800]
+        ]
     parsed_events = []
-    for dbev in db_logs[:400]:
+    for dbev in prioritized_logs:
         pe = _parse_db_session_event(dbev, tz_offset_seconds=tz_offset_seconds)
         if pe:
             parsed_events.append(pe)
@@ -14915,6 +14936,31 @@ def get_fleet_db_siem_alerts(
         conn.close()
 
 
+_DB_DBA_HINT_SQL_COND = """LOWER(COALESCE(d.db_user, '')) IN ('postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser')
+    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=psql%%'
+    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=navicat%%'
+    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=pgadmin%%'
+    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=dbeaver%%'
+    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=datagrip%%'"""
+
+
+def _build_db_audit_time_bounds_sql(start_dt, end_dt, is_sq: bool, col_expr: str = "d.login_time") -> tuple:
+    """Build portable SQL time bounds and params for SQLite/PostgreSQL db_audit_sessions queries."""
+    clauses = []
+    params = []
+    for op, dt_val in ((">=", start_dt), ("<=", end_dt)):
+        if dt_val is None:
+            continue
+        if is_sq:
+            clauses.append(f"({col_expr} IS NULL OR REPLACE(substr(CAST({col_expr} AS TEXT), 1, 19), 'T', ' ') {op} %s)")
+            dt_utc = dt_val.astimezone(timezone.utc) if dt_val.tzinfo else dt_val.replace(tzinfo=timezone.utc)
+            params.append(dt_utc.strftime("%Y-%m-%d %H:%M:%S"))
+        else:
+            clauses.append(f"({col_expr} IS NULL OR {col_expr} {op} %s)")
+            params.append(dt_val)
+    return clauses, params
+
+
 def get_fleet_db_audit_sessions(
     allowed_project_ids=None,
     project_id: Optional[int] = None,
@@ -14934,8 +14980,9 @@ def get_fleet_db_audit_sessions(
     """Query Group C DB session history across fleet or selected project/server with autocomplete facets."""
     empty_res = {
         "sessions": [], "total": 0, "primary_count": 0, "automated_count": 0,
-        "automated_users": [], "distinct_users": [], "distinct_ips": [],
-        "available_ports": [], "unconfigured_clusters": [], "timeframe_label": "Last 24 Hours",
+        "automated_users": [], "distinct_users": [], "historical_dba_users": [],
+        "distinct_ips": [], "available_ports": [], "unconfigured_clusters": [],
+        "timeframe_label": "Last 24 Hours",
     }
     conn = get_db_connection()
     if not conn:
@@ -14970,19 +15017,25 @@ def get_fleet_db_audit_sessions(
                 ph = ",".join(["%s"] * len(scoped_ids))
                 where_srv_parts.append(f"d.server_id IN ({ph})")
                 srv_params.extend(scoped_ids)
-            where_srv = f"WHERE {' AND '.join(where_srv_parts)}" if where_srv_parts else ""
 
-            # 1. Real SQL GROUP BY facets across ALL rows in scope (never truncated by 3,000-row pool floods)
+            is_sq = _is_sqlite_cursor(cur)
+            dt_clauses, dt_params = _build_db_audit_time_bounds_sql(start_dt, end_dt, is_sq, col_expr="d.login_time")
+            facet_clauses = list(where_srv_parts) + dt_clauses
+            facet_params = list(srv_params) + dt_params
+            where_facet = f"WHERE {' AND '.join(facet_clauses)}" if facet_clauses else ""
+
+            # 1. Real SQL GROUP BY facets scoped to active timeframe (with privileged DBA users sorted ahead of any 300-row cap)
             cur.execute(
                 f"""SELECT COALESCE(NULLIF(TRIM(d.db_user), ''), 'unknown') AS db_user,
                            COUNT(*) AS session_count,
                            MAX(d.login_time) AS last_seen
                     FROM db_audit_sessions d
-                    {where_srv}
+                    {where_facet}
                     GROUP BY COALESCE(NULLIF(TRIM(d.db_user), ''), 'unknown')
-                    ORDER BY COUNT(*) DESC, db_user ASC
+                    ORDER BY CASE WHEN LOWER(COALESCE(NULLIF(TRIM(d.db_user), ''), 'unknown')) IN ('postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser') THEN 0 ELSE 1 END ASC,
+                             COUNT(*) DESC, db_user ASC
                     LIMIT 300;""",
-                tuple(srv_params),
+                tuple(facet_params),
             )
             agg_users_rows = [dict(r) for r in (cur.fetchall() or [])]
 
@@ -14991,28 +15044,45 @@ def get_fleet_db_audit_sessions(
                            COUNT(*) AS session_count,
                            MAX(d.login_time) AS last_seen
                     FROM db_audit_sessions d
-                    {where_srv}
+                    {where_facet}
                     GROUP BY COALESCE(NULLIF(TRIM(d.client_ip), ''), 'local')
                     ORDER BY COUNT(*) DESC, client_ip ASC
                     LIMIT 100;""",
-                tuple(srv_params),
+                tuple(facet_params),
             )
             agg_ip_rows = [dict(r) for r in (cur.fetchall() or [])]
 
-            port_clauses = list(where_srv_parts) + ["d.port IS NOT NULL"]
+            port_clauses = list(facet_clauses) + ["d.port IS NOT NULL"]
             cur.execute(
                 f"""SELECT d.port, MAX(d.login_time) AS last_seen
                     FROM db_audit_sessions d
                     WHERE {' AND '.join(port_clauses)}
                     GROUP BY d.port
                     ORDER BY d.port ASC;""",
-                tuple(srv_params),
+                tuple(facet_params),
             )
             agg_port_rows = [dict(r) for r in (cur.fetchall() or [])]
 
+            # Surface historical privileged/interactive DBA users if the active window (e.g. 24h) has none
+            hist_dba_rows = []
+            if start_dt is not None:
+                hdba_clauses = list(where_srv_parts) + [f"({_DB_DBA_HINT_SQL_COND})"]
+                cur.execute(
+                    f"""SELECT COALESCE(NULLIF(TRIM(d.db_user), ''), 'unknown') AS db_user,
+                               COUNT(*) AS session_count,
+                               MAX(d.login_time) AS last_seen
+                        FROM db_audit_sessions d
+                        WHERE {' AND '.join(hdba_clauses)}
+                        GROUP BY COALESCE(NULLIF(TRIM(d.db_user), ''), 'unknown')
+                        ORDER BY MAX(d.login_time) DESC, COUNT(*) DESC, db_user ASC
+                        LIMIT 50;""",
+                    tuple(srv_params),
+                )
+                hist_dba_rows = [dict(r) for r in (cur.fetchall() or [])]
+
             # 2. Fetch sessions via SQL pushdown + Priority DBA/Interactive tier so human sessions survive heavy pool floods
-            sub_clauses = list(where_srv_parts)
-            sub_params = list(srv_params)
+            sub_clauses = list(where_srv_parts) + dt_clauses
+            sub_params = list(srv_params) + dt_params
             has_explicit_user_or_ip = False
             if u_filter and u_filter.lower() not in ("all", "all users"):
                 sub_clauses.append("LOWER(COALESCE(d.db_user, '')) = LOWER(%s)")
@@ -15066,15 +15136,7 @@ def get_fleet_db_audit_sessions(
                 _ingest_fetched(cur.fetchall())
             else:
                 # Tier 1A: Privileged DBA / >=180s / Interactive tools never drowned out by automated pool floods
-                prio_pred = """(
-                    LOWER(COALESCE(d.db_user, '')) IN ('postgres', 'root', 'admin', 'dba', 'rdsadmin', 'superuser')
-                    OR COALESCE(d.duration_seconds, 0) >= 180
-                    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=psql%%'
-                    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=navicat%%'
-                    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=pgadmin%%'
-                    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=dbeaver%%'
-                    OR LOWER(COALESCE(d.raw_excerpt, '')) LIKE '%%application_name=datagrip%%'
-                )"""
+                prio_pred = f"({_DB_DBA_HINT_SQL_COND} OR COALESCE(d.duration_seconds, 0) >= 180)"
                 prio_clauses = list(sub_clauses) + [prio_pred]
                 cur.execute(
                     f"""{base_select}
@@ -15164,6 +15226,22 @@ def get_fleet_db_audit_sessions(
                 "is_automated": is_auto,
             })
 
+        historical_dba_users = []
+        for hr in hist_dba_rows:
+            h_uname = str(hr.get("db_user") or "unknown").strip() or "unknown"
+            hu_low = h_uname.lower()
+            if hu_low in seen_u_low:
+                continue
+            if hu_low not in _PRIV_DB_USERS and (hu_low in automated_users or bool(_AUTOMATED_DB_USER_RE.match(hu_low))):
+                continue
+            seen_u_low.add(hu_low)
+            h_ls = _parse_db_dt(hr.get("last_seen"))
+            historical_dba_users.append({
+                "db_user": h_uname,
+                "session_count": int(hr.get("session_count") or 0),
+                "last_seen": h_ls.isoformat() if h_ls else None,
+            })
+
         distinct_ips = []
         for r in agg_ip_rows:
             cip = str(r.get("client_ip") or "local").strip() or "local"
@@ -15250,6 +15328,7 @@ def get_fleet_db_audit_sessions(
             "automated_count": len(automated_rows),
             "automated_users": sorted(matched_auto_users),
             "distinct_users": distinct_users,
+            "historical_dba_users": historical_dba_users,
             "distinct_ips": distinct_ips,
             "available_ports": sorted(ports_set),
             "unconfigured_clusters": unconfigured_clusters,

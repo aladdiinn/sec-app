@@ -870,6 +870,179 @@ if (!nonDbCard.includes('LINUX SERVER')) {
                 self.assertGreaterEqual(len(r_flood_pick.json()["sessions"]), 1)
                 self.assertTrue(all(s["db_user"] == "postgres" for s in r_flood_pick.json()["sessions"]))
 
+    def test_db_sessions_priority_ingest_window_facets_and_historical_dba_hints(self):
+        """Verify >800 event batches preserve priority=1 postgres logins, facets match timeframe, and older DBA logins surface."""
+        from datetime import datetime, timedelta, timezone
+        from tests.test_user_audit import _call_asgi
+
+        with self._sqlite_env():
+            with db.get_db_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT OR IGNORE INTO servers (id, name, hostname, ip, ip_address, status, approved_by) "
+                        "VALUES (79, 'db-79', 'db-node-79', '10.0.0.79', '10.0.0.79', 'online', 'admin');"
+                    )
+                    conn.commit()
+
+            now_utc = datetime.now(timezone.utc)
+            batch_logs = []
+            for idx in range(850):
+                t_str = (now_utc - timedelta(minutes=2) + timedelta(milliseconds=idx * 10)).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " UTC"
+                batch_logs.append({
+                    "db_engine": "postgresql",
+                    "instance_id": "pg-6412",
+                    "port": 6412,
+                    "timestamp": t_str,
+                    "pid": 20000 + idx,
+                    "level": "LOG",
+                    "category": "PG_CONNECTION",
+                    "priority": 2,
+                    "excerpt": "connection authorized: user=mdm_deployment database=mdmdb host=10.0.0.27",
+                })
+            batch_logs.append({
+                "db_engine": "postgresql",
+                "instance_id": "pg-6412",
+                "port": 6412,
+                "timestamp": (now_utc - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S.100 UTC"),
+                "pid": 99001,
+                "level": "LOG",
+                "category": "PG_CONNECTION",
+                "priority": 1,
+                "excerpt": "connection authorized: user=postgres database=postgres application_name=psql",
+            })
+            db.record_db_audit_sessions(79, batch_logs)
+
+            with db.get_db_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT db_user, status FROM db_audit_sessions WHERE server_id = 79 AND db_user = 'postgres';")
+                    pg_rows = cur.fetchall()
+                    self.assertEqual(len(pg_rows), 1, "priority=1 postgres login was truncated out of >800 batch")
+
+                    four_days_ago = (now_utc - timedelta(days=4)).strftime("%Y-%m-%d %H:%M:%S")
+                    three_days_ago = (now_utc - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
+                    cur.execute("UPDATE db_audit_sessions SET login_time = %s WHERE server_id = 79 AND db_user = 'postgres';", (four_days_ago,))
+                    cur.execute(
+                        "UPDATE db_audit_sessions SET login_time = %s WHERE id IN (SELECT id FROM db_audit_sessions WHERE server_id = 79 AND db_user = 'mdm_deployment' ORDER BY id ASC LIMIT 200);",
+                        (three_days_ago,),
+                    )
+                    conn.commit()
+
+            admin_user = {"id": 1, "username": "admin", "role": "admin"}
+            with patch.object(app_module, "get_session_user", return_value=admin_user), \
+                 patch.object(app_module, "is_admin_user", return_value=True):
+                r_24h = _call_asgi(app_module.app, "GET", "/api/db-siem/sessions?server_id=79&timeframe=24h&include_automated=false")
+                self.assertEqual(r_24h.status_code, 200)
+                j24 = r_24h.json()
+                mdm_24 = [u for u in j24["distinct_users"] if u["db_user"] == "mdm_deployment"]
+                self.assertTrue(mdm_24, "mdm_deployment missing from 24h facets")
+                self.assertLess(mdm_24[0]["session_count"], 799, "distinct_users mixed all-time count into Last 24 Hours")
+                self.assertNotIn("postgres", [u["db_user"] for u in j24["distinct_users"]])
+                self.assertIn("postgres", [u["db_user"] for u in j24["historical_dba_users"]], "4-day-old postgres login missing from historical_dba_users hint")
+
+                r_7d = _call_asgi(app_module.app, "GET", "/api/db-siem/sessions?server_id=79&timeframe=7d&include_automated=false")
+                self.assertEqual(r_7d.status_code, 200)
+                j7 = r_7d.json()
+                self.assertIn("postgres", [u["db_user"] for u in j7["distinct_users"]])
+                self.assertIn("postgres", [s["db_user"] for s in j7["sessions"]])
+                self.assertEqual(j7["historical_dba_users"], [])
+
+    def test_agent_discover_services_ignores_pg_workers_and_bounds_cache(self):
+        """Ensure PostgreSQL backend worker processes never accumulate in known_services or DB JSON."""
+        agent_extracted.known_services.clear()
+        agent_extracted._stopped_service_since.clear()
+        agent_extracted.last_service_discovery = 0
+
+        master_line = "3963657 postgres 12000 0.0 0.2 /usr/lib/postgresql/14/bin/postgres -D /data/pgsql/14/data -p 6412"
+        worker_lines = [
+            f"{310000 + i} postgres 15 0.1 0.1 postgres: 14/data: mdm_deployment meterdata_gescom 10.0.0.27({40000 + i}) idle"
+            for i in range(150)
+        ] + [
+            "310999 postgres 500 0.0 0.0 postgres: checkpointer",
+            "311000 postgres 5 0.0 0.0 psql -p 6412 -c \\q",
+        ]
+        ps_payload = ("\n".join([master_line] + worker_lines)).encode("utf-8")
+
+        def _fake_subproc(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "systemctl":
+                return b""
+            if cmd and cmd[0] == "ps":
+                return ps_payload
+            if cmd and cmd[0] == "docker":
+                raise FileNotFoundError("no docker")
+            return b""
+
+        with patch.object(agent_extracted, "get_open_ports", return_value=[{"pid": 3963657, "port": 6412}]), \
+             patch.object(agent_extracted.subprocess, "check_output", side_effect=_fake_subproc):
+            svcs = agent_extracted.discover_services(force=True)
+
+        self.assertEqual(len(svcs), 1, f"Forked postgres workers leaked into known_services: {svcs}")
+        self.assertEqual(svcs[0]["id"], "proc:postgresql-postgresql")
+        self.assertEqual(svcs[0]["pid"], 3963657)
+
+        # Transient standalone app stops and must be evicted after 120s instead of leaking forever
+        agent_extracted.known_services["proc:python-app-temp.py"] = {
+            "id": "proc:python-app-temp.py", "name": "temp.py", "type": "Python app",
+            "managed_by": "process", "status": "running", "pid": 44444,
+        }
+        with patch.object(agent_extracted, "get_open_ports", return_value=[{"pid": 3963657, "port": 6412}]), \
+             patch.object(agent_extracted.subprocess, "check_output", side_effect=_fake_subproc), \
+             patch.object(agent_extracted.time, "time", return_value=1000.0):
+            agent_extracted.discover_services(force=True)
+        self.assertIn("proc:python-app-temp.py", agent_extracted.known_services)
+        with patch.object(agent_extracted, "get_open_ports", return_value=[{"pid": 3963657, "port": 6412}]), \
+             patch.object(agent_extracted.subprocess, "check_output", side_effect=_fake_subproc), \
+             patch.object(agent_extracted.time, "time", return_value=1125.0):
+            agent_extracted.discover_services(force=True)
+        self.assertNotIn("proc:python-app-temp.py", agent_extracted.known_services)
+
+        # Existing DB JSON with bloated worker entries must be sanitized cleanly
+        cleaned = db.sanitize_services_list([
+            svcs[0],
+            {"id": "proc:postgresql-postgresql-313479", "name": "PostgreSQL", "managed_by": "process", "status": "stopped", "ports": [], "cmdline": "postgres: 14/data: mdm_deployment idle"},
+        ])
+        self.assertEqual([c["id"] for c in cleaned], ["proc:postgresql-postgresql"])
+
+    def test_big_prod_db_closes_beat_opens_and_pids_above_512_tracked(self):
+        """On large Prod DBs (>512 live PIDs, >150 events/cycle), tracked closes (p=2) and DBA logins (p=1) beat pool opens (p=3)."""
+        with tempfile.TemporaryDirectory() as td:
+            agent_extracted._db_rate_counters.clear()
+            agent_extracted._db_active_conn_pids.clear()
+            log_f = os.path.join(td, "postgresql-Prod.log")
+            with open(log_f, "w", encoding="utf-8") as f:
+                f.write("")
+            inst = {"instance_id": "pg:6412:prod", "port": 6412, "db_engine": "postgresql", "active_log_file": log_f}
+            chk = {"path": log_f, "inode": os.stat(log_f).st_ino, "device": os.stat(log_f).st_dev, "offset": 0}
+            # Open 650 concurrent pool PIDs across batches so _db_active_conn_pids must hold >512 entries
+            for b_idx in range(7):
+                agent_extracted._db_rate_counters.clear()
+                with open(log_f, "a", encoding="utf-8") as f:
+                    for k in range(95):
+                        pid_v = 10000 + b_idx * 100 + k
+                        f.write(f"[2026-12-21 16:40:{k%60:02d}.000 IST]mdm_deployment@10.0.0.27->prod:[unknown] [{pid_v}] LOG:  connection authorized: user=mdm_deployment database=prod\n")
+                res = agent_extracted._tail_pg_instance_log(inst, chk, 524288)
+                evts, _, chk = res
+                chk = chk
+            self.assertGreaterEqual(len(agent_extracted._db_active_conn_pids), 650, "Big Prod DB cap must hold >512 active PIDs")
+
+            # Now write 90 new pool opens + 90 closes (180 > 150) + 1 postgres login; DBA + closes must beat opens
+            agent_extracted._db_rate_counters.clear()
+            with open(log_f, "a", encoding="utf-8") as f:
+                for k in range(90):
+                    f.write(f"[2026-12-21 16:42:{k%60:02d}.000 IST]mdm_deployment@10.0.0.27->prod:[unknown] [{30000+k}] LOG:  connection authorized: user=mdm_deployment database=prod\n")
+                for k in range(90):
+                    pid_close = 10000 + k
+                    f.write(f"[2026-12-21 16:42:{k%60:02d}.500 IST]mdm_deployment@10.0.0.27->prod:app [{pid_close}] LOG:  disconnection: session time: 0:02:00.000 user=mdm_deployment database=prod host=10.0.0.27\n")
+                f.write("[2026-12-21 16:42:59.900 IST]postgres@[local]->postgres:[unknown] [99111] LOG:  connection authorized: user=postgres database=postgres application_name=psql\n")
+
+            with patch.object(agent_extracted, "_discover_db_instances_readonly", return_value=[inst]), \
+                 patch.object(agent_extracted, "load_db_checkpoint", return_value={"instances": {"pg:6412:prod": chk}}):
+                telem = agent_extracted.collect_db_siem_telemetry(force_discovery=False)
+            out = telem["db_logs"]
+            self.assertEqual(len(out), agent_extracted.DB_MAX_EVENTS_PER_CYCLE)
+            self.assertEqual(sum(1 for e in out if "user=postgres" in e["excerpt"]), 1)
+            self.assertEqual(sum(1 for e in out if "disconnection:" in e["excerpt"] and e["priority"] == 2), 90)
+            self.assertTrue(all(e["priority"] == 3 for e in out if "connection authorized:" in e["excerpt"] and "mdm_deployment" in e["excerpt"]))
+
 
 if __name__ == "__main__":
     unittest.main()

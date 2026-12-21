@@ -1,4 +1,4 @@
-import os, sys, time, json, socket, subprocess, glob, re, hashlib, gzip, threading, random, platform, zipfile, tarfile, hmac, ssl, traceback
+import os, sys, time, json, socket, subprocess, glob, re, hashlib, gzip, threading, random, platform, zipfile, tarfile, hmac, ssl, traceback, gc
 import urllib.request, urllib.error
 from datetime import datetime, timezone
 
@@ -392,6 +392,7 @@ class HeartbeatThread(threading.Thread):
 
 # ── AUTO-DETECTED SERVICES STATE & LOGIC ──
 known_services = {}
+_stopped_service_since = {}
 seen_nonces = set()
 task_results_queue = []
 last_service_discovery = 0
@@ -526,7 +527,12 @@ def discover_services(force=False):
 
             if cmd_s.startswith("[") and cmd_s.endswith("]"): continue
 
-            cmd_lower = cmd_s.lower()
+            cmd_strip = cmd_s.lstrip()
+            cmd_lower = cmd_strip.lower()
+            cmd_tokens = cmd_strip.split()
+            cmd_bin = os.path.basename(cmd_tokens[0]).lower() if cmd_tokens else ""
+            if cmd_bin in ("grep", "egrep", "fgrep", "rg", "sh", "bash", "dash", "zsh", "sudo", "su", "tail", "less", "cat", "head", "awk", "sed", "psql", "pg_dump", "pg_restore", "pg_isready", "pg_basebackup"):
+                continue
             pType = None
             pName = None
 
@@ -539,7 +545,7 @@ def discover_services(force=False):
             elif "nginx" in cmd_lower:
                 pType = "Nginx"
                 pName = "Nginx"
-            elif "postgres" in cmd_lower:
+            elif cmd_bin in ("postgres", "postmaster") and not cmd_strip.startswith("postgres:"):
                 pType = "PostgreSQL"
                 pName = "PostgreSQL"
             elif "mysqld" in cmd_lower or "mariadb" in cmd_lower:
@@ -669,7 +675,10 @@ def discover_services(force=False):
     except Exception:
         pass
 
-    # 4. Handle vanished services: mark as stopped instead of deleting
+    # 4. Handle vanished services: mark stopped briefly then evict transient proc:* entries to keep memory O(1)
+    for sid in current_found:
+        _stopped_service_since.pop(sid, None)
+    now_svc_ts = time.time()
     for sid, sdata in list(known_services.items()):
         # If docker discovery failed or timed out, preserve previous container status
         if sid.startswith("docker:") and not docker_success:
@@ -677,6 +686,11 @@ def discover_services(force=False):
         if sid not in current_found:
             sdata["status"] = "stopped"
             sdata["pid"] = None
+            if sid.startswith("proc:"):
+                first_stopped = _stopped_service_since.setdefault(sid, now_svc_ts)
+                if (now_svc_ts - first_stopped) >= 120.0 or len(known_services) > 64:
+                    known_services.pop(sid, None)
+                    _stopped_service_since.pop(sid, None)
 
     return list(known_services.values())
 
@@ -1418,6 +1432,7 @@ def collect_and_send_inventory(force_full=False):
                 "Content-Type": "application/json",
                 "X-Machine-ID": get_machine_id()
             }
+        del packages, payload, raw_bytes
 
         resp_bytes = send_agent_request("/api/agent/inventory", data=data_to_send, headers=headers, timeout=60)
         resp_data = json.loads(resp_bytes.decode())
@@ -2700,6 +2715,9 @@ def resolve_uid_to_user(uid_val):
         if u_int in KNOWN_UIDS:
             uname = KNOWN_UIDS[u_int]
     if uname != "unknown":
+        if len(_USER_CACHE) >= 512:
+            _USER_CACHE.clear()
+            _USER_CACHE_TS.clear()
         _USER_CACHE[u_int] = uname
         _USER_CACHE_TS[u_int] = now_ts
     return uname
@@ -3215,6 +3233,15 @@ def get_bash_commands():
 log_positions = {}
 _journal_primed = set()
 _journal_seen = {}
+
+def _prune_path_map(pmap, max_keys=128):
+    """Bound path->offset maps across months of rotated daily logs."""
+    if len(pmap) <= max_keys:
+        return
+    for k in [p for p in pmap if not os.path.exists(p)]:
+        pmap.pop(k, None)
+    while len(pmap) > max_keys:
+        pmap.pop(next(iter(pmap)), None)
 
 def _get_tz_offset_seconds():
     try:
@@ -4148,7 +4175,12 @@ def _is_pg_noise_and_classify(level, block_text):
         ca = am.group(1).strip().lower() if am else ""
         is_public_remote = bool(ch and not _is_private_or_local_db_host(ch))
         is_interactive = any(ca.startswith(pfx) for pfx in _PG_INTERACTIVE_APPS) if ca else False
-        conn_prio = 1 if (cu in _PG_PRIV_CONN_USERS or is_public_remote or is_interactive) else 2
+        if cu in _PG_PRIV_CONN_USERS or is_public_remote or is_interactive:
+            conn_prio = 1
+        elif after_lvl.lower().startswith("disconnection:"):
+            conn_prio = 2
+        else:
+            conn_prio = 3
         return False, "PG_CONNECTION", conn_prio
 
     if dur_m:
@@ -4290,7 +4322,7 @@ def _read_and_parse_pg_chunk(target_path, seek_pos, chunk_cap, inst, inst_id):
                 })
                 continue
             if category == "PG_CONNECTION" and "connection authorized:" in raw_text.lower() and conn_key is not None:
-                if len(_db_active_conn_pids) >= 512:
+                if len(_db_active_conn_pids) >= 2048:
                     _db_active_conn_pids.pop(next(iter(_db_active_conn_pids)), None)
                 _db_active_conn_pids[conn_key] = 1
         scrubbed = _scrub_db_block(raw_text)
@@ -4673,6 +4705,10 @@ def main():
             if push_count % 10 == 0:
                 # Re-discover log paths periodically
                 discovered_paths = auto_discover_log_paths()
+                for _pm in (log_positions, sudo_log_positions, auth_log_positions, bash_positions):
+                    _prune_path_map(_pm, 128)
+            if push_count % 20 == 0:
+                gc.collect()
 
         except urllib.error.URLError as e:
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

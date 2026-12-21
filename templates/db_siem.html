@@ -387,6 +387,7 @@
         showAutomated: false,
         serversList: [],
         distinctUsers: [],
+        historicalDbaUsers: [],
         distinctIps: [],
         alertsItems: [],
         selectedAlertIds: new Set(),
@@ -504,9 +505,10 @@
         if (clr) clr.style.display = q ? 'block' : 'none';
         if (!dd) return;
         const users = (state.distinctUsers || []).filter(u => !q || String(u.db_user || '').toLowerCase().includes(q)).slice(0, 20);
+        const histUsers = (state.historicalDbaUsers || []).filter(u => !q || String(u.db_user || '').toLowerCase().includes(q)).slice(0, 10);
         let html = `<div class="dbs-suggest-item" onclick="dbsSelectUser('')" style="color:var(--cyan); font-weight:700;">
             <span>All DB Users</span>
-            <span style="font-size:10px; color:var(--text3);">${(state.distinctUsers || []).length} distinct</span>
+            <span style="font-size:10px; color:var(--text3);">${(state.distinctUsers || []).length} in window${histUsers.length ? ` · ${histUsers.length} DBA older` : ''}</span>
         </div>`;
         html += users.map(u => `<div class="dbs-suggest-item" onclick="dbsSelectUser('${escJs(u.db_user)}')">
             <span class="sp-db-user-text">${esc(u.db_user)}</span>
@@ -515,8 +517,39 @@
                 <span>${u.session_count}</span>
             </span>
         </div>`).join('');
+        if (histUsers.length > 0) {
+            const tfSel = document.getElementById('dbs-sess-tf');
+            const tfLbl = tfSel && tfSel.selectedIndex >= 0 ? tfSel.options[tfSel.selectedIndex].text : 'selected timeframe';
+            html += `<div style="padding:5px 10px; font-size:9.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.4px; color:var(--text3); border-top:1px solid var(--border); background:var(--bg3);">Outside ${esc(tfLbl)} (Historical DBA)</div>`;
+            html += histUsers.map(u => {
+                const lsTxt = u.last_seen ? new Date(u.last_seen).toLocaleDateString() : 'earlier';
+                return `<div class="dbs-suggest-item" onclick="dbsSelectHistoricalDbaUser('${escJs(u.db_user)}', '${escJs(u.last_seen || '')}')">
+                    <span class="sp-db-user-text">${esc(u.db_user)}</span>
+                    <span style="display:inline-flex; gap:6px; align-items:center; font-size:10px; color:var(--cyan);">
+                        <span>last ${esc(lsTxt)} · Switch &amp; View</span>
+                        <span style="color:var(--text3);">${u.session_count}</span>
+                    </span>
+                </div>`;
+            }).join('');
+        }
         dd.innerHTML = html;
         dd.style.display = 'block';
+    };
+
+    window.dbsSelectHistoricalDbaUser = function(uname, lastSeenIso) {
+        const tfSel = document.getElementById('dbs-sess-tf');
+        if (tfSel) {
+            let targetTf = 'all';
+            if (lastSeenIso) {
+                const ageDays = (Date.now() - new Date(lastSeenIso).getTime()) / 86400000;
+                if (!Number.isNaN(ageDays)) {
+                    if (ageDays <= 6.5) targetTf = '7d';
+                    else if (ageDays <= 29) targetTf = '30d';
+                }
+            }
+            tfSel.value = targetTf;
+        }
+        dbsSelectUser(uname);
     };
 
     window.dbsSelectUser = function(uname) {
@@ -798,6 +831,7 @@
         try {
             const res = await apiFetch(url);
             state.distinctUsers = res.distinct_users || [];
+            state.historicalDbaUsers = res.historical_dba_users || [];
             state.distinctIps = res.distinct_ips || [];
             const sessions = res.sessions || [];
             document.getElementById('dbs-badge-sessions').textContent = res.total ?? sessions.length;
@@ -881,7 +915,16 @@
             const tbody = document.getElementById('dbs-sessions-tbody');
             if (!tbody) return;
             if (sessions.length === 0) {
-                tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; padding:28px; color:var(--text3);">No Group C DB sessions matched your filters (${esc(res.timeframe_label || '')}).${!state.showAutomated && autoCnt > 0 ? ' Click <b>Show Automated</b> above to reveal service pool traffic.' : ''}</td></tr>`;
+                const histBtns = (!dbUser && state.historicalDbaUsers.length > 0)
+                    ? `<div style="margin-top:10px; display:flex; justify-content:center; gap:8px; flex-wrap:wrap; align-items:center;">
+                        <span style="font-size:11px; color:var(--text3);">Older DBA logins exist outside ${esc(res.timeframe_label || '')}:</span>
+                        ${state.historicalDbaUsers.slice(0, 4).map(u => {
+                            const lsTxt = u.last_seen ? new Date(u.last_seen).toLocaleDateString() : 'earlier';
+                            return `<button type="button" class="dbs-chip" onclick="dbsSelectHistoricalDbaUser('${escJs(u.db_user)}', '${escJs(u.last_seen || '')}')">View ${esc(u.db_user)} (${esc(lsTxt)} · ${u.session_count})</button>`;
+                        }).join('')}
+                       </div>`
+                    : '';
+                tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; padding:28px; color:var(--text3);">No Group C DB sessions matched your filters (${esc(res.timeframe_label || '')}).${!state.showAutomated && autoCnt > 0 ? ' Click <b>Show Automated</b> above to reveal service pool traffic.' : ''}${histBtns}</td></tr>`;
                 return;
             }
             tbody.innerHTML = sessions.map(s => {

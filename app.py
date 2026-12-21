@@ -10899,7 +10899,7 @@ CFG_EOF
 chmod 600 /opt/securepulse/config.json
 
 cat << PY_EOF > /opt/securepulse/node_push_agent.py
-import os, sys, time, json, socket, subprocess, glob, re, hashlib, gzip, threading, random, platform, zipfile, hmac, ssl
+import os, sys, time, json, socket, subprocess, glob, re, hashlib, gzip, threading, random, platform, zipfile, hmac, ssl, gc
 import urllib.request, urllib.error
 from datetime import datetime
 
@@ -11010,6 +11010,7 @@ def send_agent_request(endpoint, data=None, headers=None, timeout=10):
 
 # ── AUTO-DETECTED SERVICES STATE & LOGIC ──
 known_services = {{}}
+_stopped_service_since = {{}}
 last_service_discovery = 0
 
 _EDGE_FLAG_RE = re.compile(r'(--(?:password|passwd|secret|token|api[-_]?key|auth)\\s*[=\\s]\\s*)([^\\s\\\'"]+)', re.IGNORECASE)
@@ -11142,7 +11143,12 @@ def discover_services(force=False):
 
             if cmd_s.startswith("[") and cmd_s.endswith("]"): continue
 
-            cmd_lower = cmd_s.lower()
+            cmd_strip = cmd_s.lstrip()
+            cmd_lower = cmd_strip.lower()
+            cmd_tokens = cmd_strip.split()
+            cmd_bin = os.path.basename(cmd_tokens[0]).lower() if cmd_tokens else ""
+            if cmd_bin in ("grep", "egrep", "fgrep", "rg", "sh", "bash", "dash", "zsh", "sudo", "su", "tail", "less", "cat", "head", "awk", "sed", "psql", "pg_dump", "pg_restore", "pg_isready", "pg_basebackup"):
+                continue
             pType = None
             pName = None
 
@@ -11155,7 +11161,7 @@ def discover_services(force=False):
             elif "nginx" in cmd_lower:
                 pType = "Nginx"
                 pName = "Nginx"
-            elif "postgres" in cmd_lower:
+            elif cmd_bin in ("postgres", "postmaster") and not cmd_strip.startswith("postgres:"):
                 pType = "PostgreSQL"
                 pName = "PostgreSQL"
             elif "mysqld" in cmd_lower or "mariadb" in cmd_lower:
@@ -11283,11 +11289,19 @@ def discover_services(force=False):
     except Exception:
         pass
 
-    # 4. Handle vanished services: mark as stopped instead of deleting
+    # 4. Handle vanished services: mark stopped briefly then evict transient proc:* entries to keep memory O(1)
+    for sid in current_found:
+        _stopped_service_since.pop(sid, None)
+    now_svc_ts = time.time()
     for sid, sdata in list(known_services.items()):
         if sid not in current_found:
             sdata["status"] = "stopped"
             sdata["pid"] = None
+            if sid.startswith("proc:"):
+                first_stopped = _stopped_service_since.setdefault(sid, now_svc_ts)
+                if (now_svc_ts - first_stopped) >= 120.0 or len(known_services) > 64:
+                    known_services.pop(sid, None)
+                    _stopped_service_since.pop(sid, None)
 
     return list(known_services.values())
 
@@ -12218,6 +12232,9 @@ def resolve_uid_to_user(uid_val):
         if u_int in KNOWN_UIDS:
             uname = KNOWN_UIDS[u_int]
     if uname != "unknown":
+        if len(_USER_CACHE) >= 512:
+            _USER_CACHE.clear()
+            _USER_CACHE_TS.clear()
         _USER_CACHE[u_int] = uname
         _USER_CACHE_TS[u_int] = now_ts
     return uname
@@ -13639,7 +13656,12 @@ def _is_pg_noise_and_classify(level, block_text):
         ca = am.group(1).strip().lower() if am else ""
         is_public_remote = bool(ch and not _is_private_or_local_db_host(ch))
         is_interactive = any(ca.startswith(pfx) for pfx in _PG_INTERACTIVE_APPS) if ca else False
-        conn_prio = 1 if (cu in _PG_PRIV_CONN_USERS or is_public_remote or is_interactive) else 2
+        if cu in _PG_PRIV_CONN_USERS or is_public_remote or is_interactive:
+            conn_prio = 1
+        elif after_lvl.lower().startswith("disconnection:"):
+            conn_prio = 2
+        else:
+            conn_prio = 3
         return False, "PG_CONNECTION", conn_prio
 
     if dur_m:
@@ -13779,7 +13801,7 @@ def _read_and_parse_pg_chunk(target_path, seek_pos, chunk_cap, inst, inst_id):
                 }})
                 continue
             if category == "PG_CONNECTION" and "connection authorized:" in raw_text.lower() and conn_key is not None:
-                if len(_db_active_conn_pids) >= 512:
+                if len(_db_active_conn_pids) >= 2048:
                     _db_active_conn_pids.pop(next(iter(_db_active_conn_pids)), None)
                 _db_active_conn_pids[conn_key] = 1
         scrubbed = _scrub_db_block(raw_text)
@@ -14095,6 +14117,8 @@ def main():
             if push_count % 10 == 0:
                 # Re-discover log paths periodically
                 discovered_paths = auto_discover_log_paths()
+            if push_count % 20 == 0:
+                gc.collect()
 
         except urllib.error.URLError as e:
             print(f"[{APP_BRAND} Agent] Connection error: {{e}}")
