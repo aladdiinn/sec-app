@@ -1038,7 +1038,7 @@ html body div.page-container {
         data = await res.json();
       } catch (jsonErr) {
         if (!res.ok) {
-          throw new Error('Database or backend service offline (HTTP ' + res.status + '). Please check postgresql service.');
+          throw new Error('Authentication service temporarily unavailable (HTTP ' + res.status + '). Please try again in a moment.');
         }
         throw new Error('Server returned unexpected response.');
       }

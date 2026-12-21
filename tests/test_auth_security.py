@@ -149,5 +149,39 @@ class TestAuthSecurity(unittest.TestCase):
         finally:
             app_module.ADMIN_ALLOWED_IPS = orig_allowed
 
+    def test_login_hides_database_port_and_internal_errors(self):
+        """
+        When PostgreSQL is unreachable (e.g. restarting port 6412), neither POST /auth/login
+        nor GET /login may leak DB port, hostnames, service names, or raw psycopg2 errors.
+        """
+        secret_err = RuntimeError(
+            'PostgreSQL Database Connection Failed: connection to server at "soc-db" (172.18.0.2), port 6412 failed: Connection refused'
+        )
+        with patch.object(db, "get_db_connection", side_effect=secret_err):
+            res_post = self._call_login("admin", "SomePassword123!", "10.0.0.9")
+            self.assertEqual(res_post.status_code, 503)
+            body_text = res_post.body.decode("utf-8")
+            for sensitive in ("6412", "postgres", "postgresql", "soc-db", "172.18", "database"):
+                self.assertNotIn(sensitive, body_text.lower(), f"Login 503 leaked sensitive token: {sensitive}")
+
+            # Stale session visiting GET /login during DB outage must gracefully render login page, not 500
+            class MockGetReq:
+                method = "GET"
+                headers = {}
+                session = {"user_id": 1}
+                url = type("U", (), {"path": "/login"})()
+                query_params = {}
+                state = type("S", (), {})()
+            coro_get = app_module.login_page(MockGetReq())
+            try:
+                coro_get.send(None)
+                res_get = None
+            except StopIteration as e:
+                res_get = e.value
+            self.assertEqual(res_get.status_code, 200)
+            html_low = res_get.body.decode("utf-8").lower()
+            self.assertNotIn("6412", html_low)
+            self.assertNotIn("postgresql", html_low)
+
 if __name__ == '__main__':
     unittest.main()

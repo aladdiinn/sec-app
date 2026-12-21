@@ -1675,7 +1675,11 @@ def get_session_user(request: Request):
         if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == user_id:
             return cached[1]
 
-    conn = db.get_db_connection()
+    try:
+        conn = db.get_db_connection()
+    except Exception as e_sess_conn:
+        logger.error(f"Session user DB connection error: {e_sess_conn}")
+        return None
     if not conn:
         return None
     try:
@@ -2112,9 +2116,9 @@ async def auth_login(request: Request):
         conn = db.get_db_connection()
     except Exception as db_err:
         logger.error(f"Login database connection failure: {db_err}")
-        return JSONResponse(status_code=503, content={"ok": False, "error": f"Database offline: {db_err}. Please ensure postgresql.service is running."})
+        return JSONResponse(status_code=503, content={"ok": False, "error": "Authentication service temporarily unavailable. Please try again in a moment."})
     if not conn:
-        return JSONResponse(status_code=503, content={"ok": False, "error": "Database unavailable. Please ensure postgresql.service is running."})
+        return JSONResponse(status_code=503, content={"ok": False, "error": "Authentication service temporarily unavailable. Please try again in a moment."})
     # Enforce Admin IP Allowlist if configured
     if not is_admin_ip_permitted(client_ip):
         logger.warning(f"Admin login blocked by IP allowlist for IP {client_ip}")
@@ -2242,7 +2246,7 @@ async def auth_login(request: Request):
             })
     except Exception as e:
         logger.error(f"Login error: {e}")
-        return JSONResponse(status_code=500, content={"ok": False, "error": str(e)})
+        return JSONResponse(status_code=500, content={"ok": False, "error": "Unable to complete sign in right now. Please try again."})
     finally:
         conn.close()
 
@@ -4356,13 +4360,17 @@ def _is_readonly_crontab_list(cmdline: str) -> bool:
     return has_list
 
 
-def _is_benign_daemon_tar_extract(cmdline: str, raw_auid: str) -> bool:
+def _is_benign_daemon_tar_extract(cmdline: str, raw_auid: str, raw_line: str = "") -> bool:
     """
-    Return True for benign `tar` extraction noise:
-    - Background daemon (`AUID: 4294967295` / `-1` / `unset`) `tar -x` extraction without create flags, OR
-    - Ubuntu/Debian `apt` / `dpkg` metadata/package extraction (`tar -xzf /var/lib/apt/lists/...` or
-      `tar -x ... --warning=no-timestamp`) even when triggered under `AUID 0` root cron/updates.
-    Archive creation (`tar -c` / `-r` / `-u`, `zip`) and arbitrary tarball extraction remain 100% active.
+    Return True for benign `tar` system/daemon noise:
+    - Background daemon (`AUID: 4294967295` / `-1` / `unset`) `tar -x` extraction or
+      read-only check (`tar -t` list / `tar -d` diff on `/var/lib/dpkg` or `/var/lib/apt/`), OR
+    - Ubuntu/Debian `apt` / `dpkg` metadata/package operations (`tar -xzf /var/lib/apt/lists/...` or
+      `tar -x ... --warning=no-timestamp`) even under `AUID 0` cron/updates, OR
+    - Non-interactive (`tty=(none)`, `AUID: 0` / daemon) log-collection stream (`tar -cf - /var/log/...`)
+      strictly reading `/var/log` paths to stdout with zero sensitive/application/DB paths.
+    Archive creation on real data/config dirs (`/etc`, `/tmp`, `/application`, `/data`, `/home`)
+    and arbitrary tarball extraction remain 100% CRITICAL.
     """
     cmd_str = cmdline or ""
     toks = [t.strip() for t in cmd_str.split() if t.strip()]
@@ -4370,52 +4378,99 @@ def _is_benign_daemon_tar_extract(cmdline: str, raw_auid: str) -> bool:
         return False
 
     is_extract = False
+    is_readonly_op = False
     is_create = False
+    f_target = ""
+    path_args = []
+    skip_next = False
     i = 1
     while i < len(toks):
         tok = toks[i]
+        if skip_next:
+            skip_next = False
+            i += 1
+            continue
         tok_low = tok.lower()
         if tok_low == "--":
+            path_args.extend(toks[i + 1 :])
             break
         if tok_low.startswith("--"):
             if tok_low in ("--extract", "--get"):
                 is_extract = True
+            elif tok_low in ("--list", "--diff", "--compare", "--test-label"):
+                is_readonly_op = True
             elif tok_low in ("--create", "--append", "--update"):
                 is_create = True
-            elif tok_low in ("--file", "--directory"):
-                i += 1
+            elif tok_low.startswith("--file="):
+                f_target = tok.split("=", 1)[1].strip()
+            elif tok_low == "--file" and i + 1 < len(toks):
+                f_target = toks[i + 1].strip()
+                skip_next = True
+            elif tok_low == "--directory":
+                skip_next = True
             i += 1
             continue
         if tok.startswith("-") or (i == 1 and not tok_low.startswith(("/", ".")) and "." not in tok_low):
             flag_chars = tok[1:] if tok.startswith("-") else tok
-            needs_next_arg = False
             for idx_ch, ch in enumerate(flag_chars):
                 if ch in ("c", "r", "u"):
                     is_create = True
                 elif ch == "x":
                     is_extract = True
-                elif ch in ("f", "C"):
-                    if idx_ch == len(flag_chars) - 1:
-                        needs_next_arg = True
+                elif ch in ("t", "d"):
+                    is_readonly_op = True
+                elif ch == "f":
+                    if idx_ch == len(flag_chars) - 1 and i + 1 < len(toks):
+                        f_target = toks[i + 1].strip()
+                        skip_next = True
+                    else:
+                        f_target = flag_chars[idx_ch + 1 :].strip()
                     break
-            if needs_next_arg:
-                i += 1
+                elif ch == "C" and idx_ch == len(flag_chars) - 1:
+                    skip_next = True
+                    break
             i += 1
             continue
+        path_args.append(tok)
         i += 1
 
-    if not (is_extract and not is_create):
+    auid_norm = str(raw_auid or "").strip().lower()
+    cmd_low = cmd_str.lower()
+
+    if is_create:
+        # Only mute strictly non-interactive (tty=(none)) root/daemon stdout `/var/log` archival streams
+        if (
+            auid_norm in ("0", "4294967295", "-1", "unset")
+            and "tty=(none)" in (raw_line or "").lower()
+            and f_target == "-"
+            and path_args
+            and ".." not in cmd_low
+            and not any(s in cmd_low for s in ("/etc", "/root", "/home", "/application", "/data", "/var/backups", ".sql", ".dump", "shadow", "sudoers", ".ssh"))
+            and all(p.lower() == "/var/log" or p.lower().startswith("/var/log/") for p in path_args)
+        ):
+            return True
         return False
 
-    auid_norm = str(raw_auid or "").strip().lower()
+    if not (is_extract or is_readonly_op):
+        return False
+
     if auid_norm in ("4294967295", "-1", "unset"):
         return True
 
-    cmd_low = cmd_str.lower()
     if any(pkg in cmd_low for pkg in ("/var/lib/apt/", "/var/cache/apt/", "/var/lib/dpkg/", "--warning=no-timestamp")):
         return True
 
     return False
+
+
+def _is_rate_limit_summary_audit_event(ev: dict) -> bool:
+    """Ignore agent 100/min rate-limit marker records so they never synthesize blank CRITICAL alerts."""
+    if not isinstance(ev, dict):
+        return False
+    if ev.get("rate_limited"):
+        return True
+    line_low = str(ev.get("line") or "").lower()
+    return "exceeded 100 events/min rate limit" in line_low or "(aggregated summary)" in line_low
 
 
 _BENIGN_DAEMON_METADATA_BINS = frozenset({"chmod", "chown", "chgrp", "fchmod", "fchmodat", "fchown", "fchownat"})
@@ -5942,6 +5997,8 @@ def _check_unified_fim(server_id, data):
             candidate_events = []
             seen_cmds = set()
             for ev in events:
+                if _is_rate_limit_summary_audit_event(ev):
+                    continue
                 cmd_sig = _extract_audit_cmdline(ev.get("line", "")) or (ev.get("comm") or ev.get("exe") or str(ev.get("serial", "")))
                 if cmd_sig not in seen_cmds:
                     seen_cmds.add(cmd_sig)
@@ -5949,6 +6006,8 @@ def _check_unified_fim(server_id, data):
         else:
             last_event = events[-1]
             for ev in reversed(events):
+                if _is_rate_limit_summary_audit_event(ev):
+                    continue
                 ev_line = ev.get("line", "")
                 f_m = re.search(r'name="?([^"\s]+)"?', ev_line) or re.search(r'filename="?([^"\s]+)"?', ev_line)
                 fn_raw = f_m.group(1) if f_m else (ev.get("path") or "")
@@ -5967,6 +6026,8 @@ def _check_unified_fim(server_id, data):
             candidate_events = [last_event]
 
         for cur_event in candidate_events:
+            if _is_rate_limit_summary_audit_event(cur_event):
+                continue
             line = cur_event.get("line", "")
 
             if key == "commands":
@@ -6083,13 +6144,13 @@ def _check_unified_fim(server_id, data):
             if key == "scheduled_tasks_cmd" and _is_readonly_crontab_list(cmdline):
                 continue
 
-            # Suppress Ubuntu dpkg/apt-daily `tar -x` extraction under `system daemon` (4294967295), keeping `tar -c`/`zip` & human tar active
+            # Suppress Ubuntu dpkg/apt-daily tar operations & non-interactive /var/log stdout shipping, keeping real exfil tar CRITICAL
             if key == "archive_staging":
                 _st_auid = str(cur_event.get("auid") or "").strip().lower()
                 if not _st_auid:
                     _am_st = re.search(r'\bauid=(\d+|-1)', line or "")
                     _st_auid = _am_st.group(1).strip().lower() if _am_st else ""
-                if _is_benign_daemon_tar_extract(cmdline, _st_auid):
+                if _is_benign_daemon_tar_extract(cmdline, _st_auid, raw_line=line):
                     continue
 
             if _is_benign_bash_history_append(key, line, exe_str_val, filename_str):
@@ -17777,7 +17838,11 @@ def get_cached_component_by_token(token: str, client_ip: str):
             del _token_cache[token]
 
     # 3. Query PostgreSQL on cache miss
-    conn = db.get_db_connection()
+    try:
+        conn = db.get_db_connection()
+    except Exception as e_comp_conn:
+        logger.error(f"Component token lookup DB connection error: {e_comp_conn}")
+        return None, "database connection unavailable"
     if not conn:
         return None, "database connection unavailable"
     try:

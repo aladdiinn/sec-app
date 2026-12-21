@@ -2811,6 +2811,82 @@ def _run_heavy_data_migrations(conn, cur, is_sqlite: bool = False):
                 except Exception: pass
             logger.debug(f"OS lifecycle audit noise cleanup notice: {ex_os_mig}")
 
+    if is_sqlite or not _has_migration_applied(cur, "20261221_close_rate_limited_and_varlog_tar_noise_v1"):
+        try:
+            _ts_now_ar = "CURRENT_TIMESTAMP" if is_sqlite else "NOW()"
+            _cmp_ar = "LIKE" if is_sqlite else "ILIKE"
+            _res_true_ar = "1" if is_sqlite else "TRUE"
+            _unres_cond_ar = "(is_resolved IS NULL OR is_resolved = 0)" if is_sqlite else "is_resolved IS NOT TRUE"
+            cur.execute(f"""
+                UPDATE incidents
+                SET status = 'closed',
+                    closed_by = 'system',
+                    closed_note = 'Auto-closed: Agent 100/min rate-limit summary marker or non-interactive /var/log archival stream',
+                    closed_at = {_ts_now_ar},
+                    updated_at = {_ts_now_ar}
+                WHERE status IN ('open', 'investigating', 'active')
+                  AND (
+                    (
+                      title {_cmp_ar} 'Archive Staging Alert by %'
+                      AND description {_cmp_ar} '%archive_staging event triggered by user %'
+                      AND description {_cmp_ar} '%(AUID: 0).'
+                      AND description NOT {_cmp_ar} '%executed %'
+                      AND description NOT {_cmp_ar} '%using %'
+                    )
+                    OR (
+                      title {_cmp_ar} 'Archive Staging (tar -cf - /var/log%'
+                      AND description {_cmp_ar} '%AUID: 0) executed %tar -cf - /var/log/%'
+                      AND description NOT {_cmp_ar} '%/etc/%'
+                      AND description NOT {_cmp_ar} '%/home/%'
+                      AND description NOT {_cmp_ar} '%/root/%'
+                      AND description NOT {_cmp_ar} '%/application/%'
+                      AND description NOT {_cmp_ar} '%/data/%'
+                      AND description NOT {_cmp_ar} '%.sql%'
+                      AND description NOT {_cmp_ar} '%.dump%'
+                    )
+                    OR (
+                      (title {_cmp_ar} '%tar -df %' OR description {_cmp_ar} '%tar -df alternatives.tar%')
+                      AND description {_cmp_ar} '%/var/lib/dpkg%'
+                    )
+                  )
+            """)
+            cur.execute(f"""
+                UPDATE alerts
+                SET is_resolved = {_res_true_ar},
+                    resolved_at = {_ts_now_ar}
+                WHERE {_unres_cond_ar}
+                  AND alert_type = 'AUDIT_ARCHIVE_STAGING'
+                  AND (
+                    (
+                      message {_cmp_ar} '%archive_staging event triggered by user %'
+                      AND message {_cmp_ar} '%(AUID: 0).'
+                      AND message NOT {_cmp_ar} '%executed %'
+                      AND message NOT {_cmp_ar} '%using %'
+                    )
+                    OR (
+                      message {_cmp_ar} '%AUID: 0) executed %tar -cf - /var/log/%'
+                      AND message NOT {_cmp_ar} '%/etc/%'
+                      AND message NOT {_cmp_ar} '%/home/%'
+                      AND message NOT {_cmp_ar} '%/root/%'
+                      AND message NOT {_cmp_ar} '%/application/%'
+                      AND message NOT {_cmp_ar} '%/data/%'
+                    )
+                    OR (
+                      message {_cmp_ar} '%tar -df %'
+                      AND message {_cmp_ar} '%/var/lib/dpkg%'
+                    )
+                  )
+            """)
+            if hasattr(conn, "commit"):
+                conn.commit()
+            if not is_sqlite:
+                _mark_migration_applied(conn, cur, "20261221_close_rate_limited_and_varlog_tar_noise_v1")
+        except Exception as ex_ar_mig:
+            if hasattr(conn, "rollback"):
+                try: conn.rollback()
+                except Exception: pass
+            logger.debug(f"Archive staging noise cleanup notice: {ex_ar_mig}")
+
     # 4. Historical domain user attribution backfill
     if is_sqlite or not _has_migration_applied(cur, "20261204_hist_audit_attr_v1"):
         try:

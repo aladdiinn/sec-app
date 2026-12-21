@@ -1721,6 +1721,98 @@ exit 0
         self.assertEqual(statuses.get(8561), "closed")
         self.assertEqual(statuses.get(8562), "open")
 
+    def test_rate_limited_summary_tar_df_and_varlog_stream_filters(self):
+        """
+        Verify exact reproductions of #INC-9015 (agent rate_limited summary), dpkg `tar -df`,
+        and non-interactive `tty=(none)` `/var/log`-only `tar -cf -` streams (#INC-6932/#INC-6931)
+        produce 0 alerts, while interactive/sensitive `tar -c` still fires CRITICAL, and verify
+        historical cleanup migration closes #9015/#6932/#6931 safely.
+        """
+        ts = time.time() - 2.0
+        varlog_stream_hex = "tar\x00-cf\x00-\x00/var/log/syslog.4.gz\x00/var/log/kern.log.3.gz".encode("utf-8").hex()
+        tar_df_hex = "tar\x00-df\x00alternatives.tar.0\x00-C\x00/var/lib/dpkg\x00alternatives".encode("utf-8").hex()
+        tar_etc_cron_hex = "tar\x00-cf\x00-\x00/etc/shadow".encode("utf-8").hex()
+        tar_exfil_hex = "tar\x00-czf\x00/tmp/exfil.tar.gz\x00/etc".encode("utf-8").hex()
+
+        with patch.object(app_module, "_is_rule_enabled", return_value=True):
+            # Server 14: phantom rate_limited marker + dpkg tar -df + non-interactive /var/log stream -> 0 incidents
+            app_module._check_unified_fim(14, {
+                "audit_events": [
+                    {
+                        # Exact #INC-9015 reproduction: agent 100/min rate-limit summary marker
+                        "serial": 147608, "epoch": ts, "key": "archive_staging",
+                        "rate_limited": True, "rate_count": 100, "auid": "0", "username": "root",
+                        "line": "Key 'archive_staging' exceeded 100 events/min rate limit (Aggregated Summary)",
+                    },
+                    {
+                        # Exact dpkg cron diff check
+                        "serial": 147609, "epoch": ts + 0.1, "key": "archive_staging",
+                        "auid": "4294967295", "username": "root", "comm": "tar", "exe": "/usr/bin/tar",
+                        "line": f'type=SYSCALL msg=audit({ts+0.1:.3f}:147609): tty=(none) auid=4294967295 comm="tar" exe="/usr/bin/tar" key="archive_staging" proctitle={tar_df_hex}',
+                    },
+                    {
+                        # Exact #INC-6932 / #INC-6931 reproduction: non-interactive tty=(none) /var/log stdout stream
+                        "serial": 147610, "epoch": ts + 0.2, "key": "archive_staging",
+                        "auid": "0", "username": "root", "comm": "tar", "exe": "/usr/bin/tar",
+                        "line": f'type=SYSCALL msg=audit({ts+0.2:.3f}:147610): tty=(none) ses=1331 auid=0 comm="tar" exe="/usr/bin/tar" key="archive_staging" proctitle={varlog_stream_hex}',
+                    },
+                ],
+                "file_changes": [],
+            })
+            self.assertEqual(len(self._fetch_open_incidents(14)), 0, f"Expected 0 incidents for rate_limited/tar -df/varlog stream, got {self._fetch_open_incidents(14)}")
+
+            # Server 15: genuine threats (interactive tty=pts0 tar -cf - /var/log, cron tar -cf - /etc/shadow, tar -czf exfil) -> ALL 3 fire CRITICAL
+            app_module._check_unified_fim(15, {
+                "audit_events": [
+                    {
+                        "serial": 147701, "epoch": ts, "key": "archive_staging",
+                        "auid": "0", "username": "root", "comm": "tar", "exe": "/usr/bin/tar",
+                        "line": f'type=SYSCALL msg=audit({ts:.3f}:147701): tty=pts0 ses=101 auid=0 comm="tar" exe="/usr/bin/tar" key="archive_staging" proctitle={varlog_stream_hex}',
+                    },
+                    {
+                        "serial": 147702, "epoch": ts + 0.1, "key": "archive_staging",
+                        "auid": "0", "username": "root", "comm": "tar", "exe": "/usr/bin/tar",
+                        "line": f'type=SYSCALL msg=audit({ts+0.1:.3f}:147702): tty=(none) ses=102 auid=0 comm="tar" exe="/usr/bin/tar" key="archive_staging" proctitle={tar_etc_cron_hex}',
+                    },
+                    {
+                        "serial": 147703, "epoch": ts + 0.2, "key": "archive_staging",
+                        "auid": "1002", "username": "mannan", "comm": "tar", "exe": "/usr/bin/tar",
+                        "line": f'type=SYSCALL msg=audit({ts+0.2:.3f}:147703): tty=pts1 ses=103 auid=1002 comm="tar" exe="/usr/bin/tar" key="archive_staging" proctitle={tar_exfil_hex}',
+                    },
+                ],
+                "file_changes": [],
+            })
+
+        incs_15 = self._fetch_open_incidents(15)
+        self.assertEqual(len(incs_15), 3, f"Expected all 3 suspicious tar invocations to still alert CRITICAL, got {incs_15}")
+
+        # Verify historical cleanup closes #9015, #6932, #6931 while keeping real /etc tar #6999 OPEN
+        with db.get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO incidents (id, title, severity, description, status, assigned_to, server_id, dedup_key, occurrences)
+                    VALUES
+                    (9015, 'Archive Staging Alert by sateesh.j', 'critical',
+                     'Detection Rule [Kernel Audit]: archive_staging event triggered by user ''sateesh.j'' (AUID: 0).',
+                     'open', 'Unassigned', 14, '14:AUDIT_ARCHIVE_STAGING', 1),
+                    (6932, 'Archive Staging (tar -cf - /var/log/kern.log.3.gz /var/log/kern.log.4.gz /var...) by root', 'critical',
+                     'Detection Rule [Kernel Audit]: archive_staging event triggered by user ''root'' (effective: ''root'', AUID: 0) executed `tar -cf - /var/log/kern.log.3.gz /var/log` (/usr/bin/tar).',
+                     'open', 'Unassigned', 14, '14:AUDIT_ARCHIVE_STAGING_LOG', 5),
+                    (6999, 'Archive Staging (tar -czf /tmp/exfil.tar.gz /etc) by mannan', 'critical',
+                     'Detection Rule [Kernel Audit]: archive_staging event triggered by user ''mannan'' (effective: ''mannan'', AUID: 1002) executed `tar -czf /tmp/exfil.tar.gz /etc` (/usr/bin/tar).',
+                     'open', 'Unassigned', 14, '14:AUDIT_ARCHIVE_STAGING_EXFIL', 1);
+                    """
+                )
+        db.init_db()
+        with db.get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, status FROM incidents WHERE id IN (9015, 6932, 6999) ORDER BY id;")
+                statuses = {r["id"]: r["status"] for r in cur.fetchall()}
+        self.assertEqual(statuses.get(9015), "closed")
+        self.assertEqual(statuses.get(6932), "closed")
+        self.assertEqual(statuses.get(6999), "open")
+
 
 if __name__ == "__main__":
     unittest.main()
