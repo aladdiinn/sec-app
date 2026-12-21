@@ -4406,6 +4406,8 @@ def _is_benign_daemon_tar_extract(cmdline: str, raw_auid: str, raw_line: str = "
             elif tok_low == "--file" and i + 1 < len(toks):
                 f_target = toks[i + 1].strip()
                 skip_next = True
+            elif tok_low.startswith("--directory="):
+                pass
             elif tok_low == "--directory":
                 skip_next = True
             i += 1
@@ -4426,8 +4428,9 @@ def _is_benign_daemon_tar_extract(cmdline: str, raw_auid: str, raw_line: str = "
                     else:
                         f_target = flag_chars[idx_ch + 1 :].strip()
                     break
-                elif ch == "C" and idx_ch == len(flag_chars) - 1:
-                    skip_next = True
+                elif ch == "C":
+                    if idx_ch == len(flag_chars) - 1:
+                        skip_next = True
                     break
             i += 1
             continue
