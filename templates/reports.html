@@ -426,13 +426,13 @@
             </div>
         </form>
 
-        <div style="margin-top:12px; padding:9px 14px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:6px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <div style="margin-top:12px; padding:9px 14px; background:var(--card-2); border:1px solid var(--border); border-radius:6px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
             <span class="text-meta" style="font-size:11px; font-weight:700; color:var(--text2)">DB Alert Severities:</span>
             <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
-                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="critical" checked> <span style="color:#f87171; font-weight:600">Critical</span></label>
-                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="high" checked> <span style="color:#fbbf24; font-weight:600">High</span></label>
-                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="warning" checked> <span style="color:#facc15; font-weight:600">Warning</span></label>
-                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="info"> <span style="color:#94a3b8; font-weight:600">Info</span></label>
+                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="critical" checked> <span style="color:var(--red); font-weight:700">Critical</span></label>
+                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="high" checked> <span style="color:var(--orange, #f97316); font-weight:700">High</span></label>
+                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="warning" checked> <span style="color:var(--amber); font-weight:700">Warning</span></label>
+                <label style="font-size:12px; color:var(--text); display:flex; align-items:center; gap:5px; cursor:pointer"><input type="checkbox" class="db-siem-sev-cb" value="info"> <span style="color:var(--muted); font-weight:600">Info</span></label>
             </div>
         </div>
     </div>
@@ -497,7 +497,7 @@
             <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; color:var(--text);">
                 <input type="checkbox" id="db-sess-include-auto" checked> Include automated service/monitoring connection pool sessions
             </label>
-            <span id="db-sess-port-audit-hint" style="color:#f59e0b;"></span>
+            <span id="db-sess-port-audit-hint" style="color:var(--amber); font-weight:600;"></span>
         </div>
     </div>
 
@@ -2730,7 +2730,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
                 const query = (q || '').trim().toLowerCase();
                 const list = !query ? _dbSessScopedUsers : _dbSessScopedUsers.filter(u => String(u.db_user || '').toLowerCase().includes(query));
                 let html = `<div class="dbs-rep-usr-opt" data-user="all" style="padding:9px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--cyan); font-weight:600;">All DB Users</div>`;
-                html += list.map(u => `<div class="dbs-rep-usr-opt" data-user="${escapeHtml(u.db_user)}" style="padding:8px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--text); display:flex; justify-content:space-between;"><span>${escapeHtml(u.db_user)}${u.is_automated ? ' <small style="color:#c084fc">(auto)</small>' : ''}</span><span style="font-size:11px; color:var(--text-meta);">${u.session_count || 0}</span></div>`).join('');
+                html += list.map(u => `<div class="dbs-rep-usr-opt" data-user="${escapeHtml(u.db_user)}" style="padding:8px 12px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border); color:var(--text); display:flex; justify-content:space-between;"><span>${escapeHtml(u.db_user)}${u.is_automated ? ' <small class="sp-db-purple-text">(auto)</small>' : ''}</span><span style="font-size:11px; color:var(--text-meta);">${u.session_count || 0}</span></div>`).join('');
                 usrDrop.innerHTML = html;
                 usrDrop.style.display = 'block';
                 usrDrop.querySelectorAll('.dbs-rep-usr-opt').forEach(el => {

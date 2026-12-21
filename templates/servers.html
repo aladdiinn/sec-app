@@ -174,10 +174,10 @@
 </div>
 
 <!-- IMAGE 3 POPUP MODAL WINDOW FOR SERVER / DATABASE DETAILS -->
-<div id="i3-modal-overlay" style="position:fixed; inset:0; background:rgba(0,0,0,0.85); z-index:9998; display:none; backdrop-filter:blur(6px)" onclick="closeImage3Modal()"></div>
-<div id="i3-modal" style="position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); width:900px; max-width:95vw; max-height:90vh; display:none; flex-direction:column; z-index:9999; background:var(--bg2); border:1px solid rgba(255,255,255,0.15); border-radius:10px; box-shadow:0 30px 90px rgba(0,0,0,0.9); overflow:hidden; font-family:system-ui,-apple-system,sans-serif">
+<div id="i3-modal-overlay" class="image3-modal-overlay" style="position:fixed; inset:0; background:rgba(0,0,0,0.85); z-index:9998; display:none; backdrop-filter:blur(6px)" onclick="closeImage3Modal()"></div>
+<div id="i3-modal" class="image3-modal" style="position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); width:900px; max-width:95vw; max-height:90vh; display:none; flex-direction:column; z-index:9999; background:var(--bg2); border:1px solid rgba(255,255,255,0.15); border-radius:10px; box-shadow:0 30px 90px rgba(0,0,0,0.9); overflow:hidden; font-family:system-ui,-apple-system,sans-serif">
     <!-- Header -->
-    <div style="padding:16px 24px; background:var(--bg); border-bottom:1px solid rgba(255,255,255,0.1); display:flex; justify-content:space-between; align-items:center">
+    <div class="i3-header" style="padding:16px 24px; background:var(--bg); border-bottom:1px solid rgba(255,255,255,0.1); display:flex; justify-content:space-between; align-items:center">
         <div style="display:flex; align-items:center; gap:12px">
             <div style="display:inline-flex; align-items:center; justify-content:center; width:34px; height:34px; border-radius:8px; background:rgba(2,132,199,0.15); border:1px solid rgba(2,132,199,0.3); flex-shrink:0;">
                 <svg viewBox="0 0 24 24" width="20" height="20" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -207,20 +207,20 @@
     </div>
 
     <!-- Tabs Header -->
-    <div style="display:flex; overflow-x:auto; background:var(--bg); border-bottom:1px solid rgba(255,255,255,0.1); padding:0 16px">
-        <div class="i3-tab active" onclick="switchI3Tab('overview', this)" style="padding:10px 13px; font-size:11.5px; font-weight:600; color:var(--cyan); cursor:pointer; border-bottom:2px solid var(--cyan); white-space:nowrap; flex-shrink:0">Overview</div>
-        <div class="i3-tab" onclick="switchI3Tab('incidents', this)" style="padding:10px 13px; font-size:11.5px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Incidents / Outages</div>
-        <div class="i3-tab" onclick="switchI3Tab('logs', this)" style="padding:10px 13px; font-size:11.5px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Log Streams</div>
-        <div class="i3-tab" onclick="switchI3Tab('databases', this)" style="padding:10px 13px; font-size:11.5px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">🗄️ Databases <span id="i3-tab-db-badge" style="color:var(--cyan); font-size:10px"></span></div>
-        <div class="i3-tab" onclick="switchI3Tab('ports', this)" style="padding:10px 13px; font-size:11.5px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Ports</div>
-        <div class="i3-tab" onclick="switchI3Tab('vulns', this)" style="padding:10px 13px; font-size:11.5px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Vulnerabilities</div>
-        <div class="i3-tab" onclick="switchI3Tab('network', this)" style="padding:10px 13px; font-size:11.5px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Network</div>
-        <div class="i3-tab" onclick="switchI3Tab('user-audit', this)" style="padding:10px 13px; font-size:11.5px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">User Audit</div>
-        <div class="i3-tab" onclick="switchI3Tab('settings', this)" style="padding:10px 13px; font-size:11.5px; font-weight:500; color:var(--text2); cursor:pointer; white-space:nowrap; flex-shrink:0">Settings</div>
+    <div class="i3-nav-tabs">
+        <div class="i3-tab active" onclick="switchI3Tab('overview', this)" style="cursor:pointer">Overview</div>
+        <div class="i3-tab" onclick="switchI3Tab('incidents', this)" style="cursor:pointer">Incidents / Outages</div>
+        <div class="i3-tab" onclick="switchI3Tab('logs', this)" style="cursor:pointer">Log Streams</div>
+        <div class="i3-tab" onclick="switchI3Tab('databases', this)" style="cursor:pointer">🗄️ Databases <span id="i3-tab-db-badge" style="color:var(--cyan); font-size:10px"></span></div>
+        <div class="i3-tab" onclick="switchI3Tab('ports', this)" style="cursor:pointer">Ports</div>
+        <div class="i3-tab" onclick="switchI3Tab('vulns', this)" style="cursor:pointer">Vulnerabilities</div>
+        <div class="i3-tab" onclick="switchI3Tab('network', this)" style="cursor:pointer">Network</div>
+        <div class="i3-tab" onclick="switchI3Tab('user-audit', this)" style="cursor:pointer">User Audit</div>
+        <div class="i3-tab" onclick="switchI3Tab('settings', this)" style="cursor:pointer">Settings</div>
     </div>
 
     <!-- Body -->
-    <div style="padding:24px; overflow-y:auto; max-height:calc(90vh - 120px); background:var(--bg); color:var(--text)">
+    <div class="i3-body" style="padding:24px; overflow-y:auto; max-height:calc(90vh - 120px); background:var(--bg); color:var(--text)">
         <!-- TAB 1: OVERVIEW -->
         <div id="i3t-overview">
             <div style="background:var(--bg3); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:20px; margin-bottom:20px">
@@ -381,16 +381,16 @@
 
         <!-- TAB: DATABASES (Universal Read-Only DB SIEM Inventory) -->
         <div id="i3t-databases" style="display:none">
-            <div style="background:var(--bg3); padding:20px; border-radius:8px">
+            <div class="i3-panel">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px">
                     <div>
-                        <div style="font-size:14px; font-weight:700; color:var(--text)">🗄️ Universal Read-Only DB SIEM Inventory <span class="badge badge-info" id="i3-db-count" style="font-size:10px; margin-left:6px">0</span></div>
-                        <div style="font-size:11.5px; color:var(--text2); margin-top:2px">Zero DB credentials, zero SQL queries — read-only config, HBA risk &amp; active log tailing posture</div>
+                        <div class="i3-panel-title" style="margin-bottom:2px">🗄️ Universal Read-Only DB SIEM Inventory <span class="badge badge-info" id="i3-db-count" style="font-size:10px; margin-left:6px">0</span></div>
+                        <div style="font-size:11.5px; color:var(--text2)">Zero DB credentials, zero SQL queries — read-only config, HBA risk &amp; active log tailing posture</div>
                     </div>
                     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap">
-                        <div style="display:inline-flex; gap:6px; background:rgba(0,0,0,0.28); padding:3px; border-radius:6px; border:1px solid rgba(255,255,255,0.08)">
-                            <button type="button" id="modal-db-tab-inventory" onclick="spSwitchDbSubView('modal', 'inventory')" style="background:rgba(0,229,255,0.16); color:var(--cyan); border:1px solid rgba(0,229,255,0.45); font-size:11px; font-weight:700; padding:4px 10px; border-radius:4px; cursor:pointer">🗄️ DB Inventory &amp; Sessions</button>
-                            <button type="button" id="modal-db-tab-alerts" onclick="spSwitchDbSubView('modal', 'alerts')" style="background:transparent; color:var(--text2); border:1px solid rgba(255,255,255,0.12); font-size:11px; font-weight:700; padding:4px 10px; border-radius:4px; cursor:pointer">🚨 DB Alerts <span class="badge" id="modal-db-alerts-tab-badge" style="background:rgba(168,85,247,0.24); color:#e9d5ff; font-size:10px; padding:1px 6px; margin-left:4px; border-radius:10px">0</span></button>
+                        <div class="sp-db-subtabs">
+                            <button type="button" id="modal-db-tab-inventory" class="sp-db-subtab is-active" onclick="spSwitchDbSubView('modal', 'inventory')">🗄️ DB Inventory &amp; Sessions</button>
+                            <button type="button" id="modal-db-tab-alerts" class="sp-db-subtab" onclick="spSwitchDbSubView('modal', 'alerts')">🚨 DB Alerts <span class="sp-db-subtab-badge" id="modal-db-alerts-tab-badge">0</span></button>
                         </div>
                         <button class="btn btn-glass" style="font-size:10.5px; padding:4px 10px" onclick="spRefreshDbInstances(activeModalServerId)">🔄 Refresh DB Inventory</button>
                     </div>
@@ -399,9 +399,9 @@
                     <div id="i3t-databases-list">
                         <div style="text-align:center; padding:20px; color:var(--text2); font-size:12px">Loading DB SIEM inventory...</div>
                     </div>
-                    <div style="margin-top:18px; border-top:1px solid rgba(255,255,255,0.08); padding-top:14px">
+                    <div style="margin-top:18px; border-top:1px solid var(--border); padding-top:14px">
                         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px">
-                            <div style="font-size:13px; font-weight:700; color:#d8b4fe">🔐 Database Connection &amp; Session Audit (Group C) <span class="badge badge-info" id="i3-db-sessions-count" style="font-size:10px; margin-left:6px">0</span></div>
+                            <div class="sp-db-section-title">🔐 Database Connection &amp; Session Audit (Group C) <span class="badge badge-info" id="i3-db-sessions-count" style="font-size:10px; margin-left:6px">0</span></div>
                             <span style="font-size:10.5px; color:var(--text2)">Isolated from Linux OS User Audit</span>
                         </div>
                         <div id="i3t-db-sessions-list">
@@ -1035,16 +1035,8 @@ function formatLocal(dateStr) {
     let modalLogThreatAlerts = [];
 
     function switchI3Tab(tabName, btn) {
-        document.querySelectorAll('.i3-tab').forEach(t => {
-            t.classList.remove('active');
-            t.style.color = 'var(--text2)';
-            t.style.borderBottom = 'none';
-        });
-        if (btn) {
-            btn.classList.add('active');
-            btn.style.color = 'var(--cyan)';
-            btn.style.borderBottom = '2px solid var(--cyan)';
-        }
+        document.querySelectorAll('.i3-tab').forEach(t => t.classList.remove('active'));
+        if (btn) btn.classList.add('active');
         ['overview', 'incidents', 'logs', 'databases', 'ports', 'vulns', 'network', 'user-audit', 'settings'].forEach(t => {
             const el = document.getElementById(`i3t-${t}`);
             if (el) el.style.display = (t === tabName) ? 'block' : 'none';
@@ -1251,7 +1243,7 @@ function formatLocal(dateStr) {
                         const descText = (a.message || a.description || '').trim();
                         const tooltipText = `${titleText} ${descText ? '— ' + descText : ''}`;
                         const occ = parseInt(a.occurrences) || 1;
-                        const occBadge = occ > 1 ? `<span class="badge" style="background:rgba(255,255,255,0.12); color:#e2e8f0; font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; font-family:var(--font-mono, monospace)" title="Deduplicated: Seen ${occ} times">x${occ}</span>` : '';
+                        const occBadge = occ > 1 ? `<span class="badge" style="background:var(--card-2); color:var(--navy); border:1px solid var(--border); font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; font-family:var(--font-mono, monospace)" title="Deduplicated: Seen ${occ} times">x${occ}</span>` : '';
                         const isRead = a.is_read === true;
 
                         let ev = a.evidence_data;
@@ -1262,22 +1254,22 @@ function formatLocal(dateStr) {
                         let evBox = '';
                         if (ev && Object.keys(ev).length > 0) {
                             evBox = `
-                            <div style="background:rgba(15,23,42,0.85); border:1px solid rgba(255,255,255,0.08); border-left:3px solid var(--cyan); border-radius:4px; padding:10px 14px; margin:10px 0; font-size:12px">
-                                <div style="font-weight:700; color:var(--cyan); font-size:11px; margin-bottom:4px">
+                            <div class="inc-evidence-box">
+                                <div style="font-weight:700; color:var(--green-1); font-size:11px; margin-bottom:4px">
                                     EVIDENCE & CORROBORATING SIGNALS (Rule ${ev.rule_id || 'DET'})
                                 </div>
-                                ${(ev.login_user || ev.command || ev.target_service || ev.target_instance_path) ? `<div style="margin-bottom:6px; font-size:11.5px; background:rgba(0,0,0,0.3); padding:5px 8px; border-radius:4px; display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
-                                    ${ev.login_user ? `<span><b>Login User:</b> <code style="color:#38bdf8">${escapeHtml(ev.login_user)}</code></span>` : ''}
-                                    ${ev.effective_user ? `<span><b>Effective User:</b> <code style="color:#cbd5e1">${escapeHtml(ev.effective_user)}</code></span>` : ''}
-                                    ${ev.command ? `<span><b>Command:</b> <code style="color:#f87171">${escapeHtml(ev.command)}</code></span>` : ''}
-                                    ${ev.target_service ? `<span><b>Target:</b> <code style="color:#38bdf8">${escapeHtml(ev.target_service)}</code></span>` : ''}
-                                    ${ev.target_instance_path ? `<span><b>Path:</b> <code style="color:#fbbf24">${escapeHtml(ev.target_instance_path)}</code></span>` : ''}
-                                    ${(ev.target_ports && ev.target_ports.length) ? `<span><b>Port:</b> <code style="color:#38bdf8">${escapeHtml(ev.target_ports.join(', '))}</code></span>` : ''}
+                                ${(ev.login_user || ev.command || ev.target_service || ev.target_instance_path) ? `<div class="inc-attr-bar">
+                                    ${ev.login_user ? `<span><b>Login User:</b> <code class="inc-code-blue">${escapeHtml(ev.login_user)}</code></span>` : ''}
+                                    ${ev.effective_user ? `<span><b>Effective User:</b> <code style="color:var(--navy)">${escapeHtml(ev.effective_user)}</code></span>` : ''}
+                                    ${ev.command ? `<span><b>Command:</b> <code class="inc-code-red">${escapeHtml(ev.command)}</code></span>` : ''}
+                                    ${ev.target_service ? `<span><b>Target:</b> <code class="inc-code-blue">${escapeHtml(ev.target_service)}</code></span>` : ''}
+                                    ${ev.target_instance_path ? `<span><b>Path:</b> <code class="inc-code-amber">${escapeHtml(ev.target_instance_path)}</code></span>` : ''}
+                                    ${(ev.target_ports && ev.target_ports.length) ? `<span><b>Port:</b> <code class="inc-code-blue">${escapeHtml(ev.target_ports.join(', '))}</code></span>` : ''}
                                 </div>` : ''}
                                 ${(ev.process_name || ev.owning_process) ? `<div style="font-size:11.5px; margin-bottom:4px"><b>Owning Process:</b> <code>${escapeHtml(ev.process_name || ev.owning_process)}</code> ${ev.process_pid ? `(PID: ${ev.process_pid})` : ''} ${ev.listening_address ? `| Address: <code>${escapeHtml(ev.listening_address)}</code>` : ''}</div>` : ''}
                                 <div style="color:var(--text); margin-bottom:3px"><b>Why it fired:</b> ${escapeHtml(ev.why_it_fired || descText || titleText)}</div>
-                                ${ev.matched_value ? `<div style="font-size:11px; color:#38bdf8"><b>Observed:</b> <code>${escapeHtml(ev.matched_value)}</code></div>` : ''}
-                                ${ev.raw_log_redacted ? `<div style="font-size:10.5px; font-family:var(--font-mono, monospace); color:#94a3b8; background:rgba(0,0,0,0.4); padding:4px 8px; border-radius:3px; margin:4px 0; overflow-x:auto;"><b>Raw Log:</b> ${escapeHtml(ev.raw_log_redacted)}</div>` : ''}
+                                ${ev.matched_value ? `<div style="font-size:11px; color:var(--green-1)"><b>Observed:</b> <code>${escapeHtml(ev.matched_value)}</code></div>` : ''}
+                                ${ev.raw_log_redacted ? `<div class="inc-raw-log"><b>Raw Log:</b> ${escapeHtml(ev.raw_log_redacted)}</div>` : ''}
                             </div>`;
                         }
 
@@ -2990,7 +2982,7 @@ function renderModalIncidentDetails(inc, ev, targetName, fullDate) {
                     <div class="inc-attr-bar">
                         ${ev.port ? `<span><b>Port:</b> <code class="inc-code-blue">${escapeHtml(String(ev.port))}</code></span>` : ''}
                         ${ev.db_user ? `<span><b>DB User:</b> <code class="inc-code-blue">${escapeHtml(ev.db_user)}</code></span>` : ''}
-                        ${ev.db_name ? `<span><b>Database:</b> <code style="color:#6ee7b7">${escapeHtml(ev.db_name)}</code></span>` : ''}
+                        ${ev.db_name ? `<span><b>Database:</b> <code class="inc-code-green">${escapeHtml(ev.db_name)}</code></span>` : ''}
                     </div>
                 ` : ''}
                 <div style="color:var(--text); margin-bottom:4px">

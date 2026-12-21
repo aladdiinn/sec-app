@@ -905,8 +905,7 @@ function spToggleHbaRiskPanel(btnEl, cardDomId, riskCode) {
     const matchingLines = details.filter(d => Array.isArray(d.risks) && d.risks.includes(riskCode));
     const hbaFile = inst.hba_file || (matchingLines[0] && matchingLines[0].file) || (inst.data_dir ? `${inst.data_dir}/pg_hba.conf` : (inst.config_file || 'pg_hba.conf'));
 
-    const sevBg = meta.severity === 'CRITICAL' ? 'rgba(239,68,68,0.22)' : (meta.severity === 'HIGH' ? 'rgba(249,115,22,0.2)' : 'rgba(245,158,11,0.18)');
-    const sevFg = meta.severity === 'CRITICAL' ? '#fca5a5' : (meta.severity === 'HIGH' ? '#fdba74' : '#fcd34d');
+    const sevCls = meta.severity === 'CRITICAL' ? 'sp-pill-crit' : (meta.severity === 'HIGH' ? 'sp-pill-warn' : 'sp-pill-warn');
 
     const scopeLabels = {
         wildcard_all: 'Open / Wildcard (any IP)',
@@ -916,9 +915,9 @@ function spToggleHbaRiskPanel(btnEl, cardDomId, riskCode) {
     };
 
     const linesHtml = matchingLines.length > 0
-        ? `<div style="margin-top:8px; overflow-x:auto; border:1px solid rgba(255,255,255,0.08); border-radius:4px; background:rgba(0,0,0,0.35)">
-            <table style="width:100%; border-collapse:collapse; font-size:10.5px; font-family:monospace; text-align:left">
-                <thead style="background:rgba(255,255,255,0.04); color:#cbd5e1; font-size:9.5px">
+        ? `<div class="sp-db-hba-table-wrap">
+            <table class="sp-db-hba-table">
+                <thead>
                     <tr>
                         <th style="padding:4px 7px">Line</th>
                         <th style="padding:4px 7px">Conn Type</th>
@@ -930,39 +929,39 @@ function spToggleHbaRiskPanel(btnEl, cardDomId, riskCode) {
                     </tr>
                 </thead>
                 <tbody>
-                    ${matchingLines.map(ln => `<tr style="border-top:1px solid rgba(255,255,255,0.05); color:#e2e8f0">
-                        <td style="padding:4px 7px; color:#fca5a5; font-weight:700">:${spEscapeHtmlDb(ln.line)}</td>
+                    ${matchingLines.map(ln => `<tr>
+                        <td class="sp-db-hba-line" style="padding:4px 7px">:${spEscapeHtmlDb(ln.line)}</td>
                         <td style="padding:4px 7px">${spEscapeHtmlDb(ln.type)}</td>
                         <td style="padding:4px 7px">${spEscapeHtmlDb(ln.db_scope || 'scoped')}</td>
                         <td style="padding:4px 7px">${spEscapeHtmlDb(ln.user_scope || 'scoped')}</td>
-                        <td style="padding:4px 7px; color:#fcd34d">${spEscapeHtmlDb(scopeLabels[ln.scope] || ln.scope || 'subnet')}</td>
-                        <td style="padding:4px 7px; color:#f87171; font-weight:700">${spEscapeHtmlDb(ln.auth)}</td>
-                        <td style="padding:4px 7px; color:#94a3b8">${spEscapeHtmlDb(Array.isArray(ln.risks) ? ln.risks.join(', ') : '')}</td>
+                        <td class="sp-db-hba-scope" style="padding:4px 7px">${spEscapeHtmlDb(scopeLabels[ln.scope] || ln.scope || 'subnet')}</td>
+                        <td class="sp-db-hba-auth" style="padding:4px 7px">${spEscapeHtmlDb(ln.auth)}</td>
+                        <td style="padding:4px 7px; color:var(--text3)">${spEscapeHtmlDb(Array.isArray(ln.risks) ? ln.risks.join(', ') : '')}</td>
                     </tr>`).join('')}
                 </tbody>
             </table>
            </div>`
-        : `<div style="margin-top:6px; font-size:10.5px; color:#cbd5e1; background:rgba(0,0,0,0.28); padding:6px 8px; border-radius:4px">
-            Matched via read-only scan of <code style="color:#93c5fd">${spEscapeHtmlDb(hbaFile)}</code>. Line-by-line excerpts populate automatically on next agent telemetry cycle (v2.2.5+); to inspect locally on host run: <code style="color:#e2e8f0">grep -nE 'trust|md5|password|0\\.0\\.0\\.0|::/0' ${spEscapeHtmlDb(hbaFile)}</code>
+        : `<div class="sp-db-hba-fallback">
+            Matched via read-only scan of <code class="inc-code-blue">${spEscapeHtmlDb(hbaFile)}</code>. Line-by-line excerpts populate automatically on next agent telemetry cycle (v2.2.5+); to inspect locally on host run: <code style="color:var(--text)">grep -nE 'trust|md5|password|0\\.0\\.0\\.0|::/0' ${spEscapeHtmlDb(hbaFile)}</code>
            </div>`;
 
     drawer.innerHTML = `
         <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap">
             <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap">
-                <span style="background:${sevBg}; color:${sevFg}; border:1px solid ${sevFg}55; font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:3px">${meta.severity}</span>
-                <strong style="font-size:11.5px; color:#fecaca">${spEscapeHtmlDb(meta.title)}</strong>
-                <code style="font-size:10px; color:#94a3b8">(${spEscapeHtmlDb(riskCode)})</code>
+                <span class="${sevCls}" style="font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:3px; border:1px solid">${meta.severity}</span>
+                <strong class="sp-db-hba-title">${spEscapeHtmlDb(meta.title)}</strong>
+                <code style="font-size:10px; color:var(--text3)">(${spEscapeHtmlDb(riskCode)})</code>
             </div>
-            <button type="button" onclick="event.stopPropagation(); spToggleHbaRiskPanel(null, '${_spEscJsStr(cardDomId)}', '${_spEscJsStr(riskCode)}')" style="background:transparent; border:1px solid rgba(255,255,255,0.15); color:#cbd5e1; font-size:10px; padding:1px 7px; border-radius:4px; cursor:pointer">Close ✕</button>
+            <button type="button" onclick="event.stopPropagation(); spToggleHbaRiskPanel(null, '${_spEscJsStr(cardDomId)}', '${_spEscJsStr(riskCode)}')" class="btn btn-glass" style="font-size:10px; padding:1px 7px; border-radius:4px; cursor:pointer">Close ✕</button>
         </div>
-        <div style="margin-top:5px; font-size:11px; color:#e2e8f0; line-height:1.45">
+        <div style="margin-top:5px; font-size:11px; color:var(--text); line-height:1.45">
             <b>Impact:</b> ${spEscapeHtmlDb(meta.impact)}
         </div>
-        <div style="margin-top:4px; font-size:10.5px; color:#cbd5e1">
-            <b>Config File:</b> <code style="color:#93c5fd">${spEscapeHtmlDb(hbaFile)}</code>
+        <div style="margin-top:4px; font-size:10.5px; color:var(--text2)">
+            <b>Config File:</b> <code class="inc-code-blue">${spEscapeHtmlDb(hbaFile)}</code>
         </div>
         ${linesHtml}
-        <div style="margin-top:6px; font-size:10.5px; color:#86efac; background:rgba(16,185,129,0.08); border:1px solid rgba(16,185,129,0.25); padding:5px 8px; border-radius:4px">
+        <div class="sp-db-hba-fix">
             <b>Recommended DBA Fix (Read-Only Advice):</b> ${spEscapeHtmlDb(meta.fix)}
         </div>
     `;
@@ -992,9 +991,9 @@ function spRenderDbInstances(containerId, countBadgeId, instances, options) {
     spPopulateDbAlertsPortOptions(dbCtxId, list);
 
     if (list.length === 0) {
-        box.innerHTML = `<div style="text-align:center; padding:22px; color:var(--text2); font-size:12px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.1); border-radius:6px">
+        box.innerHTML = `<div class="sp-db-empty-box">
             No database instances discovered on this host yet.<br>
-            <span style="font-size:11px; opacity:0.8">Universal Read-Only DB SIEM discovers PostgreSQL clusters (&amp; MongoDB/MySQL/Redis inventory) automatically without DB logins or queries.</span>
+            <span style="font-size:11px; opacity:0.85">Universal Read-Only DB SIEM discovers PostgreSQL clusters (&amp; MongoDB/MySQL/Redis inventory) automatically without DB logins or queries.</span>
         </div>`;
         return;
     }
@@ -1014,36 +1013,36 @@ function spRenderDbInstances(containerId, countBadgeId, instances, options) {
         const isReady = Boolean(inst.audit_ready);
 
         let statusColor = 'var(--amber)';
-        let statusBg = 'rgba(245,158,11,0.16)';
+        let statusClass = 'is-warn';
         let statusLabel = 'NEEDS AUDIT CONFIG';
         if (isQueued) {
-            statusColor = '#38bdf8';
-            statusBg = 'rgba(56,189,248,0.16)';
+            statusColor = 'var(--cyan)';
+            statusClass = 'is-info';
             statusLabel = 'ADAPTER QUEUED (INVENTORY ONLY)';
         } else if (isContainerStdout) {
-            statusColor = '#38bdf8';
-            statusBg = 'rgba(56,189,248,0.16)';
+            statusColor = 'var(--cyan)';
+            statusClass = 'is-info';
             statusLabel = 'CONTAINER (STDOUT LOG)';
         } else if (isReady) {
             statusColor = 'var(--green)';
-            statusBg = 'rgba(16,185,129,0.16)';
+            statusClass = 'is-ready';
             statusLabel = 'AUDIT READY';
         }
 
         const risks = Array.isArray(inst.hba_risks) ? inst.hba_risks : [];
         const risksHtml = risks.length > 0
             ? `<div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:6px; align-items:center">
-                <span style="font-size:10.5px; color:#f87171; font-weight:700">pg_hba Posture Risks:</span>
-                ${risks.map(r => `<button type="button" onclick="spToggleHbaRiskPanel(this, '${_spEscJsStr(cardDomId)}', '${_spEscJsStr(r)}')" title="Click to inspect exact pg_hba.conf lines &amp; remediation" style="background:rgba(239,68,68,0.18); color:#fca5a5; border:1px solid rgba(239,68,68,0.45); font-size:10px; padding:2px 7px; border-radius:4px; font-family:monospace; cursor:pointer; display:inline-flex; align-items:center; gap:4px">${spEscapeHtmlDb(r)} <span style="opacity:0.75; font-size:9px">▾</span></button>`).join('')}
-                <span style="font-size:9.5px; color:#94a3b8">(click risk for line details)</span>
+                <span class="sp-db-hba-label">pg_hba Posture Risks:</span>
+                ${risks.map(r => `<button type="button" onclick="spToggleHbaRiskPanel(this, '${_spEscJsStr(cardDomId)}', '${_spEscJsStr(r)}')" title="Click to inspect exact pg_hba.conf lines &amp; remediation" class="sp-db-hba-pill">${spEscapeHtmlDb(r)} <span style="opacity:0.75; font-size:9px">▾</span></button>`).join('')}
+                <span style="font-size:10px; color:var(--text3)">(click risk for line details)</span>
                </div>
-               <div id="${cardDomId}-hba-drawer" data-open-risk="" style="display:none; margin-top:8px; background:rgba(239,68,68,0.08); border:1px solid rgba(239,68,68,0.35); border-radius:5px; padding:9px 11px"></div>`
+               <div id="${cardDomId}-hba-drawer" data-open-risk="" class="sp-db-hba-drawer" style="display:none"></div>`
             : '';
 
         const issues = Array.isArray(inst.readiness_issues) ? inst.readiness_issues : [];
         let issuesHtml = '';
         if (isContainerStdout) {
-            issuesHtml = `<div style="margin-top:8px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.28); border-radius:4px; padding:7px 10px; font-size:11px; color:#bae6fd">
+            issuesHtml = `<div class="sp-db-info-box">
                 <b>Container Runtime Mode:</b> ${spEscapeHtmlDb(issues[0] || 'Logs are written to Docker/container stdout rather than a host file.')}
             </div>`;
         } else if (!isQueued && issues.length > 0) {
@@ -1053,9 +1052,9 @@ function spRenderDbInstances(containerId, countBadgeId, instances, options) {
             if (issues.some(x => String(x).includes('log_disconnections'))) sqlParts.push("ALTER SYSTEM SET log_disconnections='on';");
             if (issues.some(x => String(x).includes('log_statement'))) sqlParts.push("ALTER SYSTEM SET log_statement='ddl';");
             const dbaSql = sqlParts.length ? `${sqlParts.join(' ')} SELECT pg_reload_conf();` : "ALTER SYSTEM SET log_connections='on'; ALTER SYSTEM SET log_disconnections='on'; ALTER SYSTEM SET log_statement='ddl'; SELECT pg_reload_conf();";
-            issuesHtml = `<div style="margin-top:8px; background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.28); border-radius:4px; padding:7px 10px; font-size:11px; color:#fcd34d">
+            issuesHtml = `<div class="sp-db-audit-warn-box" style="margin-top:8px">
                 <b>Missing Audit Settings:</b> ${issues.map(i => spEscapeHtmlDb(i)).join(' · ')}
-                <div style="margin-top:4px; font-family:monospace; font-size:10px; color:#cbd5e1; background:rgba(0,0,0,0.35); padding:4px 6px; border-radius:3px; overflow-x:auto">
+                <div class="sp-db-sql-code">
                     DBA Read-Only Guidance: ${spEscapeHtmlDb(dbaSql)}
                 </div>
                </div>`;
@@ -1064,8 +1063,8 @@ function spRenderDbInstances(containerId, countBadgeId, instances, options) {
         const pgMeta = (inst.db_engine || '').toLowerCase() === 'postgresql'
             ? `<div style="display:flex; flex-wrap:wrap; gap:10px; font-size:11px; color:var(--text2); margin-top:6px">
                 <span>log_statement: <b style="color:var(--text)">${spEscapeHtmlDb(inst.log_statement || 'none')}</b></span>
-                <span>log_connections: <b style="color:var(--text)">${spEscapeHtmlDb(inst.log_connections || 'off')}</b></span>
-                <span>log_disconnections: <b style="color:var(--text)">${spEscapeHtmlDb(inst.log_disconnections || 'off')}</b></span>
+                <span>log_connections: <b style="color:${inst.log_connections === 'on' ? 'var(--green)' : 'var(--amber)'}">${spEscapeHtmlDb(inst.log_connections || 'off')}</b></span>
+                <span>log_disconnections: <b style="color:${inst.log_disconnections === 'on' ? 'var(--green)' : 'var(--amber)'}">${spEscapeHtmlDb(inst.log_disconnections || 'off')}</b></span>
                 <span>collector: <b style="color:var(--text)">${spEscapeHtmlDb(inst.log_collector || 'off')}</b></span>
                 <span>ssl: <b style="color:var(--text)">${spEscapeHtmlDb(inst.ssl || 'off')}</b></span>
                 <span>auth: <b style="color:var(--text)">${spEscapeHtmlDb(inst.password_encryption || 'default')}</b></span>
@@ -1073,19 +1072,19 @@ function spRenderDbInstances(containerId, countBadgeId, instances, options) {
             : '';
 
         const portNumAttr = inst.port ? Number(inst.port) : '';
-        const alertsBtnHtml = `<button type="button" onclick="event.stopPropagation(); spOpenDbAlertsForInstance('${_spEscJsStr(dbCtxId)}', '${portNumAttr}', '${_spEscJsStr(inst.instance_id || '')}')" title="Open DB Alerts filtered to ${inst.port ? 'Port ' + inst.port : 'this instance'}" style="background:rgba(168,85,247,0.16); color:#d8b4fe; border:1px solid rgba(168,85,247,0.45); font-size:10px; font-weight:700; padding:2px 8px; border-radius:4px; cursor:pointer">🚨 DB Alerts</button>`;
+        const alertsBtnHtml = `<button type="button" onclick="event.stopPropagation(); spOpenDbAlertsForInstance('${_spEscJsStr(dbCtxId)}', '${portNumAttr}', '${_spEscJsStr(inst.instance_id || '')}')" title="Open DB Alerts filtered to ${inst.port ? 'Port ' + inst.port : 'this instance'}" class="sp-db-alerts-btn">🚨 DB Alerts</button>`;
 
-        return `<div style="background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-left:3px solid ${statusColor}; border-radius:6px; padding:12px 14px; margin-bottom:10px">
+        return `<div class="sp-db-card" style="border-left:3px solid ${statusColor}">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px">
                 <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap">
-                    <span style="background:rgba(0,229,255,0.14); color:var(--cyan); border:1px solid rgba(0,229,255,0.3); font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px; font-family:monospace">${eng} ${ver}</span>
-                    <strong style="font-size:13px; color:var(--text); font-family:monospace">PORT ${port}</strong>
+                    <span class="sp-db-eng-cyan">${eng} ${ver}</span>
+                    <strong style="font-size:13px; color:var(--navy); font-family:monospace">PORT ${port}</strong>
                     <span style="font-size:11px; color:var(--text2)">(${pid} · User: ${user})</span>
-                    <span style="background:rgba(16,185,129,0.12); color:#6ee7b7; border:1px solid rgba(16,185,129,0.3); font-size:9.5px; font-weight:700; padding:1px 5px; border-radius:3px">100% READ-ONLY</span>
+                    <span class="sp-db-readonly-badge">100% READ-ONLY</span>
                 </div>
                 <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap">
                     ${alertsBtnHtml}
-                    <span style="background:${statusBg}; color:${statusColor}; border:1px solid ${statusColor}55; font-size:10px; font-weight:700; padding:2px 8px; border-radius:4px">${statusLabel}</span>
+                    <span class="sp-db-status-badge ${statusClass}">${statusLabel}</span>
                 </div>
             </div>
             <div style="margin-top:6px; font-size:11px; font-family:monospace; color:var(--text2)">
@@ -1141,15 +1140,13 @@ function spSwitchDbSubView(ctxId, viewName) {
     const showAlerts = viewName === 'alerts';
     if (invEl) invEl.style.display = showAlerts ? 'none' : 'block';
     if (alEl) alEl.style.display = showAlerts ? 'block' : 'none';
-    if (btnInv) {
-        btnInv.style.background = showAlerts ? 'transparent' : 'rgba(0,229,255,0.16)';
-        btnInv.style.color = showAlerts ? 'var(--text2, #94a3b8)' : 'var(--cyan, #22d3ee)';
-        btnInv.style.borderColor = showAlerts ? 'rgba(255,255,255,0.12)' : 'rgba(0,229,255,0.45)';
+    if (btnInv && btnInv.classList) {
+        btnInv.classList.remove('is-active', 'is-alerts-active');
+        if (!showAlerts) btnInv.classList.add('is-active');
     }
-    if (btnAl) {
-        btnAl.style.background = showAlerts ? 'rgba(168,85,247,0.24)' : 'transparent';
-        btnAl.style.color = showAlerts ? '#e9d5ff' : 'var(--text2, #94a3b8)';
-        btnAl.style.borderColor = showAlerts ? 'rgba(168,85,247,0.55)' : 'rgba(255,255,255,0.12)';
+    if (btnAl && btnAl.classList) {
+        btnAl.classList.remove('is-active', 'is-alerts-active');
+        if (showAlerts) btnAl.classList.add('is-alerts-active');
     }
     if (showAlerts) {
         if (!window._spDbContextState[ctxId]) window._spDbContextState[ctxId] = {};
@@ -1239,7 +1236,7 @@ function spEnsureDbAlertsMounted(ctxId, mountId, serverId) {
     }
     box.setAttribute('data-mounted', '1');
     box.innerHTML = `
-        <div style="background:rgba(255,255,255,0.02); border:1px solid rgba(168,85,247,0.28); border-radius:8px; padding:12px 14px; margin-bottom:12px">
+        <div class="sp-db-card" style="border-color:rgba(168,85,247,0.32); margin-bottom:12px">
             <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; justify-content:space-between">
                 <div style="display:flex; gap:9px; flex:1; flex-wrap:wrap; align-items:center">
                     <div style="min-width:118px">
@@ -1293,13 +1290,13 @@ function spEnsureDbAlertsMounted(ctxId, mountId, serverId) {
                     </div>
                     <div style="flex:1; min-width:165px">
                         <label style="display:block; margin-bottom:3px; font-size:10px; color:var(--text2); text-transform:uppercase">Search DB Alerts</label>
-                        <input type="text" id="${ctxId}-db-al-search" placeholder="Rule, DB user, db, IP, port..." style="width:100%; background:var(--bg2, #0f172a); border:1px solid rgba(255,255,255,0.14); color:var(--text, #f8fafc); padding:5px 9px; border-radius:6px; font-size:11.5px; height:28px; box-sizing:border-box" onkeyup="spDebounceDbAlerts('${ctxId}')">
+                        <input type="text" id="${ctxId}-db-al-search" placeholder="Rule, DB user, db, IP, port..." style="width:100%; background:var(--input, #0f172a); border:1px solid var(--border2, rgba(255,255,255,0.14)); color:var(--text); padding:5px 9px; border-radius:6px; font-size:11.5px; height:28px; box-sizing:border-box" onkeyup="spDebounceDbAlerts('${ctxId}')">
                     </div>
                 </div>
                 <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap">
-                    <div style="display:flex; background:rgba(0,0,0,0.3); border:1px solid rgba(255,255,255,0.1); border-radius:4px; padding:2px">
-                        <button type="button" id="${ctxId}-db-al-dens-compact" onclick="spSetDbAlertsDensity('${ctxId}', 'compact')" style="background:var(--cyan, #22d3ee); color:#000; border:none; padding:2px 7px; border-radius:3px; font-size:10.5px; font-weight:700; cursor:pointer">Compact</button>
-                        <button type="button" id="${ctxId}-db-al-dens-comfortable" onclick="spSetDbAlertsDensity('${ctxId}', 'comfortable')" style="background:transparent; color:var(--text2, #94a3b8); border:none; padding:2px 7px; border-radius:3px; font-size:10.5px; cursor:pointer">Comfortable</button>
+                    <div style="display:flex; background:var(--card-2); border:1px solid var(--border); border-radius:4px; padding:2px">
+                        <button type="button" id="${ctxId}-db-al-dens-compact" onclick="spSetDbAlertsDensity('${ctxId}', 'compact')" style="background:var(--cyan, #22d3ee); color:#fff; border:none; padding:2px 7px; border-radius:3px; font-size:10.5px; font-weight:700; cursor:pointer">Compact</button>
+                        <button type="button" id="${ctxId}-db-al-dens-comfortable" onclick="spSetDbAlertsDensity('${ctxId}', 'comfortable')" style="background:transparent; color:var(--text2); border:none; padding:2px 7px; border-radius:3px; font-size:10.5px; cursor:pointer">Comfortable</button>
                     </div>
                     <button type="button" class="btn btn-glass" style="font-size:11px; padding:4px 9px; height:28px" onclick="spLoadDbAlerts('${ctxId}')">🔄 Refresh</button>
                     <button type="button" class="sp-filter-reset" style="height:28px" onclick="spResetDbAlertsFilters('${ctxId}')">↺ Reset</button>
@@ -1371,9 +1368,9 @@ function spSetDbAlertsDensity(ctxId, mode) {
     if (btnC && btnF) {
         const isC = st.density === 'compact';
         btnC.style.background = isC ? 'var(--cyan, #22d3ee)' : 'transparent';
-        btnC.style.color = isC ? '#000' : 'var(--text2, #94a3b8)';
+        btnC.style.color = isC ? '#fff' : 'var(--text2)';
         btnF.style.background = !isC ? 'var(--cyan, #22d3ee)' : 'transparent';
-        btnF.style.color = !isC ? '#000' : 'var(--text2, #94a3b8)';
+        btnF.style.color = !isC ? '#fff' : 'var(--text2)';
     }
 }
 
@@ -1512,29 +1509,29 @@ function spRenderDbEvidenceBoxHtml(inc, ev) {
 
     return `<div class="inc-evidence-box">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
-            <span style="font-weight:700; color:#c084fc; letter-spacing:0.5px; font-size:11px">
-                DB SIEM EVIDENCE &amp; ATTRIBUTION <span style="color:var(--muted, #94a3b8); font-weight:normal; font-size:10px;">(Rule ${spEscapeHtmlDb(ev.rule_id || inc.alert_type || 'DB-SIEM')})</span>
+            <span class="sp-db-purple-text" style="letter-spacing:0.5px; font-size:11px">
+                DB SIEM EVIDENCE &amp; ATTRIBUTION <span style="color:var(--muted); font-weight:normal; font-size:10px;">(Rule ${spEscapeHtmlDb(ev.rule_id || inc.alert_type || 'DB-SIEM')})</span>
             </span>
             <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap">
-                ${ev.mitre ? `<span class="badge" style="font-size:9.5px; background:rgba(168,85,247,0.16); color:#e9d5ff; border:1px solid rgba(168,85,247,0.4)">${spEscapeHtmlDb(ev.mitre)}</span>` : ''}
-                ${ev.network_zone ? `<span style="font-size:10.5px; color:var(--text2)">Zone: <b style="color:${ev.network_zone === 'INTERNAL' ? 'var(--green)' : '#f87171'}">${spEscapeHtmlDb(ev.network_zone)}</b></span>` : ''}
+                ${ev.mitre ? `<span class="sp-db-eng-pill" style="font-size:9.5px">${spEscapeHtmlDb(ev.mitre)}</span>` : ''}
+                ${ev.network_zone ? `<span style="font-size:10.5px; color:var(--text2)">Zone: <b style="color:${ev.network_zone === 'INTERNAL' ? 'var(--green)' : 'var(--red)'}">${spEscapeHtmlDb(ev.network_zone)}</b></span>` : ''}
             </div>
         </div>
         <div class="inc-attr-bar" style="display:flex; flex-wrap:wrap; gap:10px">
-            ${ev.db_engine ? `<span><b>Engine:</b> <code style="color:#c084fc">${spEscapeHtmlDb(String(ev.db_engine).toUpperCase())}</code></span>` : ''}
+            ${ev.db_engine ? `<span><b>Engine:</b> <code class="inc-code-purple">${spEscapeHtmlDb(String(ev.db_engine).toUpperCase())}</code></span>` : ''}
             ${ev.port ? `<span><b>Port:</b> <code class="inc-code-blue">${spEscapeHtmlDb(ev.port)}</code></span>` : ''}
             ${ev.db_user ? `<span><b>DB User:</b> <code class="inc-code-blue">${spEscapeHtmlDb(ev.db_user)}</code></span>` : ''}
-            ${ev.db_name ? `<span><b>Database:</b> <code style="color:#6ee7b7">${spEscapeHtmlDb(ev.db_name)}</code></span>` : ''}
+            ${ev.db_name ? `<span><b>Database:</b> <code class="inc-code-green">${spEscapeHtmlDb(ev.db_name)}</code></span>` : ''}
             ${ev.public_ip ? `<span><b>Public IP:</b> <code class="inc-code-green">${spEscapeHtmlDb(ev.public_ip)}</code></span>` : ''}
             ${(ev.source_ip && ev.source_ip !== ev.public_ip) ? `<span><b>Client IP:</b> <code class="inc-code-amber">${spEscapeHtmlDb(ev.source_ip)}</code></span>` : ''}
-            ${ev.log_source ? `<span><b>Log Source:</b> <code style="color:#94a3b8">${spEscapeHtmlDb(ev.log_source)}</code></span>` : ''}
+            ${ev.log_source ? `<span><b>Log Source:</b> <code style="color:var(--text2)">${spEscapeHtmlDb(ev.log_source)}</code></span>` : ''}
         </div>
         <div style="color:var(--text); margin-top:6px; margin-bottom:4px; font-size:11.5px"><b>Why it fired:</b> ${spEscapeHtmlDb(ev.why_it_fired || descText || titleText)}</div>
-        ${ev.matched_value ? `<div style="font-size:11px; color:var(--green-1, #34d399); margin:3px 0"><b>Matched Pattern:</b> <code style="color:var(--text); background:rgba(0,0,0,0.3); padding:1px 5px; border-radius:3px">${spEscapeHtmlDb(ev.matched_value)}</code></div>` : ''}
+        ${ev.matched_value ? `<div style="font-size:11px; color:var(--green); margin:3px 0"><b>Matched Pattern:</b> <code style="color:var(--text); background:var(--card-2); padding:1px 5px; border-radius:3px">${spEscapeHtmlDb(ev.matched_value)}</code></div>` : ''}
         ${ev.raw_log_redacted ? `<div class="inc-raw-log" style="margin-top:6px"><b>Redacted Log Excerpt:</b> ${spEscapeHtmlDb(ev.raw_log_redacted)}</div>` : ''}
-        ${hbaDetails.length > 0 ? `<div style="margin-top:6px; font-size:10.5px; font-family:monospace; color:#cbd5e1; background:rgba(0,0,0,0.3); padding:6px 8px; border-radius:4px">
-            <b style="color:#fca5a5">pg_hba.conf Offending Entries:</b>
-            ${hbaDetails.slice(0, 8).map(d => `<div>:${spEscapeHtmlDb(d.line)} — type=${spEscapeHtmlDb(d.type)} scope=${spEscapeHtmlDb(d.scope)} auth=${spEscapeHtmlDb(d.auth)} <span style="color:#f87171">[${spEscapeHtmlDb((d.risks || []).join(', '))}]</span></div>`).join('')}
+        ${hbaDetails.length > 0 ? `<div class="sp-db-hba-drawer" style="font-size:10.5px; font-family:monospace">
+            <b class="sp-db-hba-line">pg_hba.conf Offending Entries:</b>
+            ${hbaDetails.slice(0, 8).map(d => `<div>:${spEscapeHtmlDb(d.line)} — type=${spEscapeHtmlDb(d.type)} scope=${spEscapeHtmlDb(d.scope)} auth=${spEscapeHtmlDb(d.auth)} <span class="sp-db-hba-auth">[${spEscapeHtmlDb((d.risks || []).join(', '))}]</span></div>`).join('')}
         </div>` : ''}
     </div>`;
 }
@@ -1545,7 +1542,7 @@ function spRenderDbAlertsList(ctxId, items) {
     if (!listEl || !st) return;
 
     if (!items || items.length === 0) {
-        listEl.innerHTML = `<div style="text-align:center; padding:28px; color:var(--text2); font-size:12px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.1); border-radius:6px">
+        listEl.innerHTML = `<div class="sp-db-empty-box" style="padding:28px">
             ✅ No DB SIEM alerts match the current filters.
         </div>`;
         spSyncDbAlertsBulkBar(ctxId);
@@ -1564,8 +1561,8 @@ function spRenderDbAlertsList(ctxId, items) {
             sevFg = 'var(--red, #f87171)';
             sevLabel = 'CRITICAL';
         } else if (sev === 'high') {
-            sevBg = 'rgba(249,115,22,0.16)';
-            sevFg = '#fb923c';
+            sevBg = 'var(--orange-tint, rgba(249,115,22,0.16))';
+            sevFg = 'var(--orange, #fb923c)';
             sevLabel = 'HIGH';
         } else if (sev === 'warning' || sev === 'medium' || sev === 'warn') {
             sevBg = 'var(--amber-tint, rgba(245,158,11,0.16))';
@@ -1591,20 +1588,20 @@ function spRenderDbAlertsList(ctxId, items) {
         const aiHtml = (canBulk && window.AiAnalysisComponent) ? window.AiAnalysisComponent.renderPanelHtml(inc.id, 'incident', inc.severity) : '';
 
         return `
-        <div class="inc-row-container" id="${cardId}" style="background:rgba(168,85,247,0.05); border:1px solid rgba(168,85,247,0.18); border-radius:6px">
+        <div class="inc-row-container" id="${cardId}" style="border-radius:6px">
             <div class="inc-compact-row" style="border-left-color:#a855f7" onclick="spToggleDbAlertExpand('${ctxId}', '${cardId}', event)">
                 <input type="checkbox" class="inc-checkbox db-al-cb" data-id="${inc.id}" ${isSel ? 'checked' : ''} ${canBulk ? '' : 'disabled'} onclick="spToggleDbAlertSelect('${ctxId}', ${inc.id}, this, event)">
                 <span class="unread-dot ${isRead ? 'read-placeholder' : ''}" title="${isRead ? 'Read' : 'Unread'}"></span>
                 <span class="badge" style="background:${sevBg}; color:${sevFg}; font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px; border:1px solid ${sevFg}40">${sevLabel}</span>
                 <span class="badge" style="background:${stBg}; color:${stFg}; font-size:10px; font-weight:600; padding:2px 6px; border-radius:4px">${stStr.toUpperCase()}</span>
-                <span class="badge" style="background:rgba(168,85,247,0.18); color:#c084fc; border:1px solid rgba(168,85,247,0.45); font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:4px">🗄️ DB SIEM</span>
-                ${occ > 1 ? `<span class="badge" style="background:rgba(255,255,255,0.06); color:var(--text); border:1px solid rgba(255,255,255,0.15); font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; font-family:monospace">x${occ}</span>` : ''}
+                <span class="badge sp-db-eng-pill" style="font-size:9.5px; font-weight:700; padding:1px 6px">🗄️ DB SIEM</span>
+                ${occ > 1 ? `<span class="badge" style="background:var(--card-2); color:var(--text); border:1px solid var(--border); font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; font-family:monospace">x${occ}</span>` : ''}
                 <span style="font-size:11px; color:var(--text2); font-family:monospace; flex-shrink:0">#${canBulk ? 'INC' : 'ALT'}-${inc.id}</span>
                 <div class="inc-title-col" title="${spEscapeHtmlDb(titleText)}">
                     <span class="${isRead ? 'inc-title-normal' : 'inc-title-bold'}">${spEscapeHtmlDb(titleText)}</span>
                     ${descText ? `<span class="inc-desc-muted"> &mdash; ${spEscapeHtmlDb(descText)}</span>` : ''}
                 </div>
-                ${portTag ? `<span style="font-size:10.5px; color:#d8b4fe; font-family:monospace; white-space:nowrap; flex-shrink:0">${spEscapeHtmlDb(portTag)}</span>` : ''}
+                ${portTag ? `<span class="sp-db-purple-text" style="font-size:10.5px; font-family:monospace; white-space:nowrap; flex-shrink:0">${spEscapeHtmlDb(portTag)}</span>` : ''}
                 <span style="font-size:11px; color:var(--text2); font-family:monospace; white-space:nowrap; flex-shrink:0" title="${spEscapeHtmlDb(fullDate)}">${spEscapeHtmlDb(ageLabel)}</span>
                 <button type="button" class="btn btn-glass inc-expand-btn" onclick="spToggleDbAlertExpand('${ctxId}', '${cardId}', event)" style="padding:3px 6px; border:none; background:transparent; color:var(--text2); cursor:pointer" title="Expand details">
                     <svg class="chevron-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"></polyline></svg>
@@ -1615,18 +1612,18 @@ function spRenderDbAlertsList(ctxId, items) {
                     <div style="flex:1; min-width:220px">
                         <div style="font-size:14px; font-weight:700; color:var(--text); margin-bottom:4px">${spEscapeHtmlDb(titleText)}</div>
                         <div style="font-size:12px; color:var(--text2); line-height:1.5">${spEscapeHtmlDb(descText)}</div>
-                        ${occ > 1 ? `<div style="font-size:11px; color:#34d399; margin-top:5px; font-weight:600">🔄 Aggregated: ${occ} occurrences (${inc.first_seen ? spEscapeHtmlDb(new Date(inc.first_seen).toLocaleString()) : ''} – ${inc.last_seen ? spEscapeHtmlDb(new Date(inc.last_seen).toLocaleString()) : ''})</div>` : ''}
+                        ${occ > 1 ? `<div style="font-size:11px; color:var(--green); margin-top:5px; font-weight:600">🔄 Aggregated: ${occ} occurrences (${inc.first_seen ? spEscapeHtmlDb(new Date(inc.first_seen).toLocaleString()) : ''} – ${inc.last_seen ? spEscapeHtmlDb(new Date(inc.last_seen).toLocaleString()) : ''})</div>` : ''}
                     </div>
                     ${canBulk ? `<div style="display:flex; gap:6px; flex-wrap:wrap; flex-shrink:0">
                         ${!isClosed
                             ? `<button type="button" class="btn btn-glass" onclick="spSingleDbAlertAction('${ctxId}', ${inc.id}, 'close')" style="font-size:11px; padding:4px 10px; color:var(--green); border-color:var(--green)">✓ Mark Closed</button>
                                <button type="button" class="btn btn-glass" onclick="spSingleDbAlertAction('${ctxId}', ${inc.id}, 'false_positive')" style="font-size:11px; padding:4px 10px">False Positive</button>
-                               <button type="button" class="btn btn-glass" onclick="spSingleDbAlertAction('${ctxId}', ${inc.id}, 'true_positive')" style="font-size:11px; padding:4px 10px; color:#f87171; border-color:#f87171">True Positive</button>`
+                               <button type="button" class="btn btn-glass" onclick="spSingleDbAlertAction('${ctxId}', ${inc.id}, 'true_positive')" style="font-size:11px; padding:4px 10px; color:var(--red); border-color:var(--red)">True Positive</button>`
                             : `<button type="button" class="btn btn-glass" onclick="spSingleDbAlertAction('${ctxId}', ${inc.id}, 'reopen')" style="font-size:11px; padding:4px 10px; color:var(--cyan); border-color:var(--cyan)">Reopen</button>`}
                     </div>` : ''}
                 </div>
                 ${spRenderDbEvidenceBoxHtml(inc, ev)}
-                <div style="display:flex; gap:18px; flex-wrap:wrap; font-size:11px; color:var(--text2); border-top:1px solid rgba(255,255,255,0.08); padding-top:8px; margin-top:8px">
+                <div style="display:flex; gap:18px; flex-wrap:wrap; font-size:11px; color:var(--text2); border-top:1px solid var(--border); padding-top:8px; margin-top:8px">
                     <span>Rule Type: <strong style="color:var(--text)">${spEscapeHtmlDb(inc.alert_type || 'DB_SIEM')}</strong></span>
                     <span>Assigned: <strong style="color:var(--text)">${spEscapeHtmlDb(inc.assigned_to || 'Unassigned')}</strong></span>
                     <span>Logged: <span style="font-family:monospace">${spEscapeHtmlDb(fullDate)}</span></span>
@@ -1718,21 +1715,19 @@ function spRenderAssetCardDbStrip(s) {
 
     const dbAlerts = Number(s.db_alert_count || 0);
     const sid = Number(s.id || 0);
-    const alertBg = dbAlerts > 0 ? 'rgba(168,85,247,0.22)' : 'rgba(148,163,184,0.12)';
-    const alertFg = dbAlerts > 0 ? '#c084fc' : '#94a3b8';
-    const alertBdr = dbAlerts > 0 ? 'rgba(168,85,247,0.45)' : 'rgba(148,163,184,0.25)';
+    const alertBtnCls = dbAlerts > 0 ? 'has-alerts' : 'no-alerts';
     const alertTxt = dbAlerts > 0 ? `${dbAlerts} DB Alert${dbAlerts > 1 ? 's' : ''}` : '0 DB';
     const stripClick = sid ? `event.stopPropagation(); if (typeof openImage3Modal === 'function') openImage3Modal(${sid}, { initialTab: 'databases' });` : '';
     const alertClick = sid ? `event.stopPropagation(); if (typeof openImage3Modal === 'function') openImage3Modal(${sid}, { initialTab: 'databases', dbSection: 'alerts' });` : '';
 
-    return `<div class="sp-card-db-strip" ${stripClick ? `onclick="${stripClick}"` : ''} style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:7px; padding:4px 8px; border-radius:5px; background:rgba(168,85,247,0.08); border:1px solid rgba(168,85,247,0.26); font-size:10px; font-family:var(--font-mono, monospace); cursor:pointer;">
+    return `<div class="sp-card-db-strip" ${stripClick ? `onclick="${stripClick}"` : ''} style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:7px; padding:4px 8px; border-radius:5px; font-size:10px; font-family:var(--font-mono, monospace); cursor:pointer;">
         <div style="display:flex; align-items:center; gap:5px; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;" title="${_spEsc(dotTitle)}">
             <span style="width:7px; height:7px; border-radius:50%; background:${dotColor}; flex-shrink:0; display:inline-block;"></span>
-            <span style="color:#c084fc; font-weight:700;">${_spEsc(engTag + verStr)}</span>
-            <span style="color:var(--text-sub, #94a3b8); overflow:hidden; text-overflow:ellipsis;">${_spEsc(portLabel)}</span>
-            ${list.length > 1 ? `<span style="color:#a78bfa; font-weight:700;">(${list.length})</span>` : ''}
+            <span class="sp-db-purple-text">${_spEsc(engTag + verStr)}</span>
+            <span style="color:var(--text3); overflow:hidden; text-overflow:ellipsis;">${_spEsc(portLabel)}</span>
+            ${list.length > 1 ? `<span class="sp-db-purple-text">(${list.length})</span>` : ''}
         </div>
-        <button type="button" ${alertClick ? `onclick="${alertClick}"` : ''} title="Open DB SIEM alerts for this asset" style="background:${alertBg}; color:${alertFg}; border:1px solid ${alertBdr}; padding:1px 6px; border-radius:4px; font-weight:700; flex-shrink:0; font-size:10px; font-family:inherit; cursor:pointer;">${alertTxt}</button>
+        <button type="button" class="sp-card-db-alert-btn ${alertBtnCls}" ${alertClick ? `onclick="${alertClick}"` : ''} title="Open DB SIEM alerts for this asset" style="padding:1px 6px; border-radius:4px; font-weight:700; flex-shrink:0; font-size:10px; font-family:inherit; cursor:pointer;">${alertTxt}</button>
     </div>`;
 }
 
@@ -1773,16 +1768,16 @@ function spFilterDbSessionSuggestBox(containerId, query) {
         return;
     }
     const badgeId = meta.countBadgeId || '';
-    dd.innerHTML = `<div style="padding:5px 9px; font-size:9.5px; color:#94a3b8; border-bottom:1px solid rgba(255,255,255,0.08); display:flex; justify-content:space-between; align-items:center;">
+    dd.innerHTML = `<div style="padding:5px 9px; font-size:9.5px; color:var(--text3); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center;">
             <span>Observed DB Users (${users.length})</span>
-            <button type="button" onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(badgeId)}', '')" style="background:none; border:none; color:#38bdf8; cursor:pointer; font-size:9.5px; font-weight:700; padding:0;">All Users</button>
+            <button type="button" onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(badgeId)}', '')" style="background:none; border:none; color:var(--cyan); cursor:pointer; font-size:9.5px; font-weight:700; padding:0;">All Users</button>
         </div>` + matches.map(u => {
         const uname = String(u.db_user || 'unknown');
         const cnt = Number(u.session_count || 0);
-        const tag = u.is_automated ? '<span style="font-size:8.5px; color:#c084fc; border:1px solid rgba(192,132,252,0.35); border-radius:3px; padding:0 4px;">auto</span>' : '';
-        return `<div onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(badgeId)}', '${spEscapeHtmlDb(uname)}')" style="padding:6px 10px; font-size:11px; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:8px; border-bottom:1px solid rgba(255,255,255,0.04);" onmouseover="this.style.background='rgba(168,85,247,0.16)'" onmouseout="this.style.background='transparent'">
-                <span style="font-weight:600; color:#e2e8f0; font-family:monospace;">${spEscapeHtmlDb(uname)}</span>
-                <span style="display:inline-flex; align-items:center; gap:5px; font-size:10px; color:#94a3b8;">${tag}${cnt ? `<span>${cnt}</span>` : ''}</span>
+        const tag = u.is_automated ? '<span class="sp-db-auto-badge" style="font-size:8.5px; margin-left:0">auto</span>' : '';
+        return `<div class="sp-db-suggest-item" onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(badgeId)}', '${spEscapeHtmlDb(uname)}')">
+                <span class="sp-db-user-text">${spEscapeHtmlDb(uname)}</span>
+                <span style="display:inline-flex; align-items:center; gap:5px; font-size:10px; color:var(--text3);">${tag}${cnt ? `<span>${cnt}</span>` : ''}</span>
             </div>`;
     }).join('');
     dd.style.display = 'block';
@@ -1892,7 +1887,7 @@ function spRenderDbSessions(containerId, countBadgeId, sessions, opts = {}) {
         `<option value="${spEscapeHtmlDb(p)}" ${String(p) === selectedPort ? 'selected' : ''}>:${spEscapeHtmlDb(p)}</option>`
     ).join('');
 
-    const userFilterBar = `<div class="sp-db-session-filter-bar" style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:8px; padding:7px 9px; background:rgba(15,23,42,0.55); border:1px solid rgba(255,255,255,0.08); border-radius:6px; font-size:11px;">
+    const userFilterBar = `<div class="sp-db-session-filter-bar sp-db-sess-toolbar">
         <div style="position:relative; flex:1 1 210px; min-width:170px;">
             <input id="${spEscapeHtmlDb(containerId)}-user-input" type="text" autocomplete="off"
                 value="${spEscapeHtmlDb(selectedUser)}"
@@ -1900,27 +1895,27 @@ function spRenderDbSessions(containerId, countBadgeId, sessions, opts = {}) {
                 onfocus="spFilterDbSessionSuggestBox('${spEscapeHtmlDb(containerId)}', this.value)"
                 oninput="spFilterDbSessionSuggestBox('${spEscapeHtmlDb(containerId)}', this.value)"
                 onkeydown="if(event.key==='Enter'){event.preventDefault(); spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', this.value);}"
-                style="width:100%; background:rgba(15,23,42,0.9); color:#e2e8f0; border:1px solid rgba(168,85,247,0.35); border-radius:5px; padding:5px 28px 5px 8px; font-size:11px; font-family:inherit; outline:none;" />
-            <div id="${spEscapeHtmlDb(containerId)}-user-suggest" style="display:none; position:absolute; top:100%; left:0; right:0; margin-top:3px; max-height:190px; overflow-y:auto; background:#0f172a; border:1px solid rgba(168,85,247,0.45); border-radius:6px; box-shadow:0 10px 24px rgba(0,0,0,0.55); z-index:40;"></div>
+                style="width:100%; background:var(--input, rgba(15,23,42,0.9)); color:var(--text); border:1px solid rgba(168,85,247,0.38); border-radius:5px; padding:5px 28px 5px 8px; font-size:11px; font-family:inherit; outline:none;" />
+            <div id="${spEscapeHtmlDb(containerId)}-user-suggest" class="sp-db-suggest-box"></div>
         </div>
-        <button type="button" onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', document.getElementById('${spEscapeHtmlDb(containerId)}-user-input').value)" style="background:rgba(56,189,248,0.16); color:#38bdf8; border:1px solid rgba(56,189,248,0.38); border-radius:5px; padding:5px 10px; font-size:10.5px; font-weight:700; cursor:pointer; font-family:inherit;">Filter User</button>
-        ${selectedUser ? `<button type="button" onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', '')" style="background:rgba(248,113,113,0.14); color:#fca5a5; border:1px solid rgba(248,113,113,0.35); border-radius:5px; padding:5px 8px; font-size:10.5px; font-weight:700; cursor:pointer; font-family:inherit;">Clear</button>` : ''}
-        <select onchange="spUpdateDbSessionClientFilter('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', 'selectedPort', this.value)" style="background:rgba(15,23,42,0.9); color:#cbd5e1; border:1px solid rgba(255,255,255,0.14); border-radius:5px; padding:5px 8px; font-size:10.5px; font-family:inherit;">
+        <button type="button" onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', document.getElementById('${spEscapeHtmlDb(containerId)}-user-input').value)" class="sp-db-filter-btn">Filter User</button>
+        ${selectedUser ? `<button type="button" onclick="spSelectDbSessionUser('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', '')" class="sp-db-clear-btn">Clear</button>` : ''}
+        <select onchange="spUpdateDbSessionClientFilter('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', 'selectedPort', this.value)" class="sp-filter-select" style="min-width:95px; padding:5px 8px; font-size:10.5px;">
             ${portOptsHtml}
         </select>
-        <select onchange="spUpdateDbSessionClientFilter('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', 'selectedStatus', this.value)" style="background:rgba(15,23,42,0.9); color:#cbd5e1; border:1px solid rgba(255,255,255,0.14); border-radius:5px; padding:5px 8px; font-size:10.5px; font-family:inherit;">
+        <select onchange="spUpdateDbSessionClientFilter('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', 'selectedStatus', this.value)" class="sp-filter-select" style="min-width:95px; padding:5px 8px; font-size:10.5px;">
             <option value="" ${!selectedStatus ? 'selected' : ''}>All Status</option>
             <option value="ACTIVE" ${selectedStatus === 'ACTIVE' ? 'selected' : ''}>ACTIVE</option>
             <option value="CLOSED" ${selectedStatus === 'CLOSED' ? 'selected' : ''}>CLOSED</option>
         </select>
-        <a href="/db-siem${meta.serverId ? '?server_id=' + encodeURIComponent(meta.serverId) : ''}" style="margin-left:auto; color:#c084fc; font-size:10.5px; font-weight:600; text-decoration:none;">Fleet DB SIEM →</a>
+        <a href="/db-siem${meta.serverId ? '?server_id=' + encodeURIComponent(meta.serverId) : ''}" class="sp-db-purple-text" style="margin-left:auto; font-size:10.5px; text-decoration:none;">Fleet DB SIEM →</a>
     </div>`;
 
     if (list.length === 0) {
         const emptyHint = selectedUser
             ? `No Group C DB sessions matched user <code>${spEscapeHtmlDb(selectedUser)}</code>.`
             : `No Group C DB login/disconnection sessions recorded yet (requires <code>log_connections = on</code> &amp; <code>log_disconnections = on</code>). Strictly isolated from Linux OS User Audit.`;
-        box.innerHTML = `${rawList.length > 0 || selectedUser ? userFilterBar : ''}<div style="text-align:center; padding:16px; color:var(--text2, #94a3b8); font-size:11.5px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.08); border-radius:6px">
+        box.innerHTML = `${rawList.length > 0 || selectedUser ? userFilterBar : ''}<div class="sp-db-empty-box" style="padding:16px; font-size:11.5px">
             ${emptyHint}
         </div>`;
         return;
@@ -1963,14 +1958,14 @@ function spRenderDbSessions(containerId, countBadgeId, sessions, opts = {}) {
         const modeDesc = showAll
             ? `Showing all ${list.length} sessions (incl. ${churnRows.length} automated &lt;2m service/monitoring connections)`
             : `Focus view: showing ${primaryRows.length} DBA/interactive/active sessions (${churnRows.length} automated <b>${spEscapeHtmlDb(poolLabels)}</b> sessions collapsed)`;
-        filterBar = `<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:8px; padding:6px 10px; background:rgba(168,85,247,0.08); border:1px solid rgba(168,85,247,0.22); border-radius:6px; font-size:11px; color:var(--text2, #cbd5e1);">
+        filterBar = `<div class="sp-db-focus-bar" style="margin-bottom:8px; padding:6px 10px; font-size:11px;">
             <span>${modeDesc}</span>
-            <button type="button" onclick="spToggleDbSessionsPoolFilter('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', ${showAll ? 'false' : 'true'})" style="background:rgba(168,85,247,0.22); color:#e9d5ff; border:1px solid rgba(168,85,247,0.45); border-radius:4px; padding:3px 9px; font-size:10.5px; font-weight:700; cursor:pointer; font-family:inherit;">${spEscapeHtmlDb(toggleLabel)}</button>
+            <button type="button" onclick="spToggleDbSessionsPoolFilter('${spEscapeHtmlDb(containerId)}', '${spEscapeHtmlDb(countBadgeId || '')}', ${showAll ? 'false' : 'true'})" class="sp-db-focus-btn" style="padding:3px 9px">${spEscapeHtmlDb(toggleLabel)}</button>
         </div>`;
     }
 
     if (visibleList.length === 0) {
-        box.innerHTML = `${userFilterBar}${filterBar}<div style="text-align:center; padding:16px; color:var(--text2, #94a3b8); font-size:11.5px; background:rgba(255,255,255,0.02); border:1px dashed rgba(255,255,255,0.08); border-radius:6px">
+        box.innerHTML = `${userFilterBar}${filterBar}<div class="sp-db-empty-box" style="padding:16px; font-size:11.5px">
             Only automated service/monitoring connections (&lt;2m) detected in recent log window. Click <b>Show Automated</b> above to view all ${list.length} sessions, or use the DB User filter above.
         </div>`;
         return;
@@ -1978,26 +1973,25 @@ function spRenderDbSessions(containerId, countBadgeId, sessions, opts = {}) {
 
     const rowsHtml = visibleList.map((r) => {
         const st = String(r.status || 'active').toUpperCase();
-        const stBg = st === 'ACTIVE' ? 'rgba(16,185,129,0.16)' : 'rgba(148,163,184,0.16)';
-        const stFg = st === 'ACTIVE' ? '#34d399' : '#94a3b8';
+        const stCls = st === 'ACTIVE' ? 'sp-db-status-active' : 'sp-db-status-closed';
         const loginStr = r.login_time ? new Date(r.login_time).toLocaleString() : '--';
         const logoutStr = r.logout_time ? new Date(r.logout_time).toLocaleString() : (st === 'ACTIVE' ? 'Active' : '--');
         const durStr = r.duration_human || (r.duration_seconds !== null && r.duration_seconds !== undefined ? `${r.duration_seconds}s` : (st === 'ACTIVE' ? 'Active' : '--'));
-        return `<tr style="border-bottom:1px solid rgba(255,255,255,0.05);">
-            <td style="padding:6px 8px; font-family:monospace; color:#c084fc">${spEscapeHtmlDb((r.db_engine || 'pg').toUpperCase())}${r.port ? ':' + spEscapeHtmlDb(r.port) : ''}</td>
+        return `<tr style="border-bottom:1px solid var(--border);">
+            <td class="sp-db-purple-text" style="padding:6px 8px; font-family:monospace">${spEscapeHtmlDb((r.db_engine || 'pg').toUpperCase())}${r.port ? ':' + spEscapeHtmlDb(r.port) : ''}</td>
             <td style="padding:6px 8px; font-weight:600; color:var(--text)">${spEscapeHtmlDb(r.db_user || 'unknown')}</td>
             <td style="padding:6px 8px; color:var(--cyan); font-family:monospace">${spEscapeHtmlDb(r.db_name || '--')}</td>
             <td style="padding:6px 8px; font-family:monospace; color:var(--text2)">${spEscapeHtmlDb(r.client_ip || 'local')}</td>
             <td style="padding:6px 8px; font-size:10.5px; color:var(--text2)">${spEscapeHtmlDb(loginStr)}</td>
-            <td style="padding:6px 8px; font-size:10.5px; color:${st === 'ACTIVE' ? '#34d399' : 'var(--text2)'}">${spEscapeHtmlDb(logoutStr)}</td>
+            <td style="padding:6px 8px; font-size:10.5px; color:${st === 'ACTIVE' ? 'var(--green)' : 'var(--text2)'}">${spEscapeHtmlDb(logoutStr)}</td>
             <td style="padding:6px 8px; font-family:monospace; font-size:10.5px">${spEscapeHtmlDb(durStr)}</td>
-            <td style="padding:6px 8px"><span style="background:${stBg}; color:${stFg}; font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:4px">${st}</span></td>
+            <td style="padding:6px 8px"><span class="${stCls}" style="padding:1px 6px">${st}</span></td>
         </tr>`;
     }).join('');
 
-    box.innerHTML = `${userFilterBar}${filterBar}<div style="overflow-x:auto; border:1px solid rgba(255,255,255,0.07); border-radius:6px;">
+    box.innerHTML = `${userFilterBar}${filterBar}<div class="sp-db-table-wrap">
         <table style="width:100%; border-collapse:collapse; font-size:11.5px; text-align:left;">
-            <thead style="background:rgba(168,85,247,0.1); color:#d8b4fe; font-size:10px; text-transform:uppercase;">
+            <thead class="sp-db-table-head">
                 <tr>
                     <th style="padding:7px 8px">Engine</th>
                     <th style="padding:7px 8px">DB User</th>

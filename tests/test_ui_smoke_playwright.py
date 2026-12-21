@@ -712,6 +712,86 @@ class TestPlaywrightUISmoke(unittest.TestCase):
                 self.assertTrue(has_db_reports, "DB SIEM and DB Session report forms missing on /reports")
         self._assert_clean_page(ctx, page, errs, s500, "Phase-1 CSP header enforcement across pages")
 
+    def test_11_light_theme_contrast_and_modal_tabs_layout(self):
+        # Seed DB SIEM cluster + sessions so all Light-theme DB panels render and can be measured
+        db_file = os.path.join(self.temp_dir, "smoke.db")
+        conn = sqlite3.connect(db_file)
+        try:
+            insts = [{
+                "db_engine": "postgresql", "instance_id": "pg:6413", "version": "12",
+                "port": 6413, "pid": 521494, "user": "postgres",
+                "data_dir": "/data/pgsql/14/main", "active_log_file": "/data/pgsql/14/main/log/pg.log",
+                "log_statement": "none", "log_connections": "off", "log_disconnections": "off",
+                "log_collector": "on", "ssl": "off", "password_encryption": "default",
+                "audit_ready": False, "parser_status": "active",
+                "readiness_issues": ["log_connections is off"],
+                "hba_risks": ["hba_open_cidr", "hba_trust_auth"],
+                "hba_risk_details": [],
+            }]
+            conn.execute("UPDATE servers SET db_instances = ? WHERE id = 1;", (json.dumps(insts),))
+            for idx in range(4):
+                conn.execute(
+                    """INSERT INTO db_audit_sessions
+                       (server_id, instance_id, db_engine, port, db_user, db_name, client_ip, pid, status, duration_seconds, login_time, logout_time)
+                       VALUES (1, 'pg:6413', 'postgresql', 6413, 'mdm_deployment', 'prod', '10.0.0.27', ?, 'closed', 61, datetime('now', '-5 minutes'), datetime('now', '-4 minutes'));""",
+                    (9200 + idx,),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        page.goto(f"{self.base_url}/servers", wait_until="domcontentloaded", timeout=10000)
+        page.evaluate("localStorage.setItem('bsmart-theme', 'light'); localStorage.setItem('sp_theme', 'light'); document.documentElement.setAttribute('data-theme', 'light');")
+        page.wait_for_function("() => typeof openImage3Modal === 'function' && document.body.innerText.includes('smoke-srv-01')", timeout=10000)
+        page.evaluate("openImage3Modal(1, { initialTab: 'databases' })")
+        page.wait_for_function("() => document.getElementById('i3t-databases-list')?.innerText.includes('PORT 6413')", timeout=10000)
+
+        modal_metrics = page.evaluate("""() => {
+            const tabs = document.querySelector('#i3-modal .i3-nav-tabs');
+            const hba = document.querySelector('.sp-db-hba-pill');
+            const warn = document.querySelector('#i3t-databases-list .sp-db-audit-warn-box');
+            const alBtn = document.querySelector('#i3t-databases-list .sp-db-alerts-btn');
+            return {
+                tabsSw: tabs ? tabs.scrollWidth : 9999,
+                tabsCw: tabs ? tabs.clientWidth : 0,
+                hbaBg: hba ? getComputedStyle(hba).backgroundColor : '',
+                hbaColor: hba ? getComputedStyle(hba).color : '',
+                warnColor: warn ? getComputedStyle(warn).color : '',
+                alBtnColor: alBtn ? getComputedStyle(alBtn).color : '',
+            };
+        }""")
+        self.assertLessEqual(modal_metrics["tabsSw"], modal_metrics["tabsCw"] + 2, f"Modal tabs overflowed: {modal_metrics}")
+        self.assertEqual(modal_metrics["hbaColor"], "rgb(153, 27, 27)")
+        self.assertEqual(modal_metrics["warnColor"], "rgb(120, 53, 15)")
+        self.assertEqual(modal_metrics["alBtnColor"], "rgb(107, 33, 168)")
+
+        page.goto(f"{self.base_url}/db-siem", wait_until="domcontentloaded", timeout=10000)
+        page.evaluate("localStorage.setItem('bsmart-theme', 'light'); localStorage.setItem('sp_theme', 'light'); document.documentElement.setAttribute('data-theme', 'light');")
+        page.wait_for_function("() => !!document.querySelector('#dbs-sess-insights .dbs-chip')", timeout=10000)
+
+        dbs_metrics = page.evaluate("""() => {
+            const ins = document.getElementById('dbs-sess-insights');
+            const chip = document.querySelector('#dbs-top-users-row .dbs-chip:not(.active)');
+            const focusBtn = document.getElementById('dbs-sess-focus-btn');
+            const sqlBtn = document.querySelector('#dbs-unconfigured-banner .sp-db-sql-btn');
+            const actCnt = document.querySelector('.tab-btn.active .tab-count');
+            return {
+                insBg: ins ? getComputedStyle(ins).backgroundColor : '',
+                chipColor: chip ? getComputedStyle(chip).color : '',
+                focusBtnColor: focusBtn ? getComputedStyle(focusBtn).color : '',
+                focusBtnBg: focusBtn ? getComputedStyle(focusBtn).backgroundColor : '',
+                sqlBtnColor: sqlBtn ? getComputedStyle(sqlBtn).color : '',
+                actCntColor: actCnt ? getComputedStyle(actCnt).color : '',
+            };
+        }""")
+        self.assertNotEqual(dbs_metrics["insBg"], "rgba(15, 23, 42, 0.45)")
+        self.assertEqual(dbs_metrics["chipColor"], "rgb(76, 29, 149)")
+        self.assertEqual(dbs_metrics["focusBtnColor"], "rgb(255, 255, 255)")
+        self.assertEqual(dbs_metrics["sqlBtnColor"], "rgb(120, 53, 15)")
+        self.assertEqual(dbs_metrics["actCntColor"], "rgb(255, 255, 255)")
+        self._assert_clean_page(ctx, page, errs, s500, "Light theme contrast and modal tab layout")
+
 
 if __name__ == "__main__":
     unittest.main()

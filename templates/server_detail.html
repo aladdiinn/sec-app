@@ -276,9 +276,9 @@
         <div class="card-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px">
             <h3 class="card-title">&#128452; Universal Read-Only DB SIEM Inventory <span class="badge badge-info" id="detail-db-count" style="font-size:10px; margin-left:6px">0</span></h3>
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap">
-                <div style="display:inline-flex; gap:6px; background:rgba(0,0,0,0.28); padding:3px; border-radius:6px; border:1px solid rgba(255,255,255,0.08)">
-                    <button type="button" id="detail-db-tab-inventory" onclick="spSwitchDbSubView('detail', 'inventory')" style="background:rgba(0,229,255,0.16); color:var(--cyan); border:1px solid rgba(0,229,255,0.45); font-size:11px; font-weight:700; padding:4px 10px; border-radius:4px; cursor:pointer">🗄️ DB Inventory &amp; Sessions</button>
-                    <button type="button" id="detail-db-tab-alerts" onclick="spSwitchDbSubView('detail', 'alerts')" style="background:transparent; color:var(--text2); border:1px solid rgba(255,255,255,0.12); font-size:11px; font-weight:700; padding:4px 10px; border-radius:4px; cursor:pointer">🚨 DB Alerts <span class="badge" id="detail-db-alerts-tab-badge" style="background:rgba(168,85,247,0.24); color:#e9d5ff; font-size:10px; padding:1px 6px; margin-left:4px; border-radius:10px">0</span></button>
+                <div class="sp-db-subtabs">
+                    <button type="button" id="detail-db-tab-inventory" class="sp-db-subtab is-active" onclick="spSwitchDbSubView('detail', 'inventory')">🗄️ DB Inventory &amp; Sessions</button>
+                    <button type="button" id="detail-db-tab-alerts" class="sp-db-subtab" onclick="spSwitchDbSubView('detail', 'alerts')">🚨 DB Alerts <span class="sp-db-subtab-badge" id="detail-db-alerts-tab-badge">0</span></button>
                 </div>
                 <button type="button" class="btn btn-glass" style="font-size:10.5px; padding:4px 10px" onclick="loadDbInstances()">Refresh DB Inventory</button>
             </div>
@@ -290,7 +290,7 @@
                 </div>
                 <div style="margin-top:16px; border-top:1px solid var(--border); padding-top:12px">
                     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px">
-                        <h4 style="margin:0; font-size:12.5px; color:#c084fc">Database Connection &amp; Session Audit (Group C) <span class="badge badge-info" id="detail-db-sessions-count" style="font-size:10px; margin-left:6px">0</span></h4>
+                        <h4 class="sp-db-section-title" style="margin:0; font-size:12.5px">Database Connection &amp; Session Audit (Group C) <span class="badge badge-info" id="detail-db-sessions-count" style="font-size:10px; margin-left:6px">0</span></h4>
                         <span class="text-meta" style="font-size:10.5px">Isolated from Linux OS User Audit</span>
                     </div>
                     <div id="detail-db-sessions-list">

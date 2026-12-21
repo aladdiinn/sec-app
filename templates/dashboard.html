@@ -875,9 +875,9 @@
                         <div style="font-size:11.5px; color:var(--text-sub)">Zero DB credentials, zero SQL queries — read-only config, HBA risk &amp; active log tailing posture</div>
                     </div>
                     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap">
-                        <div style="display:inline-flex; gap:6px; background:rgba(0,0,0,0.28); padding:3px; border-radius:6px; border:1px solid rgba(255,255,255,0.08)">
-                            <button type="button" id="modal-db-tab-inventory" onclick="spSwitchDbSubView('modal', 'inventory')" style="background:rgba(0,229,255,0.16); color:var(--cyan); border:1px solid rgba(0,229,255,0.45); font-size:11px; font-weight:700; padding:4px 10px; border-radius:4px; cursor:pointer">🗄️ DB Inventory &amp; Sessions</button>
-                            <button type="button" id="modal-db-tab-alerts" onclick="spSwitchDbSubView('modal', 'alerts')" style="background:transparent; color:var(--text-sub); border:1px solid rgba(255,255,255,0.12); font-size:11px; font-weight:700; padding:4px 10px; border-radius:4px; cursor:pointer">🚨 DB Alerts <span class="badge" id="modal-db-alerts-tab-badge" style="background:rgba(168,85,247,0.24); color:#e9d5ff; font-size:10px; padding:1px 6px; margin-left:4px; border-radius:10px">0</span></button>
+                        <div class="sp-db-subtabs">
+                            <button type="button" id="modal-db-tab-inventory" class="sp-db-subtab is-active" onclick="spSwitchDbSubView('modal', 'inventory')">🗄️ DB Inventory &amp; Sessions</button>
+                            <button type="button" id="modal-db-tab-alerts" class="sp-db-subtab" onclick="spSwitchDbSubView('modal', 'alerts')">🚨 DB Alerts <span class="sp-db-subtab-badge" id="modal-db-alerts-tab-badge">0</span></button>
                         </div>
                         <button class="btn btn-glass" style="font-size:10.5px; padding:4px 10px" onclick="spRefreshDbInstances(activeModalServerId)">🔄 Refresh DB Inventory</button>
                     </div>
@@ -886,9 +886,9 @@
                     <div id="i3t-databases-list">
                         <div style="text-align:center; padding:20px; color:var(--text-sub); font-size:12px">Loading DB SIEM inventory...</div>
                     </div>
-                    <div style="margin-top:18px; border-top:1px solid rgba(255,255,255,0.08); padding-top:14px">
+                    <div style="margin-top:18px; border-top:1px solid var(--border); padding-top:14px">
                         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px">
-                            <div style="font-size:13px; font-weight:700; color:#d8b4fe">🔐 Database Connection &amp; Session Audit (Group C) <span class="badge badge-info" id="i3-db-sessions-count" style="font-size:10px; margin-left:6px">0</span></div>
+                            <div class="sp-db-section-title">🔐 Database Connection &amp; Session Audit (Group C) <span class="badge badge-info" id="i3-db-sessions-count" style="font-size:10px; margin-left:6px">0</span></div>
                             <span style="font-size:10.5px; color:var(--text-sub)">Isolated from Linux OS User Audit</span>
                         </div>
                         <div id="i3t-db-sessions-list">
@@ -2231,7 +2231,7 @@ function renderModalLogs() {
                             <div>
                                 <span style="background:var(--red); color:#fff; font-size:9px; padding:2px 6px; border-radius:3px; font-weight:700">CRITICAL</span>
                                 <strong style="color:var(--text); margin-left:8px">${escapeHtml(a.title || a.alert_type)}</strong>
-                                <div style="color:#cbd5e1; font-size:11px; margin-top:4px">${escapeHtml(a.message || '')}</div>
+                                <div style="color:var(--text2); font-size:11px; margin-top:4px">${escapeHtml(a.message || '')}</div>
                             </div>
                             <span style="color:var(--text2); font-size:9px; white-space:nowrap"></span>
                         </div>
@@ -3627,7 +3627,7 @@ function renderModalIncidentDetails(inc, ev, targetName, fullDate) {
                     <div class="inc-attr-bar">
                         ${ev.port ? `<span><b>Port:</b> <code class="inc-code-blue">${escapeHtml(String(ev.port))}</code></span>` : ''}
                         ${ev.db_user ? `<span><b>DB User:</b> <code class="inc-code-blue">${escapeHtml(ev.db_user)}</code></span>` : ''}
-                        ${ev.db_name ? `<span><b>Database:</b> <code style="color:#6ee7b7">${escapeHtml(ev.db_name)}</code></span>` : ''}
+                        ${ev.db_name ? `<span><b>Database:</b> <code class="inc-code-green">${escapeHtml(ev.db_name)}</code></span>` : ''}
                     </div>
                 ` : ''}
                 <div style="color:var(--text); margin-bottom:4px">

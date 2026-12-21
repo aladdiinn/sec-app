@@ -29,28 +29,33 @@
 .dbs-kpi-lbl { font-size:10px; font-weight:700; color:var(--text2); text-transform:uppercase; letter-spacing:0.5px; }
 .dbs-kpi-sub { font-size:10.5px; color:var(--text3); margin-top:4px; }
 
-.tab-btn { padding:10px 16px; font-size:12px; font-weight:600; cursor:pointer; border:none; background:transparent; color:var(--text2); border-bottom:2px solid transparent; transition:all 0.2s; display:inline-flex; align-items:center; gap:7px; }
-.tab-btn.active { color:var(--cyan); border-bottom-color:var(--cyan); }
-.tab-count { background:rgba(255,255,255,0.08); color:var(--text2); font-size:10px; padding:1px 6px; border-radius:10px; font-family:monospace; }
-.tab-btn.active .tab-count { background:rgba(0,212,255,0.18); color:var(--cyan); }
+.tab-btn { padding:8px 14px; margin:6px 0; font-size:12px; font-weight:600; cursor:pointer; border:none; background:transparent; color:var(--text2); border-bottom:2px solid transparent; transition:all 0.2s; display:inline-flex; align-items:center; gap:7px; }
+.tab-btn.active { color:#FFFFFF !important; }
+.tab-count { background:var(--card-2); color:var(--text2); border:1px solid var(--border); font-size:10px; padding:1px 6px; border-radius:10px; font-family:monospace; }
+.tab-btn.active .tab-count { background:rgba(255,255,255,0.22) !important; color:#FFFFFF !important; border-color:rgba(255,255,255,0.45) !important; font-weight:700; }
 
 .filter-pill { padding:4px 10px; font-size:11px; font-weight:600; border-radius:20px; cursor:pointer; border:1px solid var(--border); background:var(--bg3); color:var(--text2); transition:all 0.15s; user-select:none; }
-.filter-pill:hover, .filter-pill.active { background:rgba(0,212,255,0.15); border-color:var(--cyan); color:var(--cyan); }
+.filter-pill:hover, .filter-pill.active { background:var(--cyan2); border-color:var(--cyan); color:var(--cyan); }
 
 .dbs-input { background:var(--bg3); border:1px solid var(--border); border-radius:6px; padding:7px 10px; font-size:12px; color:var(--text); box-sizing:border-box; outline:none; }
 .dbs-input:focus { border-color:var(--cyan); }
-.dbs-suggest-box { display:none; position:absolute; top:calc(100% + 4px); left:0; right:0; background:#0f172a; border:1px solid rgba(168,85,247,0.45); border-radius:6px; max-height:240px; overflow-y:auto; z-index:999; box-shadow:0 12px 28px rgba(0,0,0,0.8); }
-.dbs-suggest-item { padding:7px 10px; font-size:11.5px; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:8px; border-bottom:1px solid rgba(255,255,255,0.05); }
+.dbs-suggest-box { display:none; position:absolute; top:calc(100% + 4px); left:0; right:0; background:var(--card); border:1px solid var(--border2); border-radius:6px; max-height:240px; overflow-y:auto; z-index:999; box-shadow:0 12px 28px rgba(0,0,0,0.45); color:var(--navy); }
+[data-theme="light"] .dbs-suggest-box { background:#FFFFFF; box-shadow:0 10px 26px rgba(15,23,42,0.16); }
+.dbs-suggest-item { padding:7px 10px; font-size:11.5px; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:8px; border-bottom:1px solid var(--border); color:var(--navy); }
 .dbs-suggest-item:hover { background:rgba(168,85,247,0.16); }
+[data-theme="light"] .dbs-suggest-item:hover { background:#EFF6FF; }
 
 .dbs-table { width:100%; border-collapse:collapse; font-size:12px; }
 .dbs-table th { background:var(--bg3); padding:10px 12px; text-align:left; font-size:10.5px; font-weight:700; color:var(--text2); text-transform:uppercase; letter-spacing:0.5px; border-bottom:1px solid var(--border); white-space:nowrap; }
 .dbs-table td { padding:9px 12px; border-bottom:1px solid var(--border); vertical-align:middle; }
-.dbs-table tr:hover { background:rgba(255,255,255,0.025); }
+.dbs-table tr:hover { background:var(--bg3); }
 
-.dbs-chip { display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:14px; font-size:11px; background:rgba(168,85,247,0.1); border:1px solid rgba(168,85,247,0.28); color:#e2e8f0; cursor:pointer; font-family:monospace; }
+.dbs-chip { display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:14px; font-size:11px; background:rgba(168,85,247,0.1); border:1px solid rgba(168,85,247,0.28); color:var(--navy); cursor:pointer; font-family:monospace; }
 .dbs-chip:hover { border-color:#c084fc; background:rgba(168,85,247,0.22); }
-.dbs-chip.active { border-color:var(--cyan); background:rgba(0,212,255,0.16); color:var(--cyan); }
+.dbs-chip.active { border-color:var(--cyan); background:var(--cyan2); color:var(--cyan); font-weight:700; }
+[data-theme="light"] .dbs-chip { background:#FFFFFF; border-color:#C084FC; color:#4C1D95; font-weight:600; }
+[data-theme="light"] .dbs-chip:hover { background:#F3E8FF; border-color:#7E22CE; }
+[data-theme="light"] .dbs-chip.active { background:#DBEAFE; border-color:#0B4CE0; color:#0B4CE0; font-weight:700; }
 </style>
 {% endblock %}
 
@@ -69,12 +74,12 @@
             <div class="dbs-kpi-sub">Missing login/DDL flags</div>
         </div>
         <div class="dbs-kpi-card clickable" onclick="dbsSwitchTab('inventory'); dbsSetPostureFilter('hba_risk');">
-            <div class="dbs-kpi-val" id="dbs-kpi-hba" style="color:#f87171">--</div>
+            <div class="dbs-kpi-val sp-db-crit-text" id="dbs-kpi-hba">--</div>
             <div class="dbs-kpi-lbl">pg_hba / Trust Risks</div>
             <div class="dbs-kpi-sub">Click to inspect offending rules</div>
         </div>
         <div class="dbs-kpi-card clickable" onclick="dbsSwitchTab('alerts')">
-            <div class="dbs-kpi-val" id="dbs-kpi-alerts" style="color:#c084fc">--</div>
+            <div class="dbs-kpi-val sp-db-purple-text" id="dbs-kpi-alerts">--</div>
             <div class="dbs-kpi-lbl">Open DB Alerts</div>
             <div class="dbs-kpi-sub" id="dbs-kpi-alerts-sub">-- critical · -- high</div>
         </div>
@@ -212,30 +217,30 @@
 
                 <div style="display:flex; gap:6px;">
                     <button type="button" class="btn btn-primary" onclick="dbsApplySessionFilters()" style="padding:7px 14px; font-size:11.5px;">Apply</button>
-                    <button type="button" id="dbs-sess-clear-btn" class="btn btn-glass" onclick="dbsClearSessionFilters()" title="Reset user, IP, port, status, and keyword filters" style="padding:7px 12px; font-size:11.5px; color:#fca5a5; border-color:rgba(248,113,113,0.35);">Clear</button>
+                    <button type="button" id="dbs-sess-clear-btn" class="sp-db-clear-btn" onclick="dbsClearSessionFilters()" title="Reset user, IP, port, status, and keyword filters" style="padding:7px 12px; font-size:11.5px;">Clear</button>
                     <button type="button" class="btn btn-glass" onclick="dbsExportSessionsCsv()" style="padding:7px 12px; font-size:11.5px; color:var(--cyan); border-color:rgba(6,182,212,0.4);">Export CSV</button>
                 </div>
             </div>
 
             <!-- Active Session Filters Pill Bar -->
-            <div id="dbs-sess-active-filters" style="display:none; margin-bottom:10px; padding:6px 10px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.28); border-radius:6px; font-size:11px; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
-                <span id="dbs-sess-active-summary" style="color:#bae6fd;"></span>
-                <button type="button" onclick="dbsClearSessionFilters()" style="background:rgba(248,113,113,0.16); color:#fca5a5; border:1px solid rgba(248,113,113,0.4); border-radius:4px; padding:2px 9px; font-size:10.5px; font-weight:700; cursor:pointer;">&times; Clear Filters</button>
+            <div id="dbs-sess-active-filters" class="sp-db-active-bar" style="display:none;">
+                <span id="dbs-sess-active-summary"></span>
+                <button type="button" onclick="dbsClearSessionFilters()" class="sp-db-clear-btn" style="padding:2px 9px;">&times; Clear Filters</button>
             </div>
 
             <!-- Interactive Top Observed Users & IPs Chips -->
-            <div id="dbs-sess-insights" style="display:none; margin-bottom:10px; padding:8px 12px; background:rgba(15,23,42,0.45); border:1px solid rgba(255,255,255,0.06); border-radius:6px; font-size:11px;">
+            <div id="dbs-sess-insights" class="sp-db-insights-box" style="display:none;">
                 <div id="dbs-top-users-row" style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;"></div>
                 <div id="dbs-top-ips-row" style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:6px;"></div>
             </div>
 
             <!-- Unconfigured Ports Warning Banner -->
-            <div id="dbs-unconfigured-banner" style="display:none; margin-bottom:10px; padding:10px 12px; background:rgba(245,158,11,0.09); border:1px solid rgba(245,158,11,0.35); border-radius:6px; font-size:11.5px; color:#fcd34d;"></div>
+            <div id="dbs-unconfigured-banner" class="sp-db-audit-warn-box" style="display:none; margin-bottom:10px;"></div>
 
             <!-- Focus Mode Toggle Banner -->
-            <div id="dbs-sess-focus-bar" style="display:none; margin-bottom:10px; padding:8px 12px; background:rgba(168,85,247,0.09); border:1px solid rgba(168,85,247,0.28); border-radius:6px; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:11.5px;">
-                <span id="dbs-sess-focus-desc" style="color:var(--text2);"></span>
-                <button type="button" id="dbs-sess-focus-btn" onclick="dbsToggleAutomatedSessions()" style="background:rgba(168,85,247,0.24); color:#e9d5ff; border:1px solid rgba(168,85,247,0.48); border-radius:4px; padding:4px 10px; font-size:11px; font-weight:700; cursor:pointer;"></button>
+            <div id="dbs-sess-focus-bar" class="sp-db-focus-bar" style="display:none;">
+                <span id="dbs-sess-focus-desc"></span>
+                <button type="button" id="dbs-sess-focus-btn" onclick="dbsToggleAutomatedSessions()" class="sp-db-focus-btn"></button>
             </div>
 
             <!-- Sessions Table -->
@@ -342,14 +347,14 @@
             </div>
 
             <!-- Bulk Actions Bar -->
-            <div id="dbs-al-bulk" style="display:none; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; padding:8px 12px; background:rgba(15,23,42,0.5); border:1px solid var(--border); border-radius:6px; font-size:11.5px;">
+            <div id="dbs-al-bulk" style="display:none; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; padding:8px 12px; background:var(--card-2); border:1px solid var(--border); border-radius:6px; font-size:11.5px;">
                 <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; color:var(--text2);">
                     <input type="checkbox" id="dbs-al-select-all" onclick="dbsToggleSelectAllAlerts(this.checked)" style="accent-color:var(--cyan);"> Select All
                 </label>
                 <span id="dbs-al-sel-count" style="font-family:monospace; color:var(--cyan); font-weight:700;">0 selected</span>
                 <button type="button" class="btn btn-glass dbs-bulk-btn" onclick="dbsBulkAlertAction('close')" style="padding:3px 9px; font-size:11px; color:var(--green);" disabled>✓ Close</button>
                 <button type="button" class="btn btn-glass dbs-bulk-btn" onclick="dbsBulkAlertAction('false_positive')" style="padding:3px 9px; font-size:11px;" disabled>False Positive</button>
-                <button type="button" class="btn btn-glass dbs-bulk-btn" onclick="dbsBulkAlertAction('true_positive')" style="padding:3px 9px; font-size:11px; color:#f87171;" disabled>True Positive</button>
+                <button type="button" class="btn btn-glass dbs-bulk-btn" onclick="dbsBulkAlertAction('true_positive')" style="padding:3px 9px; font-size:11px; color:var(--red);" disabled>True Positive</button>
                 <button type="button" class="btn btn-glass dbs-bulk-btn" onclick="dbsBulkAlertAction('reopen')" style="padding:3px 9px; font-size:11px; color:var(--cyan);" disabled>Reopen</button>
                 <span id="dbs-al-summary" style="margin-left:auto; color:var(--text3); font-size:11px;"></span>
             </div>
@@ -458,10 +463,10 @@
             const lbl = `${s.hostname} (${s.ip || 'no IP'})`;
             return `<div class="dbs-suggest-item" onclick="dbsSelectServer('${s.id}', '${escJs(lbl)}')">
                 <div>
-                    <div style="font-weight:700; color:#e2e8f0;">${esc(s.hostname)} <span style="font-weight:400; color:var(--text3); font-family:monospace; font-size:10.5px;">${esc(s.ip || '')}</span></div>
+                    <div style="font-weight:700; color:var(--navy);">${esc(s.hostname)} <span style="font-weight:400; color:var(--text3); font-family:monospace; font-size:10.5px;">${esc(s.ip || '')}</span></div>
                     <div style="font-size:10px; color:var(--text3);">${esc(s.project_name || 'Unassigned')}${ports ? ' · Ports ' + esc(ports) : ''}</div>
                 </div>
-                <span style="font-size:10px; color:#c084fc; font-family:monospace;">${s.db_count || 0} DB</span>
+                <span class="sp-db-purple-text" style="font-size:10px; font-family:monospace;">${s.db_count || 0} DB</span>
             </div>`;
         }).join('');
         dd.innerHTML = html;
@@ -496,9 +501,9 @@
             <span style="font-size:10px; color:var(--text3);">${(state.distinctUsers || []).length} distinct</span>
         </div>`;
         html += users.map(u => `<div class="dbs-suggest-item" onclick="dbsSelectUser('${escJs(u.db_user)}')">
-            <span style="font-family:monospace; font-weight:600; color:#e2e8f0;">${esc(u.db_user)}</span>
+            <span class="sp-db-user-text">${esc(u.db_user)}</span>
             <span style="display:inline-flex; gap:6px; align-items:center; font-size:10.5px; color:var(--text3);">
-                ${u.is_automated ? '<span style="color:#c084fc; border:1px solid rgba(192,132,252,0.4); border-radius:3px; padding:0 4px; font-size:9px;">auto</span>' : ''}
+                ${u.is_automated ? '<span class="sp-db-auto-badge">auto</span>' : ''}
                 <span>${u.session_count}</span>
             </span>
         </div>`).join('');
@@ -525,7 +530,7 @@
         if (ips.length === 0) { dd.style.display = 'none'; return; }
         let html = `<div class="dbs-suggest-item" onclick="dbsSelectIp('')" style="color:var(--cyan); font-weight:700;"><span>All Client IPs</span></div>`;
         html += ips.map(i => `<div class="dbs-suggest-item" onclick="dbsSelectIp('${escJs(i.client_ip)}')">
-            <span style="font-family:monospace; color:#e2e8f0;">${esc(i.client_ip)}</span>
+            <span class="sp-db-user-text">${esc(i.client_ip)}</span>
             <span style="font-size:10.5px; color:var(--text3);">${i.session_count}</span>
         </div>`).join('');
         dd.innerHTML = html;
@@ -657,7 +662,7 @@
         const container = document.getElementById('dbs-inventory-list');
         if (!container) return;
         if (!instances || instances.length === 0) {
-            container.innerHTML = `<div style="text-align:center; padding:30px; color:var(--text3); border:1px dashed rgba(255,255,255,0.1); border-radius:6px;">
+            container.innerHTML = `<div class="sp-db-empty-box" style="padding:30px;">
                 No running database clusters matched the selected scope &amp; posture filters.
             </div>`;
             return;
@@ -667,39 +672,39 @@
             const cardDomId = `dbs-fleet-inst-${inst.server_id}-${inst.port || idx}`;
             window._spDbInstancesRegistry[cardDomId] = inst;
             const ready = !inst.needs_audit_config;
-            const stColor = ready ? 'var(--green)' : '#f59e0b';
-            const stBg = ready ? 'rgba(16,185,129,0.15)' : 'rgba(245,158,11,0.15)';
+            const stColor = ready ? 'var(--green)' : 'var(--amber)';
+            const stClass = ready ? 'is-ready' : 'is-warn';
             const risks = Array.isArray(inst.hba_risks) ? inst.hba_risks : [];
             const issues = Array.isArray(inst.readiness_issues) ? inst.readiness_issues : [];
             const risksHtml = risks.length > 0 ? `<div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
-                <span style="font-size:10.5px; color:#f87171; font-weight:700;">pg_hba Posture Risks:</span>
-                ${risks.map(r => `<button type="button" onclick="spToggleHbaRiskPanel(this, '${escJs(cardDomId)}', '${escJs(r)}')" style="background:rgba(239,68,68,0.18); color:#fca5a5; border:1px solid rgba(239,68,68,0.45); font-size:10px; padding:2px 7px; border-radius:4px; font-family:monospace; cursor:pointer;">${esc(r)} ▾</button>`).join('')}
+                <span class="sp-db-hba-label">pg_hba Posture Risks:</span>
+                ${risks.map(r => `<button type="button" onclick="spToggleHbaRiskPanel(this, '${escJs(cardDomId)}', '${escJs(r)}')" class="sp-db-hba-pill">${esc(r)} ▾</button>`).join('')}
                 <span style="font-size:10px; color:var(--text3);">(click risk for line details)</span>
             </div>
-            <div id="${cardDomId}-hba-drawer" data-open-risk="" style="display:none; margin-top:8px; background:rgba(239,68,68,0.08); border:1px solid rgba(239,68,68,0.35); border-radius:5px; padding:9px 11px;"></div>` : '';
+            <div id="${cardDomId}-hba-drawer" data-open-risk="" class="sp-db-hba-drawer" style="display:none;"></div>` : '';
 
-            const sqlBox = inst.recommended_sql ? `<div style="margin-top:8px; background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.3); border-radius:5px; padding:8px 10px; font-size:11px; color:#fcd34d;">
+            const sqlBox = inst.recommended_sql ? `<div class="sp-db-audit-warn-box" style="margin-top:8px;">
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
                     <span><b>Missing Audit Settings:</b> ${issues.map(x => esc(x)).join(' · ') || 'Audit logging incomplete'}</span>
-                    <button type="button" onclick="dbsCopyText('${escJs(inst.recommended_sql)}', 'DBA SQL')" style="background:rgba(245,158,11,0.2); color:#fde68a; border:1px solid rgba(245,158,11,0.45); border-radius:4px; padding:2px 8px; font-size:10px; font-weight:700; cursor:pointer;">Copy SQL</button>
+                    <button type="button" onclick="dbsCopyText('${escJs(inst.recommended_sql)}', 'DBA SQL')" class="sp-db-sql-btn">Copy SQL</button>
                 </div>
-                <div style="margin-top:5px; font-family:monospace; font-size:10.5px; color:#e2e8f0; background:rgba(0,0,0,0.35); padding:5px 8px; border-radius:4px; overflow-x:auto;">${esc(inst.recommended_sql)}</div>
+                <div class="sp-db-sql-code">${esc(inst.recommended_sql)}</div>
             </div>` : '';
 
-            return `<div style="background:rgba(255,255,255,0.025); border:1px solid var(--border); border-left:3px solid ${stColor}; border-radius:6px; padding:12px 14px; margin-bottom:10px;">
+            return `<div class="sp-db-card" style="border-left:3px solid ${stColor};">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
                     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                        <span style="font-weight:700; color:#e2e8f0; font-size:13px;">${esc(inst.hostname)}</span>
+                        <span style="font-weight:700; color:var(--navy); font-size:13px;">${esc(inst.hostname)}</span>
                         <span style="font-family:monospace; font-size:11px; color:var(--text3);">${esc(inst.server_ip || '')}</span>
-                        <span style="font-size:10px; background:rgba(56,189,248,0.12); color:var(--cyan); padding:1px 6px; border-radius:4px;">${esc(inst.project_name || 'Unassigned')}</span>
-                        <span style="font-family:monospace; font-size:10.5px; color:#c084fc; background:rgba(168,85,247,0.14); padding:2px 6px; border-radius:4px; font-weight:700;">${esc((inst.db_engine || 'postgresql').toUpperCase())} ${esc(inst.version || '')}</span>
+                        <span class="badge badge-info" style="font-size:10px; padding:1px 6px;">${esc(inst.project_name || 'Unassigned')}</span>
+                        <span class="sp-db-eng-pill">${esc((inst.db_engine || 'postgresql').toUpperCase())} ${esc(inst.version || '')}</span>
                         <strong style="font-family:monospace; color:var(--text);">PORT ${esc(inst.port || '--')}</strong>
                         <span style="font-size:10.5px; color:var(--text3);">(PID ${esc(inst.pid || '?')} · ${esc(inst.sessions_24h || 0)} sess/24h)</span>
                     </div>
                     <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
                         <button type="button" onclick="dbsJumpToSessions(${inst.server_id}, '${escJs(inst.hostname)}', '${inst.port || ''}')" class="btn btn-glass" style="padding:3px 9px; font-size:10.5px;">Sessions →</button>
-                        <button type="button" onclick="dbsJumpToAlerts(${inst.server_id}, '${escJs(inst.hostname)}', '${inst.port || ''}')" class="btn btn-glass" style="padding:3px 9px; font-size:10.5px; color:#d8b4fe; border-color:rgba(168,85,247,0.45);">🚨 Alerts (${inst.open_alerts || 0})</button>
-                        <span style="background:${stBg}; color:${stColor}; border:1px solid ${stColor}55; font-size:10px; font-weight:700; padding:2px 8px; border-radius:4px;">${ready ? 'AUDIT READY' : 'NEEDS AUDIT CONFIG'}</span>
+                        <button type="button" onclick="dbsJumpToAlerts(${inst.server_id}, '${escJs(inst.hostname)}', '${inst.port || ''}')" class="sp-db-alerts-btn" style="padding:3px 9px; font-size:10.5px;">🚨 Alerts (${inst.open_alerts || 0})</button>
+                        <span class="sp-db-status-badge ${stClass}">${ready ? 'AUDIT READY' : 'NEEDS AUDIT CONFIG'}</span>
                     </div>
                 </div>
                 <div style="margin-top:6px; font-family:monospace; font-size:11px; color:var(--text2); display:flex; flex-wrap:wrap; gap:14px;">
@@ -708,8 +713,8 @@
                 </div>
                 <div style="display:flex; flex-wrap:wrap; gap:12px; font-size:11px; color:var(--text2); margin-top:5px;">
                     <span>log_statement: <b style="color:var(--text);">${esc(inst.log_statement || 'none')}</b></span>
-                    <span>log_connections: <b style="color:${inst.log_connections === 'on' ? 'var(--green)' : '#f59e0b'};">${esc(inst.log_connections || 'off')}</b></span>
-                    <span>log_disconnections: <b style="color:${inst.log_disconnections === 'on' ? 'var(--green)' : '#f59e0b'};">${esc(inst.log_disconnections || 'off')}</b></span>
+                    <span>log_connections: <b style="color:${inst.log_connections === 'on' ? 'var(--green)' : 'var(--amber)'};">${esc(inst.log_connections || 'off')}</b></span>
+                    <span>log_disconnections: <b style="color:${inst.log_disconnections === 'on' ? 'var(--green)' : 'var(--amber)'};">${esc(inst.log_disconnections || 'off')}</b></span>
                     <span>collector: <b>${esc(inst.log_collector || 'off')}</b></span>
                     <span>ssl: <b>${esc(inst.ssl || 'off')}</b></span>
                     <span>auth: <b>${esc(inst.password_encryption || 'default')}</b></span>
@@ -837,7 +842,7 @@
                     uncfgEl.style.display = 'block';
                     uncfgEl.innerHTML = `<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
                         <span>⚠ <b>${uncfg.length} running DB cluster(s) lack full Group C audit logging</b> (<code>${esc(portsStr)}</code> — <code>log_connections=${esc(sample.log_connections)}</code>, <code>log_disconnections=${esc(sample.log_disconnections)}</code>). Sessions on those ports won't appear until DBAs enable them.</span>
-                        ${sample.recommended_sql ? `<button type="button" onclick="dbsCopyText('${escJs(sample.recommended_sql)}', 'DBA SQL')" style="background:rgba(245,158,11,0.2); color:#fde68a; border:1px solid rgba(245,158,11,0.45); border-radius:4px; padding:3px 9px; font-size:10.5px; font-weight:700; cursor:pointer;">Copy DBA SQL</button>` : ''}
+                        ${sample.recommended_sql ? `<button type="button" onclick="dbsCopyText('${escJs(sample.recommended_sql)}', 'DBA SQL')" class="sp-db-sql-btn">Copy DBA SQL</button>` : ''}
                     </div>`;
                 } else {
                     uncfgEl.style.display = 'none';
@@ -871,25 +876,24 @@
             }
             tbody.innerHTML = sessions.map(s => {
                 const st = String(s.status || 'active').toUpperCase();
-                const stBg = st === 'ACTIVE' ? 'rgba(16,185,129,0.16)' : 'rgba(148,163,184,0.16)';
-                const stFg = st === 'ACTIVE' ? '#34d399' : '#94a3b8';
+                const stCls = st === 'ACTIVE' ? 'sp-db-status-active' : 'sp-db-status-closed';
                 const loginStr = s.login_time ? new Date(s.login_time).toLocaleString() : '--';
                 const logoutStr = s.logout_time ? new Date(s.logout_time).toLocaleString() : (st === 'ACTIVE' ? 'Active' : '--');
                 const durStr = s.duration_human || (s.duration_seconds !== null && s.duration_seconds !== undefined ? `${s.duration_seconds}s` : 'Active');
-                const autoBadge = s.is_automated ? `<span style="margin-left:5px; font-size:9px; color:#c084fc; border:1px solid rgba(192,132,252,0.35); border-radius:3px; padding:0 4px;">auto</span>` : '';
+                const autoBadge = s.is_automated ? `<span class="sp-db-auto-badge">auto</span>` : '';
                 return `<tr>
                     <td>
                         <div style="font-weight:600; color:var(--text);">${esc(s.hostname || 'server-' + s.server_id)}</div>
                         <div style="font-size:10px; color:var(--text3); font-family:monospace;">${esc(s.server_ip || '')}${s.project_name ? ' · ' + esc(s.project_name) : ''}</div>
                     </td>
-                    <td style="font-family:monospace; color:#c084fc;">${esc((s.db_engine || 'pg').toUpperCase())}${s.port ? ':' + esc(s.port) : ''}</td>
-                    <td><span style="font-weight:600; color:#e2e8f0; font-family:monospace;">${esc(s.db_user || 'unknown')}</span>${autoBadge}</td>
+                    <td class="sp-db-purple-text" style="font-family:monospace;">${esc((s.db_engine || 'pg').toUpperCase())}${s.port ? ':' + esc(s.port) : ''}</td>
+                    <td><span class="sp-db-user-text">${esc(s.db_user || 'unknown')}</span>${autoBadge}</td>
                     <td style="color:var(--cyan); font-family:monospace;">${esc(s.db_name || '--')}</td>
                     <td style="font-family:monospace; color:var(--text2);">${esc(s.client_ip || 'local')}</td>
                     <td style="font-size:11px; color:var(--text2);">${esc(loginStr)}</td>
-                    <td style="font-size:11px; color:${st === 'ACTIVE' ? '#34d399' : 'var(--text2)'};">${esc(logoutStr)}</td>
+                    <td style="font-size:11px; color:${st === 'ACTIVE' ? 'var(--green)' : 'var(--text2)'};">${esc(logoutStr)}</td>
                     <td style="font-family:monospace; font-size:11px;">${esc(durStr)}</td>
-                    <td><span style="background:${stBg}; color:${stFg}; font-size:9.5px; font-weight:700; padding:2px 6px; border-radius:4px;">${st}</span></td>
+                    <td><span class="${stCls}">${st}</span></td>
                 </tr>`;
             }).join('');
         } catch (e) {
@@ -953,28 +957,29 @@
             const listEl = document.getElementById('dbs-alerts-list');
             if (!listEl) return;
             if (items.length === 0) {
-                listEl.innerHTML = `<div style="text-align:center; padding:28px; color:var(--text3); border:1px dashed rgba(255,255,255,0.1); border-radius:6px;">✅ No DB SIEM alerts match the current filters.</div>`;
+                listEl.innerHTML = `<div class="sp-db-empty-box" style="padding:28px;">✅ No DB SIEM alerts match the current filters.</div>`;
                 syncAlertSelectionUI();
                 return;
             }
             listEl.innerHTML = items.map(inc => {
                 const sevL = String(inc.severity || 'warning').toLowerCase();
-                const sevCol = sevL === 'critical' ? '#ef4444' : (sevL === 'high' ? '#f97316' : (sevL === 'warning' || sevL === 'medium' ? '#eab308' : '#38bdf8'));
+                const sevCol = sevL === 'critical' ? 'var(--red)' : (sevL === 'high' ? 'var(--orange, #f97316)' : (sevL === 'warning' || sevL === 'medium' ? 'var(--amber)' : 'var(--cyan)'));
+                const sevPillCls = sevL === 'critical' ? 'sp-pill-crit' : (sevL === 'high' || sevL === 'warning' || sevL === 'medium' ? 'sp-pill-warn' : 'sp-pill-info');
                 const stL = String(inc.status || 'open').toLowerCase();
                 const isClosed = stL === 'closed' || stL === 'resolved' || inc.is_resolved;
                 const canTriage = inc.row_kind !== 'alert';
                 const evHtml = (typeof spRenderDbEvidenceBoxHtml === 'function') ? spRenderDbEvidenceBoxHtml(inc, inc.evidence_data || {}) : '';
-                return `<div style="background:rgba(255,255,255,0.025); border:1px solid var(--border); border-left:3px solid ${sevCol}; border-radius:6px; padding:12px 14px; margin-bottom:10px;">
+                return `<div class="sp-db-card" style="border-left:3px solid ${sevCol};">
                     <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap;">
                         <div style="display:flex; gap:8px; align-items:flex-start; flex:1; min-width:240px;">
                             ${canTriage ? `<input type="checkbox" class="dbs-al-cb" data-id="${inc.id}" ${state.selectedAlertIds.has(Number(inc.id)) ? 'checked' : ''} onchange="dbsToggleAlertSelect(${inc.id}, this.checked)" style="margin-top:4px; accent-color:var(--cyan); cursor:pointer;">` : ''}
                             <div>
                                 <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-bottom:4px;">
-                                    <span style="background:${sevCol}22; color:${sevCol}; border:1px solid ${sevCol}55; font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:4px; text-transform:uppercase;">${esc(sevL)}</span>
+                                    <span class="${sevPillCls}" style="font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:4px; border:1px solid; text-transform:uppercase;">${esc(sevL)}</span>
                                     <span style="font-size:11px; font-weight:700; color:var(--cyan);">${esc(inc.hostname || 'server-' + inc.server_id)}</span>
-                                    ${inc.db_port ? `<span style="font-family:monospace; font-size:10.5px; color:#c084fc;">PORT ${esc(inc.db_port)}</span>` : ''}
+                                    ${inc.db_port ? `<span class="sp-db-purple-text" style="font-family:monospace; font-size:10.5px;">PORT ${esc(inc.db_port)}</span>` : ''}
                                     <span style="font-family:monospace; font-size:10px; color:var(--text3);">${esc(inc.alert_type || 'DB_SIEM')}</span>
-                                    <span style="font-size:10px; color:${isClosed ? '#94a3b8' : '#34d399'}; font-weight:700;">${isClosed ? 'CLOSED' : 'OPEN'}</span>
+                                    <span style="font-size:10px; color:${isClosed ? 'var(--text3)' : 'var(--green)'}; font-weight:700;">${isClosed ? 'CLOSED' : 'OPEN'}</span>
                                     <span style="font-size:10px; color:var(--text3);">${esc(inc.last_seen_ago || inc.created_at_ago || '')}${inc.occurrences > 1 ? ` · ${inc.occurrences} hits` : ''}</span>
                                 </div>
                                 <div style="font-size:13.5px; font-weight:700; color:var(--text);">${esc(inc.title || inc.alert_type || 'DB Security Alert')}</div>
@@ -985,7 +990,7 @@
                             ${!isClosed
                                 ? `<button type="button" class="btn btn-glass" onclick="dbsSingleAlertAction(${inc.id}, 'close')" style="font-size:10.5px; padding:3px 9px; color:var(--green); border-color:var(--green);">✓ Close</button>
                                    <button type="button" class="btn btn-glass" onclick="dbsSingleAlertAction(${inc.id}, 'false_positive')" style="font-size:10.5px; padding:3px 9px;">False Positive</button>
-                                   <button type="button" class="btn btn-glass" onclick="dbsSingleAlertAction(${inc.id}, 'true_positive')" style="font-size:10.5px; padding:3px 9px; color:#f87171; border-color:#f87171;">True Positive</button>`
+                                   <button type="button" class="btn btn-glass" onclick="dbsSingleAlertAction(${inc.id}, 'true_positive')" style="font-size:10.5px; padding:3px 9px; color:var(--red); border-color:var(--red);">True Positive</button>`
                                 : `<button type="button" class="btn btn-glass" onclick="dbsSingleAlertAction(${inc.id}, 'reopen')" style="font-size:10.5px; padding:3px 9px; color:var(--cyan);">Reopen</button>`}
                         </div>` : ''}
                     </div>

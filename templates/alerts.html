@@ -826,10 +826,10 @@
                         ${ev.attribution_status === 'unattributed' || (ev.attribution_badge && ev.attribution_badge.includes('No interactive session'))
                             ? `<span class="badge" style="background:var(--amber-tint); border:1px solid var(--amber); color:var(--amber); font-size:10.5px; padding:2px 7px; border-radius:4px;">${escapeHtml(ev.attribution_badge || 'No interactive session found — possible crash/OOM')}</span>`
                             : `
-                                ${ev.db_engine ? `<span><b>DB Engine:</b> <code style="color:#c084fc">${escapeHtml(String(ev.db_engine).toUpperCase())}</code></span>` : ''}
+                                ${ev.db_engine ? `<span><b>DB Engine:</b> <code class="inc-code-purple">${escapeHtml(String(ev.db_engine).toUpperCase())}</code></span>` : ''}
                                 ${ev.port ? `<span><b>DB Port:</b> <code class="inc-code-blue">${escapeHtml(String(ev.port))}</code></span>` : ''}
                                 ${ev.db_user ? `<span><b>DB User:</b> <code class="inc-code-blue">${escapeHtml(ev.db_user)}</code></span>` : ''}
-                                ${ev.db_name ? `<span><b>Database:</b> <code style="color:#6ee7b7">${escapeHtml(ev.db_name)}</code></span>` : ''}
+                                ${ev.db_name ? `<span><b>Database:</b> <code class="inc-code-green">${escapeHtml(ev.db_name)}</code></span>` : ''}
                                 ${ev.login_user ? `<span><b>Login User:</b> <code class="inc-code-blue">${escapeHtml(ev.login_user)}</code></span>` : ''}
                                 ${ev.effective_user ? `<span><b>Effective User:</b> <code style="color:var(--navy)">${escapeHtml(ev.effective_user)}</code></span>` : ''}
                                 ${ev.auid ? `<span><b>AUID:</b> <code>${escapeHtml(String(ev.auid))}</code></span>` : ''}
