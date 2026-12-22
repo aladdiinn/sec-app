@@ -84,6 +84,7 @@
                     <option value="7d" selected>Last 7 days</option>
                     <option value="15d">Last 15 days</option>
                     <option value="1m">Last 1 month</option>
+                    <option value="all">All Time</option>
                     <option value="custom">Custom (from/to)</option>
                 </select>
                 <select id="events-filter-status" class="glass" 
@@ -149,9 +150,10 @@
                     <option value="3h">Last 3 hr</option>
                     <option value="8h">Last 8 hr</option>
                     <option value="1d">Last 1 day</option>
-                    <option value="7d" selected>Last 7 days</option>
+                    <option value="7d">Last 7 days</option>
                     <option value="15d">Last 15 days</option>
                     <option value="1m">Last 1 month</option>
+                    <option value="all" selected>All Time</option>
                     <option value="custom">Custom (from/to)</option>
                 </select>
                 <select id="incidents-filter-status" class="glass" 
@@ -228,6 +230,7 @@
                     <option value="7d" selected>Last 7 days</option>
                     <option value="15d">Last 15 days</option>
                     <option value="1m">Last 1 month</option>
+                    <option value="all">All Time</option>
                     <option value="custom">Custom (from/to)</option>
                 </select>
                 <select id="users-filter-severity" class="glass" 
@@ -303,7 +306,7 @@
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px">
                 <div>
                     <h5 style="margin:0; font-size:13px; font-weight:700; color:var(--text)">🛡️ Application Exclusions & Suppression Allowlist</h5>
-                    <p style="margin:2px 0 0 0; font-size:11px; color:var(--text3)">URL endpoints or path patterns listed here are permanently excluded from telemetry and attack alerts for this application.</p>
+                    <p style="margin:2px 0 0 0; font-size:11px; color:var(--text3)">Suppress matching URL paths for <b>this website</b> by default, optionally restricted to a specific <b>Source IP/CIDR</b> or applied across <b>All Websites</b>.</p>
                 </div>
                 <button class="btn btn-primary" onclick="promptAddAppExclusion()" style="padding:5px 12px; font-size:11px; background:var(--cyan); color:#000; font-weight:700">+ Add Exclusion</button>
             </div>
@@ -512,14 +515,63 @@
         </div>
         <div style="margin-bottom:16px; padding:10px 12px; background:rgba(255,255,255,0.03); border:1px solid var(--border); border-radius:6px">
             <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:12px; color:var(--text); font-weight:600">
-                <input type="checkbox" id="app-close-modal-suppress" style="accent-color:var(--cyan); width:15px; height:15px">
+                <input type="checkbox" id="app-close-modal-suppress" style="accent-color:var(--cyan); width:15px; height:15px" onchange="const o=document.getElementById('app-close-suppress-opts'); if(o) o.style.display=this.checked?'flex':'none';">
                 <span>🛡️ Also suppress future occurrences (Add to Exclusions)</span>
             </label>
-            <p style="margin:4px 0 0 23px; font-size:10.5px; color:var(--text3)">If checked, these URL path patterns will be permanently suppressed from future alerts and telemetry for this app.</p>
+            <p style="margin:4px 0 0 23px; font-size:10.5px; color:var(--text3)">By default this suppresses future matches for <b>this website only</b> across all IPs.</p>
+            <div id="app-close-suppress-opts" style="display:none; flex-direction:column; gap:6px; margin:8px 0 0 23px; padding-top:8px; border-top:1px dashed var(--border)">
+                <label style="display:flex; align-items:center; gap:7px; cursor:pointer; font-size:11px; color:var(--text2)">
+                    <input type="checkbox" id="app-close-modal-suppress-ip" style="accent-color:var(--cyan); width:14px; height:14px">
+                    <span>Restrict to each item's <b>Source IP</b> only (path + IP)</span>
+                </label>
+                <label style="display:flex; align-items:center; gap:7px; cursor:pointer; font-size:11px; color:var(--text2)">
+                    <input type="checkbox" id="app-close-modal-suppress-global" style="accent-color:var(--amber); width:14px; height:14px">
+                    <span>Apply across <b>All Websites / Apps</b> (Global SOC)</span>
+                </label>
+            </div>
         </div>
         <div style="display:flex; justify-content:flex-end; gap:8px">
             <button class="btn btn-ghost" onclick="closeCloseModal()" style="font-size:11.5px; padding:6px 14px">Cancel</button>
             <button class="btn btn-primary" onclick="confirmCloseModal()" style="font-size:11.5px; padding:6px 16px; background:var(--amber); border-color:var(--amber); color:#000; font-weight:700">Confirm Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- Add Exclusion Rule Modal -->
+<div id="app-add-exclusion-modal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.75); z-index:10006; backdrop-filter:blur(3px); align-items:center; justify-content:center">
+    <div style="background:var(--bg2); border:1px solid var(--border); border-radius:10px; padding:22px; width:470px; max-width:92%; box-shadow:0 10px 25px rgba(0,0,0,0.5)">
+        <h4 style="margin:0 0 6px 0; font-size:14.5px; font-weight:700; color:var(--text)">🛡️ Add URL / IP Exclusion Rule</h4>
+        <p style="font-size:11.5px; color:var(--text3); margin:0 0 14px 0">Exclude noisy false-positive URL patterns for this website or globally across all monitored websites.</p>
+
+        <div id="app-excl-error" style="display:none; margin-bottom:12px; padding:8px 10px; border-radius:6px; background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.35); color:var(--red); font-size:11.5px"></div>
+
+        <div style="margin-bottom:12px">
+            <label style="display:block; font-size:11px; font-weight:600; color:var(--text2); margin-bottom:5px">URL Path / Pattern <span style="color:var(--red)">*</span></label>
+            <input type="text" id="app-excl-pattern" placeholder="e.g. /getApiAndOperationSettingDetails or /stockSummary" class="glass" style="width:100%; padding:8px 10px; font-size:12px; border-radius:6px; border:1px solid var(--border); color:var(--text); font-family:var(--font-mono), monospace">
+        </div>
+
+        <div style="margin-bottom:12px">
+            <label style="display:block; font-size:11px; font-weight:600; color:var(--text2); margin-bottom:5px">Source IP / CIDR Filter (Optional)</label>
+            <input type="text" id="app-excl-ip" placeholder="e.g. 10.0.15.20 or 10.0.0.0/24 (leave blank for ALL IPs)" class="glass" style="width:100%; padding:8px 10px; font-size:12px; border-radius:6px; border:1px solid var(--border); color:var(--text); font-family:var(--font-mono), monospace">
+            <div style="font-size:10.5px; color:var(--text3); margin-top:4px">If IP is set, suppression applies <b>only</b> to requests from that IP/CIDR to the matching path. If blank, it suppresses all requests to that path.</div>
+        </div>
+
+        <div style="margin-bottom:12px; padding:10px 12px; background:rgba(255,255,255,0.03); border:1px solid var(--border); border-radius:6px">
+            <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:12px; color:var(--text); font-weight:600">
+                <input type="checkbox" id="app-excl-global" style="accent-color:var(--amber); width:15px; height:15px">
+                <span>🌐 Apply across All Websites / Apps (Global SOC)</span>
+            </label>
+            <p style="margin:4px 0 0 23px; font-size:10.5px; color:var(--text3)">Unchecked (default): applies <b>only to this website</b>. Checked: applies to <b>every monitored website/app</b> in SOC.</p>
+        </div>
+
+        <div style="margin-bottom:16px">
+            <label style="display:block; font-size:11px; font-weight:600; color:var(--text2); margin-bottom:5px">Reason</label>
+            <input type="text" id="app-excl-reason" placeholder="Application bug / false positive allowlist" class="glass" style="width:100%; padding:8px 10px; font-size:12px; border-radius:6px; border:1px solid var(--border); color:var(--text)">
+        </div>
+
+        <div style="display:flex; justify-content:flex-end; gap:8px">
+            <button class="btn btn-ghost" onclick="closeAddExclusionModal()" style="font-size:11.5px; padding:6px 14px">Cancel</button>
+            <button class="btn btn-primary" onclick="submitAppExclusionModal()" style="font-size:11.5px; padding:6px 16px; background:var(--cyan); border-color:var(--cyan); color:#000; font-weight:700">Save Exclusion</button>
         </div>
     </div>
 </div>
@@ -635,7 +687,6 @@ async function openAppDetailsModal(id) {
                                 } else if (st.includes('WAITING') || st.includes('AWAITING')) {
                                     bg = 'rgba(148,163,184,0.15)'; fg = 'var(--text3)'; bd = 'var(--border)';
                                 }
-                                const isExpanded = Boolean(window.expandedEventDetailRows && window.expandedEventDetailRows.has(String(ev.id)));
                         return `
                                 <tr style="border-bottom:1px solid var(--border)">
                                     <td style="padding:6px; font-weight:700">${(c.role || 'web').toUpperCase()}</td>
@@ -869,6 +920,12 @@ function openCloseModal(tab, singleId = null) {
     document.getElementById('app-close-modal-note').value = '';
     const suppCb = document.getElementById('app-close-modal-suppress');
     if (suppCb) suppCb.checked = false;
+    const suppIpCb = document.getElementById('app-close-modal-suppress-ip');
+    if (suppIpCb) suppIpCb.checked = false;
+    const suppGlobCb = document.getElementById('app-close-modal-suppress-global');
+    if (suppGlobCb) suppGlobCb.checked = false;
+    const suppOpts = document.getElementById('app-close-suppress-opts');
+    if (suppOpts) suppOpts.style.display = 'none';
     const modal = document.getElementById('app-close-action-modal');
     if (modal) modal.style.display = 'flex';
 }
@@ -885,6 +942,8 @@ async function confirmCloseModal() {
     const ids = Array.from(selectedTabRows[tab]);
     const note = document.getElementById('app-close-modal-note').value.trim();
     const suppressFuture = document.getElementById('app-close-modal-suppress')?.checked || false;
+    const suppressIpOnly = document.getElementById('app-close-modal-suppress-ip')?.checked || false;
+    const suppressGlobal = document.getElementById('app-close-modal-suppress-global')?.checked || false;
 
     closeCloseModal();
     try {
@@ -897,7 +956,9 @@ async function confirmCloseModal() {
                     ids: ids,
                     identifiers: ids,
                     close_note: note,
-                    suppress: suppressFuture
+                    suppress: suppressFuture,
+                    suppress_ip_only: suppressIpOnly,
+                    suppress_global: suppressGlobal
                 })
             });
             isSuccess = true;
@@ -910,7 +971,9 @@ async function confirmCloseModal() {
                     ids: ids,
                     identifiers: ids,
                     close_note: note,
-                    suppress: suppressFuture
+                    suppress: suppressFuture,
+                    suppress_ip_only: suppressIpOnly,
+                    suppress_global: suppressGlobal
                 })
             });
             isSuccess = res.ok;
@@ -1038,8 +1101,15 @@ async function loadAppEvents(appId, silent = false) {
             cachedEvents = items;
 
             if (items.length === 0) {
-                container.innerHTML = '<div style="padding:40px; text-align:center; color:var(--text3)">No events match active timeframe and filters.</div>';
-                if (footer) footer.innerHTML = `<span>Showing 0 of 0 events</span><span>(Database query for ${data.timeframe_label || tf})</span>`;
+                const btns = [];
+                if (sev !== 'all') btns.push('<button class="btn btn-glass" style="padding:4px 10px; font-size:11px" onclick="quickFilterSeverity(\'all\')">Show All Telemetry (incl. Info)</button>');
+                if (tf !== 'all') btns.push('<button class="btn btn-glass" style="padding:4px 10px; font-size:11px" onclick="const el=document.getElementById(\'events-filter-timeframe\'); if(el){el.value=\'all\'; onEventsTimeframeChange();}">Show All Time</button>');
+                if (status !== 'all') btns.push('<button class="btn btn-glass" style="padding:4px 10px; font-size:11px" onclick="const st=document.getElementById(\'events-filter-status\'); if(st){st.value=\'all\'; loadAppEvents(activeModalAppId);}">Show Closed &amp; Open</button>');
+                container.innerHTML = `<div style="padding:36px 24px; text-align:center; color:var(--text3)">
+                    <div style="margin-bottom:10px">No events match active filters (${escapeHtml(sev)} / ${escapeHtml(tfLabel)} / ${escapeHtml(status)}).</div>
+                    ${btns.length ? `<div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap">${btns.join('')}</div>` : ''}
+                </div>`;
+                if (footer) footer.innerHTML = `<span>Showing 0 of 0 events</span><span>(Database query for ${tfLabel})</span>`;
                 updateSelectAllCheckbox('events');
                 return;
             }
@@ -1193,7 +1263,7 @@ async function loadAppIncidents(appId) {
 
     container.innerHTML = '<div style="padding:30px; text-align:center; color:var(--text3)">Fetching correlated incidents...</div>';
 
-    const tf = document.getElementById('incidents-filter-timeframe')?.value || '7d';
+    const tf = document.getElementById('incidents-filter-timeframe')?.value || 'all';
     const status = document.getElementById('incidents-filter-status')?.value || 'open';
     const fromDate = document.getElementById('incidents-date-from')?.value;
     const toDate = document.getElementById('incidents-date-to')?.value;
@@ -1214,8 +1284,14 @@ async function loadAppIncidents(appId) {
             cachedTabResponses.incidents = { items: incs, total_count: totalCount, timeframe_label: tfLabel };
 
             if (incs.length === 0) {
-                container.innerHTML = '<div style="padding:40px; text-align:center; color:var(--text3); border:1px dashed var(--border); border-radius:8px">🛡️ No security incidents match the active timeframe and status filter.</div>';
-                if (footer) footer.innerHTML = `<span>Showing 0 of 0 incidents</span><span>(Database query for ${data.timeframe_label || tf})</span>`;
+                const incBtns = [];
+                if (tf !== 'all') incBtns.push('<button class="btn btn-glass" style="padding:4px 10px; font-size:11px" onclick="const el=document.getElementById(\'incidents-filter-timeframe\'); if(el){el.value=\'all\'; onIncidentsTimeframeChange();}">Show All Time</button>');
+                if (status !== 'all') incBtns.push('<button class="btn btn-glass" style="padding:4px 10px; font-size:11px" onclick="const st=document.getElementById(\'incidents-filter-status\'); if(st){st.value=\'all\'; loadAppIncidents(activeModalAppId);}">Show Closed &amp; Open</button>');
+                container.innerHTML = `<div style="padding:36px 24px; text-align:center; color:var(--text3); border:1px dashed var(--border); border-radius:8px">
+                    <div style="margin-bottom:10px">🛡️ No security incidents match the active timeframe (${escapeHtml(tfLabel)}) and status (${escapeHtml(status)}) filter.</div>
+                    ${incBtns.length ? `<div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap">${incBtns.join('')}</div>` : ''}
+                </div>`;
+                if (footer) footer.innerHTML = `<span>Showing 0 of 0 incidents</span><span>(Database query for ${tfLabel})</span>`;
                 updateSelectAllCheckbox('incidents');
                 return;
             }
@@ -1368,9 +1444,15 @@ async function loadAppUsers(appId) {
                 const emptyMsg = isThreatsOnly 
                     ? '✅ <b>Zero User Threat Anomalies</b>: No users have performed security attacks in this timeframe. (Routine normal staff entries with 0 attacks are muted). Switch filter to "All Users" to view staff directory.'
                     : 'No user activity matches the active timeframe and filters.';
+                const userBtns = [];
+                if (sev !== 'all') userBtns.push('<button class="btn btn-glass" style="padding:4px 10px; font-size:11px" onclick="const el=document.getElementById(\'users-filter-severity\'); if(el){el.value=\'all\'; loadAppUsers(activeModalAppId);}">Show All Users</button>');
+                if (tf !== 'all') userBtns.push('<button class="btn btn-glass" style="padding:4px 10px; font-size:11px" onclick="const el=document.getElementById(\'users-filter-timeframe\'); if(el){el.value=\'all\'; onUsersTimeframeChange();}">Show All Time</button>');
                 const prevScrollTop = container.scrollTop;
-            container.innerHTML = `<div style="padding:40px; text-align:center; color:var(--text3); font-size:12px">${emptyMsg}</div>`;
-                if (footer) footer.innerHTML = `<span>Showing 0 of 0 identities</span><span>(Database query for ${data.timeframe_label || tf})</span>`;
+                container.innerHTML = `<div style="padding:36px 24px; text-align:center; color:var(--text3); font-size:12px">
+                    <div style="margin-bottom:10px">${emptyMsg}</div>
+                    ${userBtns.length ? `<div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap">${userBtns.join('')}</div>` : ''}
+                </div>`;
+                if (footer) footer.innerHTML = `<span>Showing 0 of 0 identities</span><span>(Database query for ${tfLabel})</span>`;
                 updateSelectAllCheckbox('users');
                 return;
             }
@@ -1425,7 +1507,6 @@ async function loadAppUsers(appId) {
                         else if (u.peak_severity === 'high') { sevBg = 'rgba(245,158,11,0.2)'; sevFg = 'var(--amber)'; }
                         else if (u.peak_severity === 'medium') { sevBg = 'rgba(56,189,248,0.2)'; sevFg = 'var(--cyan)'; }
 
-                        const isExpanded = Boolean(window.expandedEventDetailRows && window.expandedEventDetailRows.has(String(ev.id)));
                         return `
                         <tr style="border-bottom:1px solid var(--border); ${isSelected ? 'background:rgba(2,132,199,0.1);' : ''}">
                             <td style="padding:8px 10px; text-align:center">
@@ -2369,26 +2450,40 @@ async function loadAppSuppressions(appId) {
                 <thead>
                     <tr style="border-bottom:1px solid var(--border); color:var(--text3); font-size:10.5px; background:var(--bg)">
                         <th style="padding:8px 12px">EXCLUDED PATH PATTERN</th>
+                        <th style="padding:8px 12px">SOURCE IP FILTER</th>
+                        <th style="padding:8px 12px">SCOPE</th>
                         <th style="padding:8px 12px">REASON</th>
                         <th style="padding:8px 12px">ADDED BY</th>
                         <th style="padding:8px 12px; text-align:right">ACTION</th>
                     </tr>
                 </thead>
                 <tbody>
-                    ${items.map(s => `
+                    ${items.map(s => {
+                        const sip = (s.source_ip || '').trim();
+                        const isGlob = Boolean(s.is_global || s.scope === 'global' || s.application_id == null);
+                        const scopeHtml = isGlob
+                            ? '<span class="badge" style="font-size:9.5px; background:rgba(245,158,11,0.15); color:var(--amber); border:1px solid rgba(245,158,11,0.35)">🌐 All Websites</span>'
+                            : '<span class="badge" style="font-size:9.5px; background:rgba(56,189,248,0.12); color:var(--cyan); border:1px solid rgba(56,189,248,0.3)">🎯 This Website</span>';
+                        const ipHtml = sip
+                            ? `<span style="font-family:var(--font-mono), monospace; color:var(--amber); font-weight:600">${escapeHtml(sip)}</span>`
+                            : '<span style="color:var(--text3); font-size:11px">All IPs</span>';
+                        return `
                     <tr style="border-bottom:1px solid var(--border)">
                         <td style="padding:8px 12px">
                             <span style="font-family:var(--font-mono), monospace; color:var(--cyan); font-weight:600">${escapeHtml(s.target_pattern)}</span>
                         </td>
+                        <td style="padding:8px 12px">${ipHtml}</td>
+                        <td style="padding:8px 12px">${scopeHtml}</td>
                         <td style="padding:8px 12px; color:var(--text2)">${escapeHtml(s.reason || 'App bug / false positive')}</td>
                         <td style="padding:8px 12px; color:var(--text3)">${escapeHtml(s.created_by || 'admin')}</td>
                         <td style="padding:8px 12px; text-align:right">
-                            <button class="btn btn-ghost" onclick="deleteAppSuppression(${s.id})" style="color:var(--red); padding:3px 8px; font-size:10.5px" title="Remove exclusion">
+                            <button class="btn btn-ghost" onclick="deleteAppSuppression(${s.id}, ${isGlob ? 'true' : 'false'})" style="color:var(--red); padding:3px 8px; font-size:10.5px" title="Remove exclusion">
                                 🗑️ Remove
                             </button>
                         </td>
                     </tr>
-                    `).join('')}
+                    `;
+                    }).join('')}
                 </tbody>
             </table>
             `;
@@ -2400,36 +2495,73 @@ async function loadAppSuppressions(appId) {
     }
 }
 
-async function promptAddAppExclusion() {
+function promptAddAppExclusion() {
     if (!activeModalAppId) return;
-    const pattern = prompt("Enter URL path or pattern to exclude/suppress for this application:\n(e.g. /getApiAndOperationSettingDetails or /stockSummary)");
-    if (!pattern || !pattern.trim()) return;
+    const patEl = document.getElementById('app-excl-pattern');
+    const ipEl = document.getElementById('app-excl-ip');
+    const globEl = document.getElementById('app-excl-global');
+    const rsnEl = document.getElementById('app-excl-reason');
+    const errEl = document.getElementById('app-excl-error');
+    if (patEl) patEl.value = '';
+    if (ipEl) ipEl.value = '';
+    if (globEl) globEl.checked = false;
+    if (rsnEl) rsnEl.value = 'Application bug / false positive allowlist';
+    if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+    const modal = document.getElementById('app-add-exclusion-modal');
+    if (modal) {
+        modal.style.display = 'flex';
+        setTimeout(() => { if (patEl) patEl.focus(); }, 30);
+    }
+}
 
-    const reason = prompt("Enter reason for suppression:\n(e.g. Known vendor bug, Internal AJAX polling)", "Application bug / false positive allowlist") || "Application bug / false positive allowlist";
+function closeAddExclusionModal() {
+    const modal = document.getElementById('app-add-exclusion-modal');
+    if (modal) modal.style.display = 'none';
+}
+
+async function submitAppExclusionModal() {
+    if (!activeModalAppId) return;
+    const pattern = (document.getElementById('app-excl-pattern')?.value || '').trim();
+    const sourceIp = (document.getElementById('app-excl-ip')?.value || '').trim();
+    const isGlobal = Boolean(document.getElementById('app-excl-global')?.checked);
+    const reason = (document.getElementById('app-excl-reason')?.value || '').trim() || 'Application bug / false positive allowlist';
+    const errEl = document.getElementById('app-excl-error');
+    if (!pattern) {
+        if (errEl) { errEl.textContent = 'URL Path / Pattern is required.'; errEl.style.display = 'block'; }
+        return;
+    }
 
     try {
         const res = await fetch(`/api/apps/${activeModalAppId}/suppressions`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                pattern: pattern.trim(),
-                reason: reason.trim()
+                pattern: pattern,
+                source_ip: sourceIp,
+                is_global: isGlobal,
+                scope: isGlobal ? 'global' : 'app',
+                reason: reason
             })
         });
         if (res.ok) {
+            closeAddExclusionModal();
             loadAppSuppressions(activeModalAppId);
         } else {
             const err = await res.json().catch(() => null);
-            alert("Failed to add exclusion: " + (err?.message || "Server error"));
+            const msg = err?.message || err?.detail || 'Server error';
+            if (errEl) { errEl.textContent = 'Failed to add exclusion: ' + msg; errEl.style.display = 'block'; }
         }
     } catch(e) {
-        alert("Error: " + e.message);
+        if (errEl) { errEl.textContent = 'Error: ' + e.message; errEl.style.display = 'block'; }
     }
 }
 
-async function deleteAppSuppression(suppId) {
+async function deleteAppSuppression(suppId, isGlobalRule = false) {
     if (!activeModalAppId || !suppId) return;
-    if (!confirm("Are you sure you want to remove this suppression rule? Matching traffic will be evaluated again.")) return;
+    const msg = isGlobalRule
+        ? "This is a GLOBAL exclusion affecting ALL websites/apps in SOC. Remove it?"
+        : "Are you sure you want to remove this suppression rule? Matching traffic will be evaluated again.";
+    if (!confirm(msg)) return;
 
     try {
         const res = await fetch(`/api/apps/${activeModalAppId}/suppressions/${suppId}`, {

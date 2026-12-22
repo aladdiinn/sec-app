@@ -929,7 +929,9 @@ def init_db(run_heavy_migrations: bool = True):
                 ("exclude_from_autoupdate", "BOOLEAN DEFAULT FALSE"),
                 ("degraded_collectors", "JSONB DEFAULT '{}'"),
                 ("is_canary", "BOOLEAN DEFAULT FALSE"),
-                ("public_ip", "VARCHAR(64)")
+                ("public_ip", "VARCHAR(64)"),
+                ("agent_rss_mb", "DOUBLE PRECISION"),
+                ("agent_cgroup_mb", "DOUBLE PRECISION")
             ], schema_snapshot=schema_snap)
 
             # Create autonomous agent update events audit table
@@ -7232,8 +7234,8 @@ def get_linked_server_ids(server_id) -> list:
 
     return sorted(list(linked_ids))
 
-def update_server_heartbeat(server_id: int, cpu=0.0, memory=0.0, disk=0.0, degraded_collectors=None):
-    """Updates server heartbeat timestamp, metrics, and degraded collector errors."""
+def update_server_heartbeat(server_id: int, cpu=0.0, memory=0.0, disk=0.0, degraded_collectors=None, agent_rss_mb=None, agent_cgroup_mb=None):
+    """Updates server heartbeat timestamp, metrics, degraded collector errors, and agent self-memory."""
     conn = get_db_connection()
     if not conn: return False
     try:
@@ -7258,9 +7260,11 @@ def update_server_heartbeat(server_id: int, cpu=0.0, memory=0.0, disk=0.0, degra
                     cpu_percent = COALESCE(%s, cpu_percent),
                     memory_percent = COALESCE(%s, memory_percent),
                     disk_percent = COALESCE(%s, disk_percent),
-                    degraded_collectors = %s
+                    degraded_collectors = %s,
+                    agent_rss_mb = COALESCE(%s, agent_rss_mb),
+                    agent_cgroup_mb = COALESCE(%s, agent_cgroup_mb)
                 WHERE id = %s;
-            """, (cpu, memory, disk, deg_json, server_id))
+            """, (cpu, memory, disk, deg_json, agent_rss_mb, agent_cgroup_mb, server_id))
             if hasattr(conn, 'commit'): conn.commit()
             return True
     finally: conn.close()

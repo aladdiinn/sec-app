@@ -888,13 +888,19 @@ def ensure_app_siem_schema_columns(run_boot_cleanup: bool = False):
                         rule_id INTEGER,
                         rule_name VARCHAR(255),
                         target_pattern TEXT NOT NULL,
+                        source_ip VARCHAR(64) DEFAULT '',
+                        is_global BOOLEAN DEFAULT FALSE,
                         reason TEXT NOT NULL,
                         expires_at TIMESTAMPTZ,
                         created_by VARCHAR(100),
-                        created_at TIMESTAMPTZ DEFAULT NOW(),
-                        CONSTRAINT uq_app_supp_pat UNIQUE (application_id, target_pattern)
+                        created_at TIMESTAMPTZ DEFAULT NOW()
                     );
                 """, commit=True)
+            db._ensure_table_columns(conn, cur, "app_suppressions", [
+                ("source_ip", "VARCHAR(64) DEFAULT ''"),
+                ("is_global", "BOOLEAN DEFAULT FALSE")
+            ], schema_snapshot=schema_snap)
+            db._exec_ddl_safe(conn, cur, "ALTER TABLE app_suppressions DROP CONSTRAINT IF EXISTS uq_app_supp_pat;", commit=True)
 
             if existing_tables is None or "app_user_status" not in existing_tables:
                 db._exec_ddl_safe(conn, cur, """
@@ -5450,7 +5456,24 @@ def _create_alert_dedup(server_id, alert_type, severity, title, message):
     cache_key = (int(server_id) if server_id else 0, str(alert_type), cmd_sub) if cmd_sub else (int(server_id) if server_id else 0, str(alert_type))
     now = time.time()
     last_time = _dedup_alerts_cache.get(cache_key, 0)
-    dedup_window = 86400 if ('DANGEROUS_PORT' in alert_type or alert_type.startswith('PORT_SCAN_') or at_up in ('STORAGE_PRESSURE', 'PG_HBA_INSECURE')) else (300 if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR", "DB_LOG_THROTTLED", "DB_LOG_GAP") else 15)
+    dedup_window = (
+        86400
+        if ('DANGEROUS_PORT' in alert_type or alert_type.startswith('PORT_SCAN_') or at_up in ('STORAGE_PRESSURE', 'PG_HBA_INSECURE'))
+        else (
+            3600
+            if (
+                at_up.startswith('PROC_CONN_SPIKE_')
+                or at_up.startswith('LOG_BACKLOG_GAP_')
+                or at_up.startswith('HIGH_CPU_')
+                or at_up.startswith('HIGH_MEM_')
+            )
+            else (
+                300
+                if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR", "DB_LOG_THROTTLED", "DB_LOG_GAP")
+                else 15
+            )
+        )
+    )
     if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR") and not cmd_sub:
         sid_int = int(server_id) if server_id else 0
         recent_sourced = max(
@@ -5461,6 +5484,12 @@ def _create_alert_dedup(server_id, alert_type, severity, title, message):
             last_time = recent_sourced
     if now - last_time < dedup_window:
         return
+    if len(_dedup_alerts_cache) > 5000:
+        expired = [k for k, ts in _dedup_alerts_cache.items() if (now - ts) >= 86400]
+        for k in expired:
+            _dedup_alerts_cache.pop(k, None)
+        while len(_dedup_alerts_cache) > 5000:
+            _dedup_alerts_cache.pop(next(iter(_dedup_alerts_cache)), None)
     _dedup_alerts_cache[cache_key] = now
     try:
         db.log_alert(
@@ -6559,6 +6588,11 @@ def _check_high_resource_processes(server_id, data):
 
 _process_conn_baselines = {}
 
+_BUSY_CONN_BINARIES = frozenset({
+    "java", "postgres", "postmaster", "nginx", "haproxy", "apache2", "httpd",
+    "mysqld", "mariadbd", "redis-server", "mongod", "node", "uvicorn", "gunicorn",
+})
+
 def _check_network_and_connections(server_id, data):
     """Phase 4: Network Traffic Spikes & Process Connection Spikes."""
     if "network_rx_bytes" not in data or "network_tx_bytes" not in data:
@@ -6645,21 +6679,30 @@ def _check_network_and_connections(server_id, data):
         finally:
             conn.close()
 
-    if server_id not in _process_conn_baselines: _process_conn_baselines[server_id] = {}
+    if server_id not in _process_conn_baselines:
+        _process_conn_baselines[server_id] = {}
+    proc_map = _process_conn_baselines[server_id]
     for p in proc_conns:
         name = p.get("process")
+        if not name:
+            continue
         count = p.get("connections", 0)
-        baseline = _process_conn_baselines[server_id].get(name, {"avg": count, "samples": 0})
+        baseline = proc_map.get(name, {"avg": count, "samples": 0})
         avg = baseline["avg"]
         samples = baseline["samples"]
-        
-        if samples > 10 and count > (avg * 4) and count > 50:
+
+        is_busy_mw = str(name).strip().lower() in _BUSY_CONN_BINARIES
+        min_abs = 500 if is_busy_mw else 100
+        mult = 6 if is_busy_mw else 4
+        if samples >= 40 and count > (avg * mult) and count > min_abs:
             _create_alert_dedup(server_id, f'PROC_CONN_SPIKE_{name}', 'warning', 'Process Connection Anomaly', f'Detection Rule [Traffic Anomaly]: Process {name} suddenly jumped to {count} active connections (Normal baseline is {int(avg)}).')
-        
+
         alpha = 2.0 / (min(samples, 2880) + 1.0)
         baseline["avg"] = (count * alpha) + (avg * (1.0 - alpha))
         baseline["samples"] = samples + 1
-        _process_conn_baselines[server_id][name] = baseline
+        if name not in proc_map and len(proc_map) >= 128:
+            proc_map.pop(next(iter(proc_map)), None)
+        proc_map[name] = baseline
 
 def _check_vpn_subnets_and_reverse_shell(server_id, data):
     """Phase 4: Out-of-Subnet detection & DB Reverse Shells."""
@@ -7651,6 +7694,16 @@ def authenticate_agent_request(request: Request, body_data: dict = None) -> tupl
 
     return server_id, None
 
+def _parse_optional_mb(val):
+    """Parse optional non-negative MB telemetry gauge, returning rounded float or None."""
+    if val is None or val == "":
+        return None
+    try:
+        num = round(float(val), 1)
+        return num if num >= 0.0 else None
+    except Exception:
+        return None
+
 def _handle_agent_heartbeat_sync(request: Request, data: dict):
     server_id, err_msg = authenticate_agent_request(request, data)
     if not server_id:
@@ -7660,8 +7713,13 @@ def _handle_agent_heartbeat_sync(request: Request, data: dict):
     mem = float(data.get("memory_percent", 0.0) or 0.0)
     disk = float(data.get("disk_percent", 0.0) or 0.0)
     degraded = data.get("degraded_collectors") or {}
+    rss_mb = _parse_optional_mb(data.get("agent_rss_mb"))
+    cg_mb = _parse_optional_mb(data.get("agent_cgroup_mb"))
 
-    db.update_server_heartbeat(server_id, cpu=cpu, memory=mem, disk=disk, degraded_collectors=degraded)
+    db.update_server_heartbeat(
+        server_id, cpu=cpu, memory=mem, disk=disk, degraded_collectors=degraded,
+        agent_rss_mb=rss_mb, agent_cgroup_mb=cg_mb,
+    )
     _persist_agent_public_ip(request, server_id, data)
 
     return JSONResponse(status_code=200, content={
@@ -7731,12 +7789,14 @@ def _handle_agent_push_sync(request: Request, data: dict):
                 mem_val = float(mem_raw) if mem_raw is not None else float((data.get("metrics") or {}).get("memory") or 0)
                 disk_raw = data.get("disk_percent")
                 disk_val = float(disk_raw) if disk_raw is not None else float((data.get("metrics") or {}).get("disk") or 0)
+                rss_mb = _parse_optional_mb(data.get("agent_rss_mb"))
+                cg_mb = _parse_optional_mb(data.get("agent_cgroup_mb"))
 
                 if not version.is_newer_version(version.AGENT_VERSION, agent_version):
-                    update_q = "UPDATE servers SET last_seen = NOW(), last_push_at = NOW(), status = 'online', agent_version = %s, update_status = 'up_to_date', target_agent_version = NULL, cpu_percent = %s, memory_percent = %s, disk_percent = %s"
+                    update_q = "UPDATE servers SET last_seen = NOW(), last_push_at = NOW(), status = 'online', agent_version = %s, update_status = 'up_to_date', target_agent_version = NULL, cpu_percent = %s, memory_percent = %s, disk_percent = %s, agent_rss_mb = COALESCE(%s, agent_rss_mb), agent_cgroup_mb = COALESCE(%s, agent_cgroup_mb)"
                 else:
-                    update_q = "UPDATE servers SET last_seen = NOW(), last_push_at = NOW(), status = 'online', agent_version = %s, cpu_percent = %s, memory_percent = %s, disk_percent = %s"
-                params = [agent_version, cpu_val, mem_val, disk_val]
+                    update_q = "UPDATE servers SET last_seen = NOW(), last_push_at = NOW(), status = 'online', agent_version = %s, cpu_percent = %s, memory_percent = %s, disk_percent = %s, agent_rss_mb = COALESCE(%s, agent_rss_mb), agent_cgroup_mb = COALESCE(%s, agent_cgroup_mb)"
+                params = [agent_version, cpu_val, mem_val, disk_val, rss_mb, cg_mb]
                 if machine_id:
                     update_q += ", machine_id = CASE WHEN machine_id IS NULL OR machine_id = '' THEN %s ELSE machine_id END"
                     params.append(machine_id)
@@ -11004,6 +11064,11 @@ push_count = 0
 
 _TLS_CTX_CACHE = {{}}
 
+def _bound_dict_fifo(d, max_keys):
+    # Evict oldest inserted entries when cache exceeds max_keys
+    while len(d) > max_keys:
+        d.pop(next(iter(d)), None)
+
 def _build_ssl_context(cfg=None):
     ca_bundle = os.environ.get("SECUREPULSE_CA_BUNDLE") or os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("SSL_CERT_FILE")
     allow_insecure = str(os.environ.get("SECUREPULSE_ALLOW_INSECURE_TLS", "")).strip().lower() in ("1", "true", "yes")
@@ -11025,6 +11090,8 @@ def _build_ssl_context(cfg=None):
             ctx = ssl.create_default_context(cafile=ca_bundle)
         else:
             ctx = ssl.create_default_context()
+        while len(_TLS_CTX_CACHE) >= 8:
+            _TLS_CTX_CACHE.pop(next(iter(_TLS_CTX_CACHE)), None)
         _TLS_CTX_CACHE[cache_key] = ctx
         return ctx
     except Exception:
@@ -12221,6 +12288,15 @@ def auto_discover_log_paths():
                 paths["systemd/postgresql"] = "postgres"
         except: pass
 
+    if len(paths) > 256:
+        priority_types = {{"os", "auth", "audit", "postgres", "mysql", "mariadb", "mongodb"}}
+        trimmed = {{p: lt for p, lt in paths.items() if lt in priority_types or p.startswith("systemd/")}}
+        for p, lt in paths.items():
+            if len(trimmed) >= 256:
+                break
+            trimmed.setdefault(p, lt)
+        paths = dict(list(trimmed.items())[:256])
+
     return paths
 
 # FIM (File Integrity Monitor) state
@@ -12394,6 +12470,8 @@ def _record_log_gap(path, skipped_bytes):
         "skipped_bytes": int(skipped_bytes),
         "message": f"gap skipped {{int(skipped_bytes)}} bytes in {{path}}",
     }})
+    if len(_pending_log_gaps) > 64:
+        del _pending_log_gaps[:-64]
 
 def _align_tail_offset(f, start_pos):
     if start_pos <= 0:
@@ -12834,6 +12912,10 @@ def _get_tz_offset_seconds():
         return 0
 
 def _filter_unseen_journal_lines(src_key, lines):
+    if src_key not in _journal_seen and len(_journal_seen) >= 32:
+        evict_key = next(iter(_journal_seen))
+        _journal_seen.pop(evict_key, None)
+        _journal_primed.discard(evict_key)
     seen_list = _journal_seen.setdefault(src_key, [])
     seen_set = set(seen_list)
     if src_key not in _journal_primed:
@@ -13765,10 +13847,11 @@ def _is_pg_noise_and_classify(level, block_text):
 def _check_db_rate_limit(instance_id, category, sub_key=""):
     now = time.time()
     key = (instance_id, category, sub_key) if sub_key else (instance_id, category)
-    if len(_db_rate_counters) > 256:
+    if key not in _db_rate_counters and len(_db_rate_counters) >= 256:
         stale = [k for k, v in _db_rate_counters.items() if (now - v[0]) >= 60.0]
         for k in stale:
             _db_rate_counters.pop(k, None)
+        _bound_dict_fifo(_db_rate_counters, 255)
     entry = _db_rate_counters.get(key)
     if not entry or (now - entry[0]) >= 60.0:
         _db_rate_counters[key] = [now, 1, 0]
@@ -14136,6 +14219,37 @@ def ensure_systemd_resource_limits(systemd_dir=None, run_dir=None, run_cmd=None)
         return False
 
 
+def _get_agent_self_memory(proc_status_path="/proc/self/status", cgroup_paths=None):
+    # Return (rss_mb, cgroup_mb) using zero-subprocess file reads
+    rss_mb = None
+    cg_mb = None
+    try:
+        with open(proc_status_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        rss_mb = round(int(parts[1]) / 1024.0, 1)
+                    break
+    except Exception:
+        pass
+    cg_candidates = cgroup_paths if cgroup_paths is not None else (
+        "/sys/fs/cgroup/system.slice/securepulse.service/memory.current",
+        "/sys/fs/cgroup/system.slice/securepulse-agent.service/memory.current",
+        "/sys/fs/cgroup/memory/system.slice/securepulse.service/memory.usage_in_bytes",
+    )
+    try:
+        for cg_path in cg_candidates:
+            if os.path.exists(cg_path):
+                with open(cg_path, "r", encoding="utf-8", errors="ignore") as cf:
+                    raw = cf.read().strip()
+                if raw.isdigit():
+                    cg_mb = round(int(raw) / (1024.0 * 1024.0), 1)
+                    break
+    except Exception:
+        pass
+    return rss_mb, cg_mb
+
 # Main loop
 def main():
     global push_count, daily_inventory_done_date, discovered_paths, ASSIGNED_SERVER_ID
@@ -14160,6 +14274,7 @@ def main():
                 if not prev_backoff:
                     print(f"[{APP_BRAND} Agent] Host CPU {{cpu}}% >= {{CPU_BACKOFF_HIGH_PCT}}% — entering telemetry backoff (resumes <= {{CPU_BACKOFF_LOW_PCT}}%, heartbeat active).", flush=True)
                 sid_hb = check_assigned_server_id()
+                hb_rss_mb, hb_cg_mb = _get_agent_self_memory()
                 hb_payload = {{
                     "server_id": sid_hb,
                     "agent_version": AGENT_VERSION,
@@ -14171,6 +14286,8 @@ def main():
                     "cpu_percent": cpu,
                     "memory_percent": get_memory_percent(),
                     "disk_percent": get_disk_percent(),
+                    "agent_rss_mb": hb_rss_mb,
+                    "agent_cgroup_mb": hb_cg_mb,
                     "degraded_collectors": {{"cpu_backoff": {{"status": "backoff", "message": f"Host CPU {{cpu}}% >= {{CPU_BACKOFF_HIGH_PCT}}%"}}}},
                 }}
                 hb_bytes = json.dumps(hb_payload).encode("utf-8")
@@ -14199,6 +14316,7 @@ def main():
             sid = check_assigned_server_id()
             mem = get_memory_percent()
             disk = get_disk_percent()
+            self_rss_mb, self_cg_mb = _get_agent_self_memory()
             procs = get_processes()
             ports = get_open_ports()
             bash_cmds = get_bash_commands()
@@ -14224,6 +14342,8 @@ def main():
                 "cpu_percent": cpu,
                 "memory_percent": mem,
                 "disk_percent": disk,
+                "agent_rss_mb": self_rss_mb,
+                "agent_cgroup_mb": self_cg_mb,
                 "network_rx_bytes": rx,
                 "network_tx_bytes": tx,
                 "processes": procs,
@@ -18283,6 +18403,58 @@ def trigger_critical_app_incident_email(app_id: int, inc_id: int, title: str, ev
 _app_suppressions_cache = {}
 _app_suppressions_last_fetch = 0.0
 
+def _ip_matches_suppression(rule_ip: str, client_ip: str) -> bool:
+    """Return True if client_ip satisfies an IP or CIDR suppression filter."""
+    rip = (rule_ip or "").strip()
+    if not rip:
+        return True
+    cip = (client_ip or "").strip()
+    if not cip or cip == "-":
+        return False
+    if rip == cip:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(cip)
+        net_obj = ipaddress.ip_network(rip, strict=False)
+        return ip_obj in net_obj
+    except Exception:
+        return False
+
+def _upsert_app_suppression(cur, app_id, target_pattern: str, reason: str, created_by: str, source_ip: str = "", is_global: bool = False, overwrite_reason: bool = True):
+    """Insert or update an app_suppressions entry without relying on nullable ON CONFLICT constraints."""
+    norm_ip = (source_ip or "").strip()
+    glob_flag = bool(is_global)
+    target_aid = None if glob_flag else int(app_id)
+    if glob_flag:
+        cur.execute("""
+            SELECT id FROM app_suppressions
+            WHERE application_id IS NULL AND LOWER(target_pattern) = LOWER(%s) AND COALESCE(source_ip, '') = %s
+            LIMIT 1;
+        """, (target_pattern, norm_ip))
+    else:
+        cur.execute("""
+            SELECT id FROM app_suppressions
+            WHERE application_id = %s AND LOWER(target_pattern) = LOWER(%s) AND COALESCE(source_ip, '') = %s
+            LIMIT 1;
+        """, (target_aid, target_pattern, norm_ip))
+    existing = cur.fetchone()
+    if existing:
+        eid = existing["id"] if isinstance(existing, dict) else existing[0]
+        if overwrite_reason:
+            cur.execute("""
+                UPDATE app_suppressions
+                SET reason = %s, created_by = %s, is_global = %s, created_at = NOW()
+                WHERE id = %s;
+            """, (reason, created_by, glob_flag, eid))
+        return eid
+    cur.execute("""
+        INSERT INTO app_suppressions (application_id, target_pattern, source_ip, is_global, reason, created_by)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING id;
+    """, (target_aid, target_pattern, norm_ip, glob_flag, reason, created_by))
+    row = cur.fetchone()
+    return (row["id"] if isinstance(row, dict) else row[0]) if row else None
+
 def get_app_suppressions_patterns(app_id: int):
     global _app_suppressions_cache, _app_suppressions_last_fetch
     now = time.time()
@@ -18291,28 +18463,38 @@ def get_app_suppressions_patterns(app_id: int):
         if conn:
             try:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT application_id, target_pattern FROM app_suppressions;")
-                    new_cache = {}
+                    cur.execute("SELECT application_id, target_pattern, COALESCE(source_ip, '') AS source_ip, COALESCE(is_global, FALSE) AS is_global FROM app_suppressions;")
+                    new_cache = {"__global__": []}
                     for r in cur.fetchall():
                         aid = r["application_id"]
                         pat = (r["target_pattern"] or "").lower().strip()
+                        sip = (r.get("source_ip") or "").strip()
+                        is_g = bool(r.get("is_global")) or (aid is None)
                         if pat:
-                            new_cache.setdefault(aid, []).append(pat)
+                            entry = (pat, sip)
+                            if is_g:
+                                new_cache["__global__"].append(entry)
+                            else:
+                                new_cache.setdefault(aid, []).append(entry)
                     _app_suppressions_cache = new_cache
                     _app_suppressions_last_fetch = now
             except Exception:
                 pass
             finally:
                 conn.close()
-    return _app_suppressions_cache.get(app_id, [])
+    return _app_suppressions_cache.get(app_id, []) + _app_suppressions_cache.get("__global__", [])
 
-def is_path_suppressed(app_id: int, path: str) -> bool:
+def is_path_suppressed(app_id: int, path: str, client_ip: str = None) -> bool:
     patterns = get_app_suppressions_patterns(app_id)
-    if not patterns:
+    if not patterns or not path:
         return False
-    p_lower = path.lower()
-    for pat in patterns:
-        if pat in p_lower:
+    p_lower = str(path).lower()
+    for item in patterns:
+        if isinstance(item, tuple):
+            pat, rule_ip = item
+        else:
+            pat, rule_ip = item, ""
+        if pat and pat in p_lower and _ip_matches_suppression(rule_ip, client_ip):
             return True
     return False
 
@@ -19471,6 +19653,9 @@ def api_app_events(request: Request, payload: dict = Body(...)):
                 why_t = f"Application rate limiter blocked repeated OTP SMS triggers from IP {edge_ip or 'unknown'}."
                 edge_path = str(ev.get("file") or "/otp")[:500]
 
+            if edge_path and is_path_suppressed(actual_app_id, edge_path, edge_ip):
+                continue
+
             ev_safe = dict(ev, line=edge_msg)
             bulk_events.append((
                 now_dt, actual_app_id, comp_id, node_name, source_type, edge_ev_type,
@@ -19606,7 +19791,7 @@ def api_app_events(request: Request, payload: dict = Body(...)):
             clean_path = raw_path.split("?")[0].lower()
             if STATIC_EXT_RE.search(clean_path) and sev == "info" and status_code in (200, 304):
                 continue
-            if is_path_suppressed(actual_app_id, raw_path):
+            if is_path_suppressed(actual_app_id, raw_path, c_ip):
                 continue
 
             if sev == "info" and ev_type in ("HTTP_ACCESS", "HTTP_REQUEST"):
@@ -19833,6 +20018,9 @@ def api_app_events(request: Request, payload: dict = Body(...)):
 
             if ev_type in ("APP_LOG", "APP_WARN", "APP_EXCEPTION") and sev == "info" and not cat_user and not cat_ip:
                 continue
+
+        if url_path and is_path_suppressed(actual_app_id, url_path, cat_ip):
+            continue
 
         ev_safe = dict(ev, line=redact_sensitive_params(raw_line)) if isinstance(ev, dict) else ev
         payload_json = psycopg2.extras.Json(ev_safe) if sev in ("medium", "high", "critical") else None
@@ -20074,7 +20262,9 @@ def parse_timeframe_range(timeframe: str, from_date: str = None, to_date: str = 
     """
     now_utc = datetime.now(timezone.utc)
     tf = (timeframe or "7d").lower()
-    if tf == "1h":
+    if tf == "all":
+        return datetime(1970, 1, 1, tzinfo=timezone.utc), now_utc, "All Time"
+    elif tf == "1h":
         return now_utc - timedelta(hours=1), now_utc, "Last 1 Hour"
     elif tf == "3h":
         return now_utc - timedelta(hours=3), now_utc, "Last 3 Hours"
@@ -20849,19 +21039,22 @@ def api_close_app_events(request: Request, app_id: int, payload: dict = Body(...
 
                 # Optional suppression: auto-add unique paths to app exclusions
                 if suppress:
+                    suppress_ip_only = bool(payload.get("suppress_ip_only", False))
+                    suppress_global = bool(payload.get("suppress_global", False))
                     cur.execute("""
-                        SELECT DISTINCT url_path FROM app_events
+                        SELECT DISTINCT url_path, client_ip FROM app_events
                         WHERE application_id = %s AND id = ANY(%s::bigint[]) AND url_path IS NOT NULL;
                     """, (app_id, int_ids))
                     for r in cur.fetchall():
                         raw_p = (r.get("url_path") or "").split("?")[0].strip()
+                        raw_ip = (r.get("client_ip") or "").strip() if suppress_ip_only else ""
                         if raw_p and len(raw_p) >= 2:
                             try:
-                                cur.execute("""
-                                    INSERT INTO app_suppressions (application_id, target_pattern, reason, created_by)
-                                    VALUES (%s, %s, %s, %s)
-                                    ON CONFLICT (application_id, target_pattern) DO NOTHING;
-                                """, (app_id, raw_p, note or "Suppressed via event closure", user.get("username", "admin")))
+                                _upsert_app_suppression(
+                                    cur, app_id, raw_p, note or "Suppressed via event closure",
+                                    user.get("username", "admin"), source_ip=raw_ip, is_global=suppress_global,
+                                    overwrite_reason=False,
+                                )
                             except Exception:
                                 pass
                     global _app_suppressions_last_fetch
@@ -20923,21 +21116,26 @@ def api_close_app_incidents(request: Request, app_id: int, payload: dict = Body(
 
                 # Optional suppression: auto-add unique step patterns to app exclusions
                 if suppress:
+                    suppress_ip_only = bool(payload.get("suppress_ip_only", False))
+                    suppress_global = bool(payload.get("suppress_global", False))
                     cur.execute("""
-                        SELECT DISTINCT step_summary FROM app_incident_events
-                        WHERE incident_id = ANY(%s::bigint[]);
+                        SELECT DISTINCT e.step_summary, i.client_ip
+                        FROM app_incident_events e
+                        JOIN app_incidents i ON i.id = e.incident_id
+                        WHERE e.incident_id = ANY(%s::bigint[]);
                     """, (int_ids,))
                     for r in cur.fetchall():
                         m_p = re.search(r'[A-Z]+\s+([^?\s]+)', r.get("step_summary") or "")
                         if m_p:
                             pat = m_p.group(1).strip()
+                            raw_ip = (r.get("client_ip") or "").strip() if suppress_ip_only else ""
                             if pat and len(pat) >= 2:
                                 try:
-                                    cur.execute("""
-                                        INSERT INTO app_suppressions (application_id, target_pattern, reason, created_by)
-                                        VALUES (%s, %s, %s, %s)
-                                        ON CONFLICT (application_id, target_pattern) DO NOTHING;
-                                    """, (app_id, pat, note or "Suppressed via incident closure", user.get("username", "admin")))
+                                    _upsert_app_suppression(
+                                        cur, app_id, pat, note or "Suppressed via incident closure",
+                                        user.get("username", "admin"), source_ip=raw_ip, is_global=suppress_global,
+                                        overwrite_reason=False,
+                                    )
                                 except Exception:
                                     pass
                     global _app_suppressions_last_fetch
@@ -21517,7 +21715,7 @@ def api_get_app_rules(request: Request, app_id: int):
 
 @app.get("/api/apps/{app_id}/suppressions")
 def api_get_app_suppressions(request: Request, app_id: int):
-    """Retrieves active path suppression / allowlist patterns for an application."""
+    """Retrieves active path suppression / allowlist patterns (site-specific + global)."""
     user = get_session_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
@@ -21527,13 +21725,22 @@ def api_get_app_suppressions(request: Request, app_id: int):
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT id, application_id, target_pattern, reason, created_by, created_at
+                SELECT id, application_id, target_pattern, COALESCE(source_ip, '') AS source_ip,
+                       COALESCE(is_global, FALSE) AS is_global, reason, created_by, created_at
                 FROM app_suppressions
-                WHERE application_id = %s
-                ORDER BY id DESC;
+                WHERE application_id = %s OR application_id IS NULL OR COALESCE(is_global, FALSE) = TRUE
+                ORDER BY COALESCE(is_global, FALSE) ASC, id DESC;
             """, (app_id,))
             rows = cur.fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                d = dict(r)
+                is_g = bool(d.get("is_global")) or (d.get("application_id") is None)
+                d["is_global"] = is_g
+                d["scope"] = "global" if is_g else "app"
+                d["source_ip"] = (d.get("source_ip") or "").strip()
+                out.append(d)
+            return out
     except Exception as e:
         logger.error(f"Error in api_get_app_suppressions: {e}")
         return []
@@ -21542,32 +21749,43 @@ def api_get_app_suppressions(request: Request, app_id: int):
 
 @app.post("/api/apps/{app_id}/suppressions")
 def api_add_app_suppression(request: Request, app_id: int, payload: dict = Body(...)):
-    """Adds a new endpoint / path suppression pattern for an application."""
+    """Adds a new endpoint / path suppression pattern (optionally scoped by source IP/CIDR and per-app vs global)."""
     user = get_session_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
     pattern = (payload.get("pattern") or payload.get("target_pattern") or "").strip()
+    source_ip = (payload.get("source_ip") or payload.get("client_ip") or "").strip()
+    scope_val = str(payload.get("scope") or "").strip().lower()
+    is_global = bool(payload.get("is_global", False)) or scope_val in ("global", "all", "all_apps")
     reason = (payload.get("reason") or "Application bug / false positive allowlist").strip()
     if not pattern:
         return JSONResponse(status_code=400, content={"status": "error", "message": "Pattern cannot be empty"})
+    if source_ip:
+        try:
+            ipaddress.ip_network(source_ip, strict=False)
+        except Exception:
+            return JSONResponse(status_code=400, content={"status": "error", "message": f"Invalid source IP or CIDR: {source_ip}"})
 
     conn = db.get_db_connection()
     if not conn:
         raise HTTPException(status_code=500, detail="Database unavailable")
     try:
         with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO app_suppressions (application_id, target_pattern, reason, created_by)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (application_id, target_pattern) 
-                DO UPDATE SET reason = EXCLUDED.reason, created_at = NOW()
-                RETURNING id;
-            """, (app_id, pattern, reason, user.get("username", "admin")))
-            row = cur.fetchone()
+            supp_id = _upsert_app_suppression(
+                cur, app_id, pattern, reason, user.get("username", "admin"),
+                source_ip=source_ip, is_global=is_global, overwrite_reason=True,
+            )
             conn.commit()
             global _app_suppressions_last_fetch
             _app_suppressions_last_fetch = 0.0
-            return {"status": "success", "id": row["id"] if row else None, "pattern": pattern}
+            return {
+                "status": "success",
+                "id": supp_id,
+                "pattern": pattern,
+                "source_ip": source_ip,
+                "is_global": is_global,
+                "scope": "global" if is_global else "app",
+            }
     except Exception as e:
         logger.error(f"Error adding app suppression: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -21576,7 +21794,7 @@ def api_add_app_suppression(request: Request, app_id: int, payload: dict = Body(
 
 @app.delete("/api/apps/{app_id}/suppressions/{supp_id}")
 def api_delete_app_suppression(request: Request, app_id: int, supp_id: int):
-    """Deletes an active path suppression rule."""
+    """Deletes an active path suppression rule (site-specific or global)."""
     user = get_session_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
@@ -21585,7 +21803,10 @@ def api_delete_app_suppression(request: Request, app_id: int, supp_id: int):
         raise HTTPException(status_code=500, detail="Database unavailable")
     try:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM app_suppressions WHERE id = %s AND application_id = %s;", (supp_id, app_id))
+            cur.execute("""
+                DELETE FROM app_suppressions
+                WHERE id = %s AND (application_id = %s OR application_id IS NULL OR COALESCE(is_global, FALSE) = TRUE);
+            """, (supp_id, app_id))
             conn.commit()
             global _app_suppressions_last_fetch
             _app_suppressions_last_fetch = 0.0

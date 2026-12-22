@@ -254,6 +254,156 @@ class TestDbExceptionVisibilityAndDashboardStatus(unittest.TestCase):
         self.assertIn("if (shouldOpen) window.expandedEventDetailRows.add(key);", src)
         self.assertIn("else window.expandedEventDetailRows.delete(key);", src)
 
+    def test_app_detail_modal_has_no_stray_ev_id_and_defaults_incidents_all_time(self):
+        modal_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "templates",
+            "app_detail_modal.html",
+        )
+        with open(modal_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        comp_block = src.split("app.components.map(c =>", 1)[1].split(").join('')", 1)[0]
+        self.assertNotIn("ev.id", comp_block, "Overview components renderer must not reference undefined ev.id")
+        users_block = src.split("users.map(u =>", 1)[1].split(").join('')", 1)[0]
+        self.assertNotIn("ev.id", users_block, "Users tab renderer must not reference undefined ev.id")
+        self.assertGreaterEqual(src.count("window.expandedEventDetailRows.has(String(ev.id))"), 1)
+        inc_sel_block = src.split('id="incidents-filter-timeframe"', 1)[1].split("</select>", 1)[0]
+        self.assertIn('<option value="all" selected>All Time</option>', inc_sel_block)
+        self.assertNotIn('value="7d" selected', inc_sel_block)
+        for sel_id in ("events-filter-timeframe", "users-filter-timeframe"):
+            blk = src.split(f'id="{sel_id}"', 1)[1].split("</select>", 1)[0]
+            self.assertIn('<option value="all">All Time</option>', blk)
+        self.assertIn("Show All Telemetry (incl. Info)", src)
+        self.assertIn("Show All Users", src)
+        self.assertIn('id="app-add-exclusion-modal"', src)
+        self.assertIn('id="app-excl-ip"', src)
+        self.assertIn('id="app-excl-global"', src)
+        self.assertIn('id="app-close-suppress-opts"', src)
+
+    def test_parse_timeframe_range_all_time_and_agent_rss_parsing(self):
+        start_dt, end_dt, label = app_module.parse_timeframe_range("all")
+        self.assertEqual(label, "All Time")
+        self.assertEqual(start_dt.year, 1970)
+        self.assertGreater(end_dt, start_dt)
+        self.assertEqual(app_module._parse_optional_mb(36.24), 36.2)
+        self.assertIsNone(app_module._parse_optional_mb(-1))
+        self.assertIsNone(app_module._parse_optional_mb(None))
+
+    def test_app_suppressions_ip_and_global_scope(self):
+        import sqlite3
+        raw_conn = sqlite3.connect(":memory:")
+        raw_conn.row_factory = sqlite3.Row
+        raw_conn.execute("""
+            CREATE TABLE app_suppressions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                application_id INTEGER,
+                rule_id INTEGER,
+                rule_name TEXT,
+                target_pattern TEXT NOT NULL,
+                source_ip TEXT DEFAULT '',
+                is_global INTEGER DEFAULT 0,
+                reason TEXT NOT NULL,
+                expires_at TEXT,
+                created_by TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        class _SqliteCurWrapper:
+            def __init__(self, c):
+                self._c = c.cursor()
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def execute(self, sql, params=()):
+                q = str(sql).replace("%s", "?").replace("NOW()", "CURRENT_TIMESTAMP")
+                self._c.execute(q, params or ())
+            def fetchone(self):
+                r = self._c.fetchone()
+                return dict(r) if r is not None else None
+            def fetchall(self):
+                return [dict(r) for r in self._c.fetchall()]
+
+        class _SqliteConnWrapper:
+            def __init__(self, c):
+                self._c = c
+            def cursor(self):
+                return _SqliteCurWrapper(self._c)
+            def commit(self):
+                self._c.commit()
+            def rollback(self):
+                self._c.rollback()
+            def close(self):
+                pass
+
+        req = MagicMock()
+        orig_cache = dict(app_module._app_suppressions_cache)
+        orig_ts = app_module._app_suppressions_last_fetch
+        try:
+            with patch.object(app_module, "get_session_user", return_value={"username": "tester"}), \
+                 patch.object(app_module.db, "get_db_connection", side_effect=lambda: _SqliteConnWrapper(raw_conn)):
+                bad_ip = app_module.api_add_app_suppression(req, 1, {"pattern": "/stockSummary", "source_ip": "not-an-ip"})
+                self.assertEqual(bad_ip.status_code, 400)
+
+                r1 = app_module.api_add_app_suppression(req, 1, {
+                    "pattern": "/stockSummary",
+                    "source_ip": "10.0.15.20",
+                    "is_global": False,
+                    "reason": "Known internal poller",
+                })
+                self.assertEqual(r1["scope"], "app")
+                self.assertEqual(r1["source_ip"], "10.0.15.20")
+
+                r1_second_ip = app_module.api_add_app_suppression(req, 1, {
+                    "pattern": "/stockSummary",
+                    "source_ip": "10.0.15.21",
+                    "is_global": False,
+                    "reason": "Second poller",
+                })
+                self.assertNotEqual(r1["id"], r1_second_ip["id"])
+
+                r_path_only = app_module.api_add_app_suppression(req, 1, {
+                    "pattern": "/healthz",
+                    "source_ip": "",
+                    "is_global": False,
+                })
+                self.assertEqual(r_path_only["scope"], "app")
+
+                r_glob = app_module.api_add_app_suppression(req, 1, {
+                    "pattern": "/getApiAndOperationSettingDetails",
+                    "source_ip": "192.168.10.0/24",
+                    "is_global": True,
+                })
+                self.assertEqual(r_glob["scope"], "global")
+
+                app1_list = app_module.api_get_app_suppressions(req, 1)
+                self.assertEqual(len(app1_list), 4)
+                app2_list = app_module.api_get_app_suppressions(req, 2)
+                self.assertEqual(len(app2_list), 1)
+                self.assertEqual(app2_list[0]["scope"], "global")
+
+                app_module._app_suppressions_last_fetch = 0.0
+                self.assertTrue(app_module.is_path_suppressed(1, "/api/stockSummary?id=1", "10.0.15.20"))
+                self.assertTrue(app_module.is_path_suppressed(1, "/api/stockSummary?id=1", "10.0.15.21"))
+                self.assertFalse(app_module.is_path_suppressed(1, "/api/stockSummary?id=1", "10.0.15.99"))
+                self.assertFalse(app_module.is_path_suppressed(1, "/api/stockSummary?id=1", None))
+                self.assertFalse(app_module.is_path_suppressed(2, "/api/stockSummary?id=1", "10.0.15.20"))
+
+                self.assertTrue(app_module.is_path_suppressed(1, "/healthz", "203.0.113.5"))
+                self.assertFalse(app_module.is_path_suppressed(2, "/healthz", "203.0.113.5"))
+
+                self.assertTrue(app_module.is_path_suppressed(2, "/getApiAndOperationSettingDetails", "192.168.10.45"))
+                self.assertFalse(app_module.is_path_suppressed(2, "/getApiAndOperationSettingDetails", "8.8.8.8"))
+
+                app_module.api_delete_app_suppression(req, 2, r_glob["id"])
+                app_module._app_suppressions_last_fetch = 0.0
+                self.assertFalse(app_module.is_path_suppressed(2, "/getApiAndOperationSettingDetails", "192.168.10.45"))
+        finally:
+            app_module._app_suppressions_cache = orig_cache
+            app_module._app_suppressions_last_fetch = orig_ts
+            raw_conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

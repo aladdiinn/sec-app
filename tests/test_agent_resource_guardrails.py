@@ -298,6 +298,143 @@ class TestAgentResourceGuardrails(unittest.TestCase):
         self.assertEqual(app_collector.COLLECTOR_VERSION, "1.9.1")
         self.assertGreater(app_collector._parse_ver_tuple("1.9.10"), app_collector._parse_ver_tuple("1.9.1"))
 
+    def test_self_memory_reader_and_bounded_agent_caches(self):
+        """Verify zero-subprocess agent self-memory reporting and hard bounds on all module-level caches."""
+        ns, _ = _extract_setup_agent_module()
+        with tempfile.TemporaryDirectory() as td:
+            status_p = os.path.join(td, "status")
+            cg_p = os.path.join(td, "memory.current")
+            with open(status_p, "w", encoding="utf-8") as fh:
+                fh.write("Name:\tpython3\nVmRSS:\t   36864 kB\nThreads:\t3\n")
+            with open(cg_p, "w", encoding="utf-8") as fh:
+                fh.write(str(50 * 1024 * 1024) + "\n")
+
+            self.assertEqual(agent_extracted._get_agent_self_memory(status_p, (cg_p,)), (36.0, 50.0))
+            self.assertEqual(ns["_get_agent_self_memory"](status_p, (cg_p,)), (36.0, 50.0))
+            self.assertEqual(agent_extracted._get_agent_self_memory(os.path.join(td, "missing"), ()), (None, None))
+
+        sent = []
+        with patch.object(agent_extracted, "_get_agent_self_memory", return_value=(38.4, 49.2)), \
+             patch.object(agent_extracted, "get_cpu_percent", return_value=1.2), \
+             patch.object(agent_extracted, "get_memory_percent", return_value=45.0), \
+             patch.object(agent_extracted, "get_disk_percent", return_value=30.0), \
+             patch.object(agent_extracted, "send_agent_request", side_effect=lambda ep, data=None, **kw: sent.append(json.loads(data.decode())) or b'{"ok":true}'):
+            hb = agent_extracted.HeartbeatThread()
+            self.assertTrue(hb.send_heartbeat_once())
+        self.assertEqual(sent[0]["agent_rss_mb"], 38.4)
+        self.assertEqual(sent[0]["agent_cgroup_mb"], 49.2)
+
+        for i in range(90):
+            agent_extracted._record_log_gap(f"/var/log/app-{i}.log", 1024 + i)
+        self.assertLessEqual(len(agent_extracted._pending_log_gaps), 64)
+
+        orig_js = dict(agent_extracted._journal_seen)
+        orig_jp = set(agent_extracted._journal_primed)
+        orig_db_rc = dict(agent_extracted._db_rate_counters)
+        orig_q = list(agent_extracted.task_results_queue)
+        orig_tls = dict(agent_extracted._TLS_CTX_CACHE)
+        orig_unsup = dict(agent_extracted._unsupported_endpoints)
+        try:
+            agent_extracted._journal_seen.clear()
+            agent_extracted._journal_primed.clear()
+            for i in range(45):
+                agent_extracted._filter_unseen_journal_lines(f"unit-{i}", ["line-1"])
+            self.assertLessEqual(len(agent_extracted._journal_seen), 32)
+
+            agent_extracted._db_rate_counters.clear()
+            for i in range(300):
+                agent_extracted._check_db_rate_limit("pg:5432", "PG_CONNECTION", f"sub-{i}")
+            self.assertLessEqual(len(agent_extracted._db_rate_counters), 256)
+
+            agent_extracted.task_results_queue.clear()
+            for i in range(130):
+                agent_extracted._queue_task_result({"task_id": i})
+            self.assertEqual(len(agent_extracted.task_results_queue), 100)
+            self.assertEqual(agent_extracted.task_results_queue[0]["task_id"], 30)
+
+            agent_extracted._TLS_CTX_CACHE.clear()
+            with tempfile.TemporaryDirectory() as td:
+                for i in range(12):
+                    fake_ca = os.path.join(td, f"ca-{i}.pem")
+                    with open(fake_ca, "w", encoding="utf-8") as cf:
+                        cf.write("dummy")
+                    with patch.object(agent_extracted.ssl, "create_default_context", return_value=f"ctx-{i}"):
+                        agent_extracted._build_ssl_context({"CA_BUNDLE": fake_ca, "ALLOW_INSECURE_TLS": False})
+            self.assertLessEqual(len(agent_extracted._TLS_CTX_CACHE), 8)
+
+            agent_extracted._unsupported_endpoints.clear()
+            import urllib.error
+            err_404 = urllib.error.HTTPError("https://soc.local/api/x", 404, "Not Found", {}, None)
+            with patch.object(agent_extracted.urllib.request, "urlopen", side_effect=err_404):
+                for i in range(40):
+                    agent_extracted.send_agent_request(f"/api/test/missing-{i}", data=b"{}")
+            self.assertLessEqual(len(agent_extracted._unsupported_endpoints), 32)
+        finally:
+            agent_extracted._journal_seen.clear()
+            agent_extracted._journal_seen.update(orig_js)
+            agent_extracted._journal_primed.clear()
+            agent_extracted._journal_primed.update(orig_jp)
+            agent_extracted._db_rate_counters.clear()
+            agent_extracted._db_rate_counters.update(orig_db_rc)
+            agent_extracted.task_results_queue[:] = orig_q
+            agent_extracted._TLS_CTX_CACHE.clear()
+            agent_extracted._TLS_CTX_CACHE.update(orig_tls)
+            agent_extracted._unsupported_endpoints.clear()
+            agent_extracted._unsupported_endpoints.update(orig_unsup)
+
+    def test_noisy_server_alert_dedup_and_proc_conn_thresholds(self):
+        """Verify 1h dedup on noisy server telemetry and tuned Process Connection Anomaly warm-up & caps."""
+        orig_dedup = dict(app_module._dedup_alerts_cache)
+        orig_baselines = {k: dict(v) for k, v in app_module._process_conn_baselines.items()}
+        fired = []
+        try:
+            app_module._dedup_alerts_cache.clear()
+            app_module._process_conn_baselines.clear()
+            now_box = [10000.0]
+
+            with patch.object(app_module.time, "time", side_effect=lambda: now_box[0]), \
+                 patch.object(app_module.db, "is_server_in_maintenance", return_value=False), \
+                 patch.object(app_module, "_is_suppressed", return_value=False), \
+                 patch.object(app_module.db, "log_alert", side_effect=lambda *a, **kw: fired.append((a, kw))):
+                for atype in ("PROC_CONN_SPIKE_java", "LOG_BACKLOG_GAP_test", "HIGH_CPU_42", "HIGH_MEM_42"):
+                    app_module._create_alert_dedup(77, atype, "warning", "T", "M")
+                self.assertEqual(len(fired), 4)
+
+                now_box[0] = 11800.0  # +30 min (< 3600s) -> must suppress
+                for atype in ("PROC_CONN_SPIKE_java", "LOG_BACKLOG_GAP_test", "HIGH_CPU_42", "HIGH_MEM_42"):
+                    app_module._create_alert_dedup(77, atype, "warning", "T", "M")
+                self.assertEqual(len(fired), 4)
+
+                now_box[0] = 13605.0  # > 3600s -> allowed again
+                app_module._create_alert_dedup(77, "PROC_CONN_SPIKE_java", "warning", "T", "M")
+                self.assertEqual(len(fired), 5)
+
+            alerts_proc = []
+            with patch.object(app_module.db, "get_db_connection", return_value=None), \
+                 patch.object(app_module, "_is_rule_enabled", return_value=True), \
+                 patch.object(app_module, "_create_alert_dedup", side_effect=lambda sid, atype, *r: alerts_proc.append(atype)):
+                # Warm-up below 40 samples + moderate java pooled burst (200 < 500) must not alert
+                for _ in range(35):
+                    app_module._check_network_and_connections(99, {"network_rx_bytes": 1, "network_tx_bytes": 1, "process_connections": [{"process": "java", "connections": 15}]})
+                app_module._check_network_and_connections(99, {"network_rx_bytes": 1, "network_tx_bytes": 1, "process_connections": [{"process": "java", "connections": 200}]})
+                self.assertEqual(alerts_proc, [])
+
+                # Finish warm-up >= 40 samples, then spike java to 650 (> 500 and > 6x baseline) -> alerts once
+                for _ in range(10):
+                    app_module._check_network_and_connections(99, {"network_rx_bytes": 1, "network_tx_bytes": 1, "process_connections": [{"process": "java", "connections": 15}]})
+                app_module._check_network_and_connections(99, {"network_rx_bytes": 1, "network_tx_bytes": 1, "process_connections": [{"process": "java", "connections": 650}]})
+                self.assertEqual(alerts_proc, ["PROC_CONN_SPIKE_java"])
+
+                # Per-server process baseline map must cap at 128 keys
+                many = [{"process": f"proc-{i}", "connections": 2} for i in range(160)]
+                app_module._check_network_and_connections(99, {"network_rx_bytes": 1, "network_tx_bytes": 1, "process_connections": many})
+                self.assertLessEqual(len(app_module._process_conn_baselines[99]), 128)
+        finally:
+            app_module._dedup_alerts_cache.clear()
+            app_module._dedup_alerts_cache.update(orig_dedup)
+            app_module._process_conn_baselines.clear()
+            app_module._process_conn_baselines.update(orig_baselines)
+
 
 if __name__ == "__main__":
     unittest.main()

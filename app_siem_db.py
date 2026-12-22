@@ -346,6 +346,8 @@ def init_app_siem_schema(conn, schema_snapshot=None):
                 rule_id INTEGER REFERENCES app_rules(id) ON DELETE CASCADE,
                 rule_name VARCHAR(255),
                 target_pattern TEXT NOT NULL,
+                source_ip VARCHAR(64) DEFAULT '',
+                is_global BOOLEAN DEFAULT FALSE,
                 reason TEXT NOT NULL,
                 expires_at TIMESTAMPTZ,
                 created_by VARCHAR(100),

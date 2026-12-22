@@ -178,6 +178,8 @@ def _build_ssl_context(cfg=None):
             ctx = ssl.create_default_context(cafile=ca_bundle)
         else:
             ctx = ssl.create_default_context()
+        while len(_TLS_CTX_CACHE) >= 8:
+            _TLS_CTX_CACHE.pop(next(iter(_TLS_CTX_CACHE)), None)
         _TLS_CTX_CACHE[cache_key] = ctx
         return ctx
     except Exception:
@@ -227,6 +229,8 @@ def send_agent_request(endpoint, data=None, headers=None, timeout=10):
                 return res_bytes
         except urllib.error.HTTPError as e:
             if e.code == 404:
+                while len(_unsupported_endpoints) >= 32:
+                    _unsupported_endpoints.pop(next(iter(_unsupported_endpoints)), None)
                 _unsupported_endpoints[endpoint] = time.time() + 300
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 print(f"[{now_str}] [{APP_BRAND} Agent] Endpoint '{endpoint}' not found on server (HTTP 404). Backing off for 300s.", flush=True)
@@ -317,6 +321,42 @@ def notify_systemd_watchdog():
     """
     notify_systemd("WATCHDOG=1")
 
+def _bound_dict_fifo(d, max_keys):
+    """Evict oldest inserted entries in-place when a dict cache exceeds max_keys."""
+    while len(d) > max_keys:
+        d.pop(next(iter(d)), None)
+
+def _get_agent_self_memory(proc_status_path="/proc/self/status", cgroup_paths=None):
+    """Return (rss_mb, cgroup_mb) for this agent process without spawning subprocesses."""
+    rss_mb = None
+    cg_mb = None
+    try:
+        with open(proc_status_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        rss_mb = round(int(parts[1]) / 1024.0, 1)
+                    break
+    except Exception:
+        pass
+    cg_candidates = cgroup_paths if cgroup_paths is not None else (
+        "/sys/fs/cgroup/system.slice/securepulse.service/memory.current",
+        "/sys/fs/cgroup/system.slice/securepulse-agent.service/memory.current",
+        "/sys/fs/cgroup/memory/system.slice/securepulse.service/memory.usage_in_bytes",
+    )
+    try:
+        for cg_path in cg_candidates:
+            if os.path.exists(cg_path):
+                with open(cg_path, "r", encoding="utf-8", errors="ignore") as cf:
+                    raw = cf.read().strip()
+                if raw.isdigit():
+                    cg_mb = round(int(raw) / (1024.0 * 1024.0), 1)
+                    break
+    except Exception:
+        pass
+    return rss_mb, cg_mb
+
 class HeartbeatThread(threading.Thread):
     """
     Dedicated background thread that sends heartbeat metrics (CPU, RAM, Disk, Machine ID)
@@ -334,6 +374,7 @@ class HeartbeatThread(threading.Thread):
             cpu = get_cpu_percent()
             mem = get_memory_percent()
             disk = get_disk_percent()
+            self_rss_mb, self_cg_mb = _get_agent_self_memory()
             mid = get_machine_id()
             tok = str(AGENT_TOKEN) if (AGENT_TOKEN and not str(AGENT_TOKEN).startswith("$")) else ""
             sid = ASSIGNED_SERVER_ID
@@ -357,6 +398,8 @@ class HeartbeatThread(threading.Thread):
                 "cpu_percent": cpu,
                 "memory_percent": mem,
                 "disk_percent": disk,
+                "agent_rss_mb": self_rss_mb,
+                "agent_cgroup_mb": self_cg_mb,
                 "degraded_collectors": deg_map,
                 "cpu_backoff": _cpu_backoff_active,
                 "timestamp": time.time()
@@ -396,6 +439,12 @@ _stopped_service_since = {}
 seen_nonces = set()
 task_results_queue = []
 last_service_discovery = 0
+
+def _queue_task_result(item, max_items=100):
+    """Append a task result while keeping the offline queue bounded."""
+    task_results_queue.append(item)
+    if len(task_results_queue) > max_items:
+        del task_results_queue[:-max_items]
 
 _EDGE_FLAG_RE = re.compile(r'(--(?:password|passwd|secret|token|api[-_]?key|auth)\s*[=\s]\s*)([^\s\'"]+)', re.IGNORECASE)
 _EDGE_KV_RE = re.compile(r'((?:entered[_-]?mob[_-]?otp|otp|password|passwd|pass|secret|api_?key|access_?key|secret_?key|aws_secret_access_key|pgpassword|mysql_pwd|redis_password|mongo_initdb_root_password|token|jsessionid|session(?:_id)?|auth|authorization|(?:(?<![A-Za-z0-9_])pwd(?=\s*=\s*(?!/[^\s]*))))\s*=\s*)([^&\s\'"#,;]+)', re.IGNORECASE)
@@ -767,7 +816,7 @@ def execute_agent_tasks(tasks):
                 "output": "Task rejected: signature expired (replay protection).",
                 "reject_reason": "timestamp_expired", "duration_ms": int((time.time() - t_start) * 1000)
             }
-            task_results_queue.append(res_item)
+            _queue_task_result(res_item)
             report_task_result(res_item)
             continue
 
@@ -777,7 +826,7 @@ def execute_agent_tasks(tasks):
                 "output": "Task rejected: duplicate nonce (replay protection).",
                 "reject_reason": "duplicate_nonce", "duration_ms": int((time.time() - t_start) * 1000)
             }
-            task_results_queue.append(res_item)
+            _queue_task_result(res_item)
             report_task_result(res_item)
             continue
         seen_nonces.add(nonce)
@@ -803,7 +852,7 @@ def execute_agent_tasks(tasks):
                 "output": "Task rejected: invalid HMAC signature.",
                 "reject_reason": "invalid_signature", "duration_ms": int((time.time() - t_start) * 1000)
             }
-            task_results_queue.append(res_item)
+            _queue_task_result(res_item)
             report_task_result(res_item)
             continue
 
@@ -815,7 +864,7 @@ def execute_agent_tasks(tasks):
                 "output": f"Service rescan completed: {len(known_services)} services detected.",
                 "duration_ms": int((time.time() - t_start) * 1000)
             }
-            task_results_queue.append(res_item)
+            _queue_task_result(res_item)
             report_task_result(res_item)
             continue
 
@@ -827,7 +876,7 @@ def execute_agent_tasks(tasks):
                 "output": "Refused: Service '" + str(target_check) + "' is protected and cannot be modified.",
                 "reject_reason": "protected_service", "duration_ms": int((time.time() - t_start) * 1000)
             }
-            task_results_queue.append(res_item)
+            _queue_task_result(res_item)
             report_task_result(res_item)
             continue
 
@@ -839,7 +888,7 @@ def execute_agent_tasks(tasks):
                 "output": "Refused: Illegal shell injection characters in target identifier.",
                 "reject_reason": "shell_injection", "duration_ms": int((time.time() - t_start) * 1000)
             }
-            task_results_queue.append(res_item)
+            _queue_task_result(res_item)
             report_task_result(res_item)
             continue
 
@@ -992,7 +1041,7 @@ def execute_agent_tasks(tasks):
             "output": mask_secrets(output),
             "duration_ms": dur_ms
         }
-        task_results_queue.append(result_item)
+        _queue_task_result(result_item)
         report_task_result(result_item)
 
 def get_hostname():
@@ -1878,6 +1927,15 @@ def auto_discover_log_paths():
                 paths["systemd/postgresql"] = "postgres"
         except: pass
 
+    if len(paths) > 256:
+        priority_types = {"os", "auth", "audit", "postgres", "mysql", "mariadb", "mongodb"}
+        trimmed = {p: lt for p, lt in paths.items() if lt in priority_types or p.startswith("systemd/")}
+        for p, lt in paths.items():
+            if len(trimmed) >= 256:
+                break
+            trimmed.setdefault(p, lt)
+        paths = dict(list(trimmed.items())[:256])
+
     return paths
 
 # FIM (File Integrity Monitor) state
@@ -2684,7 +2742,7 @@ def handle_malware_action(action_data):
         detail = str(e_act)
         print(f"[{APP_BRAND} Agent] Remediation action '{act}' failed on {target_file}: {e_act}", flush=True)
 
-    task_results_queue.append({
+    _queue_task_result({
         "action": act,
         "file_path": target_file,
         "status": res_status,
@@ -2818,6 +2876,8 @@ def _record_log_gap(path, skipped_bytes):
         "skipped_bytes": int(skipped_bytes),
         "message": f"gap skipped {int(skipped_bytes)} bytes in {path}",
     })
+    if len(_pending_log_gaps) > 64:
+        del _pending_log_gaps[:-64]
 
 def _align_tail_offset(f, start_pos):
     if start_pos <= 0:
@@ -3278,6 +3338,10 @@ def _get_tz_offset_seconds():
         return 0
 
 def _filter_unseen_journal_lines(src_key, lines):
+    if src_key not in _journal_seen and len(_journal_seen) >= 32:
+        evict_key = next(iter(_journal_seen))
+        _journal_seen.pop(evict_key, None)
+        _journal_primed.discard(evict_key)
     seen_list = _journal_seen.setdefault(src_key, [])
     seen_set = set(seen_list)
     if src_key not in _journal_primed:
@@ -4226,10 +4290,11 @@ def _is_pg_noise_and_classify(level, block_text):
 def _check_db_rate_limit(instance_id, category, sub_key=""):
     now = time.time()
     key = (instance_id, category, sub_key) if sub_key else (instance_id, category)
-    if len(_db_rate_counters) > 256:
+    if key not in _db_rate_counters and len(_db_rate_counters) >= 256:
         stale = [k for k, v in _db_rate_counters.items() if (now - v[0]) >= 60.0]
         for k in stale:
             _db_rate_counters.pop(k, None)
+        _bound_dict_fifo(_db_rate_counters, 255)
     entry = _db_rate_counters.get(key)
     if not entry or (now - entry[0]) >= 60.0:
         _db_rate_counters[key] = [now, 1, 0]
@@ -4692,6 +4757,7 @@ def main():
 
             mem = _safe_run("memory", get_memory_percent, 0.0)
             disk = _safe_run("disk", get_disk_percent, 0.0)
+            self_rss_mb, self_cg_mb = _get_agent_self_memory()
             procs = _safe_run("processes", get_processes, [])
             ports = _safe_run("ports", get_open_ports, [])
             bash_cmds = _safe_run("bash_commands", get_bash_commands, [])
@@ -4735,6 +4801,8 @@ def main():
                 "cpu_percent": cpu,
                 "memory_percent": mem,
                 "disk_percent": disk,
+                "agent_rss_mb": self_rss_mb,
+                "agent_cgroup_mb": self_cg_mb,
                 "network_rx_bytes": rx,
                 "network_tx_bytes": tx,
                 "processes": procs,
@@ -4767,7 +4835,8 @@ def main():
             res_data = json.loads(res_bytes.decode())
             error_collapser.clear_error("main_telemetry_loop")
             if push_count % 4 == 0:
-                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{APP_BRAND} Agent] Telemetry push active (Server ID: {ASSIGNED_SERVER_ID}, CPU: {cpu}%, RAM: {mem}%)", flush=True)
+                rss_note = f", Agent RSS: {self_rss_mb}MB" if self_rss_mb is not None else ""
+                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{APP_BRAND} Agent] Telemetry push active (Server ID: {ASSIGNED_SERVER_ID}, CPU: {cpu}%, RAM: {mem}%{rss_note})", flush=True)
             # Commit audit & DB checkpoints and clear delivered log gap notices ONLY on HTTP 200 ACK
             try:
                 commit_audit_checkpoint()

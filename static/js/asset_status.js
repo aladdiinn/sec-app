@@ -462,6 +462,16 @@ function renderCompactAssetCard(s, opts = {}) {
 
     const canAdmin = window.USER_ROLE !== 'normal';
 
+    let rssHtml = '';
+    const rssVal = s.agent_rss_mb != null ? Number(s.agent_rss_mb) : null;
+    if (rssVal !== null && Number.isFinite(rssVal) && rssVal > 0) {
+        const rssColor = rssVal >= 190 ? '#f87171' : (rssVal >= 120 ? '#fbbf24' : '#94a3b8');
+        const cgTip = (s.agent_cgroup_mb != null && Number.isFinite(Number(s.agent_cgroup_mb)))
+            ? ` | cgroup: ${Number(s.agent_cgroup_mb).toFixed(1)} MB`
+            : '';
+        rssHtml = `<span style="margin-left:6px; font-size:10px; color:${rssColor};" title="Agent RSS: ${rssVal.toFixed(1)} MB${_spEsc(cgTip)}">&bull; ${Math.round(rssVal)}MB</span>`;
+    }
+
     return `
     <div id="${cardDomId}" class="sp-card sp-asset-card ${stateClass} fade-in" onclick="openImage3Modal(${id})">
         <div class="sp-card-head">
@@ -478,7 +488,7 @@ function renderCompactAssetCard(s, opts = {}) {
         <div class="sp-card-sub">
             <span class="sp-sub-ip" title="${ip}">${ip}</span>
             <span class="sp-sep">|</span>
-            <span class="sp-sub-ver"><span>v${_spEsc(rawAgentV)}</span>${upHtml}</span>
+            <span class="sp-sub-ver"><span>v${_spEsc(rawAgentV)}</span>${rssHtml}${upHtml}</span>
         </div>
 
         <div class="sp-metric-box sp-metric-2">
