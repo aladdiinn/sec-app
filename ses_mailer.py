@@ -1308,7 +1308,7 @@ def send_test_email(target_recipient: str = None, force: bool = False):
     if not rcpt:
         return {"ok": False, "error": "No recipient email address specified or configured"}
 
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    timestamp = datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M:%S UTC")
     subject = f"[BSMART SOC] SES Verification Test Email ({timestamp})"
     html_body = build_test_email_html(sender=sender, rcpt=rcpt, region=cfg.get("region", "us-east-1"), timestamp=timestamp)
 

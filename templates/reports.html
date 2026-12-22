@@ -902,7 +902,7 @@
             renderPDF(
                 typeHeaders[type],
                 "Security Operations Posture & Control Assessment",
-                `Generated: ${now.toISOString()}\nReporting Scope: Monitored Production Assets\nIntegrity Hash: ${btoa(now.getTime() + alerts.length + type).substring(0, 64)}`,
+                `Generated: ${formatSocDateTime(now)}\nReporting Scope: Monitored Production Assets\nIntegrity Hash: ${btoa(now.getTime() + alerts.length + type).substring(0, 64)}`,
                 content,
                 false
             );
@@ -978,7 +978,7 @@
             renderPDF(
                 "CHAIN OF CUSTODY FORENSICS EVIDENCE",
                 `Case #${c.id}: ${c.title}`,
-                `Export Timestamp: ${now.toISOString()}\nDocument SHA-256 Digest: ${documentDigest}`,
+                `Export Timestamp: ${formatSocDateTime(now)}\nDocument SHA-256 Digest: ${documentDigest}`,
                 content,
                 false
             );
@@ -1047,7 +1047,7 @@
             renderPDF(
                 res.title || 'Executive Security Posture Audit',
                 "Custom Executive Report",
-                `Date Range: ${payload.date_from} to ${payload.date_to}\nGenerated: ${new Date().toISOString()}`,
+                `Date Range: ${formatSocDate(payload.date_from)} to ${formatSocDate(payload.date_to)}\nGenerated: ${formatSocDateTime(new Date())}`,
                 content,
                 isPreview
             );
@@ -1175,7 +1175,7 @@
             renderPDF(
                 `Server Alert Report: ${server.hostname || server.name}`,
                 `Server IP: ${server.ip_address || server.ip || 'Unknown'} | Project ID: ${server.project_id || 'Unassigned'} | Alerts: ${serverAlerts.length}`,
-                `Timeframe: ${timeframeLabel}\nTotal Alerts Logged: ${serverAlerts.length}\nGenerated: ${new Date().toISOString()}`,
+                `Timeframe: ${timeframeLabel}\nTotal Alerts Logged: ${serverAlerts.length}\nGenerated: ${formatSocDateTime(new Date())}`,
                 content,
                 isPreview
             );
@@ -1361,7 +1361,7 @@
             renderPDF(
                 `Malware Defense Report (${escapeHtml(data.period || '')})`,
                 `Project: ${escapeHtml(projId === 'all' ? 'All' : projId)} | Server: ${escapeHtml(serverId === 'all' ? 'All' : serverId)}`,
-                `Generated: ${new Date().toISOString()}\nFiles Inspected: ${(m.total_files_inspected || 0).toLocaleString()}\nActive Threats: ${m.active_threats || 0}`,
+                `Generated: ${formatSocDateTime(new Date())}\nFiles Inspected: ${(m.total_files_inspected || 0).toLocaleString()}\nActive Threats: ${m.active_threats || 0}`,
                 content,
                 isPreview
             );
@@ -2003,7 +2003,7 @@
             const reportTitle = `Website Security Audit: ${app.name || 'Website'}`;
             const reportSubtitle = `Target: ${app.primary_url || 'N/A'} | Environment: ${(app.environment || 'production').toUpperCase()} | Project: ${app.project_name || 'Global'}`;
             const reportMeta = `Timeframe: ${data.range_label || timeframe}
-Generated: ${new Date().toISOString()}
+Generated: ${formatSocDateTime(new Date())}
 Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
 
             renderPDF(reportTitle, reportSubtitle, reportMeta, content, isPreview);
@@ -2108,7 +2108,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
                 </div>
             `;
 
-            renderPDF('Security Incidents Selection Report', `Selected Records (${selected.length})`, `Generated: ${new Date().toISOString()}`, content, true);
+            renderPDF('Security Incidents Selection Report', `Selected Records (${selected.length})`, `Generated: ${formatSocDateTime(new Date())}`, content, true);
         } catch (e) {
             showToast('Failed to load selected incidents report: ' + e.message, 'error');
         }
@@ -2158,7 +2158,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
                 </div>
             `;
 
-            renderPDF('Vulnerability Findings Selection Report', `Selected CVE Records (${selected.length})`, `Generated: ${new Date().toISOString()}`, content, true);
+            renderPDF('Vulnerability Findings Selection Report', `Selected CVE Records (${selected.length})`, `Generated: ${formatSocDateTime(new Date())}`, content, true);
         } catch(e) {
             showToast('Failed to load selected vulnerabilities report: ' + e.message, 'error');
         }
@@ -2423,7 +2423,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
         renderPDF(
             `User Audit Report (${escapeHtml(data.range_label || '')})`,
             `Project: ${escapeHtml(String(data.project_id || 'All'))} | Server: ${escapeHtml(String(data.server_id || 'All'))} | User: ${escapeHtml(String(data.user_filter || 'All'))}`,
-            `Generated: ${new Date().toISOString()}\nSessions: ${data.total_rows || 0} (${data.active_sessions || 0} active)`,
+            `Generated: ${formatSocDateTime(new Date())}\nSessions: ${data.total_rows || 0} (${data.active_sessions || 0} active)`,
             html,
             isPreview
         );
@@ -2831,7 +2831,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
             </div>`;
             const srvLbl = data.server ? `${data.server.hostname} (${data.server.ip})` : 'All Scoped Servers';
             const portLbl = data.port_filter ? `Port ${data.port_filter}` : 'All Running DBs';
-            renderPDF(`Database SIEM Security Report (${escapeHtml(data.timeframe_label || '')})`, `Server: ${escapeHtml(srvLbl)} | DB Scope: ${escapeHtml(portLbl)}`, `Generated: ${new Date().toISOString()}`, html, isPreview);
+            renderPDF(`Database SIEM Security Report (${escapeHtml(data.timeframe_label || '')})`, `Server: ${escapeHtml(srvLbl)} | DB Scope: ${escapeHtml(portLbl)}`, `Generated: ${formatSocDateTime(new Date())}`, html, isPreview);
         } catch (err) {
             showToast(err.message || 'DB SIEM report failed', 'error');
         } finally {
@@ -2918,7 +2918,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
                     </table>
                 </div>
             </div>`;
-            renderPDF(`DB Session Audit Report (${escapeHtml(data.timeframe_label || '')})`, `Server: ${escapeHtml(String(data.server_id || 'All'))} | DB User: ${escapeHtml(String(data.user_filter || 'All'))}`, `Generated: ${new Date().toISOString()}`, html, isPreview);
+            renderPDF(`DB Session Audit Report (${escapeHtml(data.timeframe_label || '')})`, `Server: ${escapeHtml(String(data.server_id || 'All'))} | DB User: ${escapeHtml(String(data.user_filter || 'All'))}`, `Generated: ${formatSocDateTime(new Date())}`, html, isPreview);
         } catch (err) {
             showToast(err.message || 'DB Session report failed', 'error');
         } finally {

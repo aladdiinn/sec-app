@@ -404,6 +404,19 @@ class TestDbExceptionVisibilityAndDashboardStatus(unittest.TestCase):
             app_module._app_suppressions_last_fetch = orig_ts
             raw_conn.close()
 
+    def test_standard_dmy_date_formatting_in_templates_and_reports(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "templates", "base.html"), "r", encoding="utf-8") as f:
+            base_src = f.read()
+        self.assertIn("window.SOC_DATE_LOCALE = 'en-GB';", base_src)
+        self.assertIn("window.formatSocDateTime", base_src)
+        self.assertIn("Date.prototype.toLocaleString", base_src)
+        self.assertIn("Date.prototype.toLocaleDateString", base_src)
+        with open(os.path.join(root, "app.py"), "r", encoding="utf-8") as f:
+            app_src = f.read()
+        self.assertIn('strftime("%d/%m/%Y %H:%M:%S UTC")', app_src)
+        self.assertIn("strftime('%d/%m/%Y %H:%M:%S UTC')", app_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -594,8 +594,9 @@ window.expandedEventDetailRows = window.expandedEventDetailRows || new Set();
 
 function formatAppDateTime(val) {
     if (!val) return '';
+    if (typeof window.formatSocDateTime === 'function') return window.formatSocDateTime(val);
     const d = new Date(val);
-    return isNaN(d.getTime()) ? String(val) : d.toLocaleString();
+    return isNaN(d.getTime()) ? String(val) : d.toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true }).replace(/\b(am|pm)\b/g, m => m.toUpperCase());
 }
 
 // Modal Open & Close
@@ -1779,7 +1780,7 @@ async function generateTabReport(tab, isPreview=false) {
         const selNote = selectedIds.length > 0 ? ` | Selected Rows: ${selectedIds.length}` : '';
         const reportSubtitle = `Target: ${app.primary_url || '-'} | Environment: ${(app.environment || 'production').toUpperCase()}${selNote}`;
         const reportMeta = `Timeframe: ${data.range_label || tf}
-Generated: ${new Date().toISOString()}`;
+Generated: ${formatAppDateTime(new Date())}`;
 
         renderAppDetailPDF(reportTitle, reportSubtitle, reportMeta, content, isPreview);
 
@@ -1870,7 +1871,7 @@ async function generateSelectedReport(tab, isPreview=false) {
         const reportTitle = `${app.name || 'Application'} - Forensic Incident Explanations`;
         const reportSubtitle = `Target: ${app.primary_url || '-'} | Selected Records: ${explanations.length}`;
         const reportMeta = `Report Type: Forensic Item Explanations
-Generated: ${new Date().toISOString()}`;
+Generated: ${formatAppDateTime(new Date())}`;
 
         renderAppDetailPDF(reportTitle, reportSubtitle, reportMeta, content, isPreview);
 

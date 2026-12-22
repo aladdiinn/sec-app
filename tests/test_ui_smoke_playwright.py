@@ -799,6 +799,44 @@ class TestPlaywrightUISmoke(unittest.TestCase):
 
         self._assert_clean_page(ctx, page, errs, s500, "Light theme contrast and modal tab layout")
 
+    def test_12_standard_dmy_date_format(self):
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        page.goto(f"{self.base_url}/dashboard", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => typeof window.formatSocDateTime === 'function' && typeof formatAppDateTime === 'function'", timeout=10000)
+
+        res = page.evaluate("""() => {
+            const d1 = new Date(2026, 11, 22, 10, 31, 57);
+            const d2 = new Date(2026, 11, 11, 18, 31, 6);
+            return {
+                loc1: d1.toLocaleString(),
+                loc2: d2.toLocaleString(),
+                date1: d1.toLocaleDateString(),
+                date2: d2.toLocaleDateString(),
+                socDt2: window.formatSocDateTime(d2),
+                socD2: window.formatSocDate('2026-12-11'),
+                appDt2: formatAppDateTime(d2),
+                numStr: (12345).toLocaleString('en-US'),
+            };
+        }""")
+        self.assertTrue(res["loc1"].startswith("22/12/2026,"), res)
+        self.assertIn("AM", res["loc1"])
+        self.assertTrue(res["loc2"].startswith("11/12/2026,"), res)
+        self.assertIn("PM", res["loc2"])
+        self.assertEqual(res["date1"], "22/12/2026")
+        self.assertEqual(res["date2"], "11/12/2026")
+        self.assertEqual(res["socD2"], "11/12/2026")
+        self.assertEqual(res["socDt2"], res["appDt2"])
+        self.assertTrue(res["appDt2"].startswith("11/12/2026,"), res)
+        self.assertEqual(res["numStr"], "12,345")
+
+        page.goto(f"{self.base_url}/db-siem", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => document.getElementById('dbs-sess-show-auto') !== null", timeout=10000)
+        page.click("#dbs-sess-show-auto")
+        page.wait_for_function("() => document.getElementById('dbs-sessions-tbody')?.innerText.includes('mdm_deployment')", timeout=8000)
+        tbody_text = page.inner_text("#dbs-sessions-tbody")
+        self.assertRegex(tbody_text, r"\b\d{2}/\d{2}/20\d{2},\s")
+        self._assert_clean_page(ctx, page, errs, s500, "Standard DD/MM/YYYY date formatting")
+
 
 if __name__ == "__main__":
     unittest.main()

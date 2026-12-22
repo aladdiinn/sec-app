@@ -8605,7 +8605,7 @@ def api_server_scan_malware(server_id: int, request: Request):
         is_offline = True
 
     if is_offline:
-        last_str = last_seen.strftime('%Y-%m-%d %H:%M:%S') if (last_seen and isinstance(last_seen, datetime)) else "unknown"
+        last_str = last_seen.strftime('%d/%m/%Y %H:%M:%S') if (last_seen and isinstance(last_seen, datetime)) else "unknown"
         return JSONResponse(status_code=400, content={
             "status": "error",
             "ok": False,
@@ -16577,7 +16577,7 @@ async def api_export_server_report(server_id: int):
     <body onload="window.print()">
         <h1>Asset Security Audit Report</h1>
         <p><strong>Hostname:</strong> {server.get('hostname')} | <strong>IP:</strong> {server.get('ip')} | <strong>Status:</strong> {server.get('status')}</p>
-        <p><strong>Generated At:</strong> {datetime.now().strftime('%Y-%m-%d %H:%M:%S UTC')}</p>
+        <p><strong>Generated At:</strong> {datetime.now().strftime('%d/%m/%Y %H:%M:%S UTC')}</p>
         <h2>Configured Managed Services ({len(services)})</h2>
         <ul>
             {"".join(f"<li><strong>{s.get('name')}</strong> (User: {s.get('user')}) - Path: {s.get('path')}</li>" for s in services) or "<li>No managed services configured</li>"}
@@ -16585,7 +16585,7 @@ async def api_export_server_report(server_id: int):
         <h2>Recent Security Events ({len(events)})</h2>
         <table>
             <tr><th>Type</th><th>Description</th><th>Severity</th><th>Timestamp</th></tr>
-            {"".join(f"<tr><td>{e.get('event_type')}</td><td>{e.get('description')}</td><td>{e.get('severity')}</td><td>{e.get('created_at')}</td></tr>" for e in events)}
+            {"".join(f"<tr><td>{e.get('event_type')}</td><td>{e.get('description')}</td><td>{e.get('severity')}</td><td>{e.get('created_at').strftime('%d/%m/%Y %H:%M:%S') if hasattr(e.get('created_at'), 'strftime') else e.get('created_at')}</td></tr>" for e in events)}
         </table>
     </body>
     </html>
@@ -18386,7 +18386,7 @@ def trigger_critical_app_incident_email(app_id: int, inc_id: int, title: str, ev
             finally:
                 conn.close()
 
-        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        timestamp = datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M:%S UTC")
         formatted_title = f"{title} [{app_name}]"
         raw_msg = f"Application: {app_name} | Node: {node_name} ({role}) | Target Account: {user_name or 'Unauthenticated'} | Attacker IP: {client_ip or 'unknown'} | Event: {payload_sample[:280]}"
 
@@ -21585,7 +21585,7 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
                 )
 
             report_id = f"RPT-APP-{app_id}-{int(time.time())}"
-            gen_time_str = datetime.now(timezone.utc).strftime("%d-%m-%Y %H:%M:%S UTC")
+            gen_time_str = datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M:%S UTC")
             
             crit_count = sum(1 for e in events_data if e.get("severity") == "critical") + sum(1 for i in incidents_data if i.get("severity") == "critical")
             high_count = sum(1 for e in events_data if e.get("severity") == "high") + sum(1 for i in incidents_data if i.get("severity") == "high")
@@ -21630,8 +21630,8 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
                     "project_name": app_data.get("project_name") or "Unassigned"
                 },
                 "range_label": range_label,
-                "start_time": start_dt.strftime("%d-%m-%Y %H:%M:%S UTC"),
-                "end_time": end_dt.strftime("%d-%m-%Y %H:%M:%S UTC"),
+                "start_time": start_dt.strftime("%d/%m/%Y %H:%M:%S UTC"),
+                "end_time": end_dt.strftime("%d/%m/%Y %H:%M:%S UTC"),
                 "generated_at": gen_time_str,
                 "generated_by": user.get("username", "Security Analyst"),
                 "summary": {

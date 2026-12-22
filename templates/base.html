@@ -14,6 +14,48 @@
         var t = localStorage.getItem('bsmart-theme') || localStorage.getItem('sp_theme') || 'dark';
         document.documentElement.setAttribute('data-theme', t);
         window.USER_ROLE = "{{ session.get('user_role', 'normal') }}";
+
+        // Global standard Day/Month/Year (en-GB) date formatting across the entire SOC UI
+        var origDateLocaleStr = Date.prototype.toLocaleString;
+        var origDateOnlyStr = Date.prototype.toLocaleDateString;
+        var origTimeOnlyStr = Date.prototype.toLocaleTimeString;
+        function _useGbLocale(locales) {
+          return locales === undefined || locales === null || (Array.isArray(locales) && locales.length === 0);
+        }
+        function _upperMeridiem(s) {
+          return String(s).replace(/\b(am|pm)\b/g, function(m) { return m.toUpperCase(); });
+        }
+        var _defaultDtOpts = { day: '2-digit', month: '2-digit', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true };
+        var _defaultDOnlyOpts = { day: '2-digit', month: '2-digit', year: 'numeric' };
+        Date.prototype.toLocaleString = function(locales, options) {
+          if (_useGbLocale(locales)) {
+            return _upperMeridiem(origDateLocaleStr.call(this, 'en-GB', options === undefined ? _defaultDtOpts : options));
+          }
+          return origDateLocaleStr.call(this, locales, options);
+        };
+        Date.prototype.toLocaleDateString = function(locales, options) {
+          if (_useGbLocale(locales)) {
+            return origDateOnlyStr.call(this, 'en-GB', options === undefined ? _defaultDOnlyOpts : options);
+          }
+          return origDateOnlyStr.call(this, locales, options);
+        };
+        Date.prototype.toLocaleTimeString = function(locales, options) {
+          if (_useGbLocale(locales)) {
+            return _upperMeridiem(origTimeOnlyStr.call(this, 'en-GB', options));
+          }
+          return origTimeOnlyStr.call(this, locales, options);
+        };
+        window.SOC_DATE_LOCALE = 'en-GB';
+        window.formatSocDateTime = function(val, fallback) {
+          if (val === undefined || val === null || val === '') return fallback !== undefined ? fallback : '';
+          var d = val instanceof Date ? val : new Date(val);
+          return isNaN(d.getTime()) ? String(val) : _upperMeridiem(origDateLocaleStr.call(d, 'en-GB', _defaultDtOpts));
+        };
+        window.formatSocDate = function(val, fallback) {
+          if (val === undefined || val === null || val === '') return fallback !== undefined ? fallback : '';
+          var d = val instanceof Date ? val : new Date(val);
+          return isNaN(d.getTime()) ? String(val) : origDateOnlyStr.call(d, 'en-GB', _defaultDOnlyOpts);
+        };
       })();
     </script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
