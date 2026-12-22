@@ -2887,6 +2887,108 @@ def _run_heavy_data_migrations(conn, cur, is_sqlite: bool = False):
                 except Exception: pass
             logger.debug(f"Archive staging noise cleanup notice: {ex_ar_mig}")
 
+    if is_sqlite or not _has_migration_applied(cur, "20261222_close_os_hex_java_less_snap_port_noise_v1"):
+        try:
+            _ts_now_n2 = "CURRENT_TIMESTAMP" if is_sqlite else "NOW()"
+            _cmp_n2 = "LIKE" if is_sqlite else "ILIKE"
+            _res_true_n2 = "1" if is_sqlite else "TRUE"
+            _unres_cond_n2 = "(is_resolved IS NULL OR is_resolved = 0)" if is_sqlite else "is_resolved IS NOT TRUE"
+            _os_noise_inc_cond = f"""(
+                    (description {_cmp_n2} '%2F7573722F6C69622F706F737467726573%' AND (title {_cmp_n2} 'Data Mod Alert%' OR dedup_key {_cmp_n2} '%DATA_MOD%'))
+                    OR (
+                      (title {_cmp_n2} 'Delete Alert%' OR dedup_key {_cmp_n2} '%AUDIT_DELETE%')
+                      AND (description {_cmp_n2} '%using ''Log4j%' OR (description {_cmp_n2} '%/bin/java)%' AND (description {_cmp_n2} '%/logs/%' OR description {_cmp_n2} '%.log%' OR description {_cmp_n2} '%/Application/lo%')))
+                      AND description NOT {_cmp_n2} '%/etc/%'
+                      AND description NOT {_cmp_n2} '%/root/%'
+                      AND description NOT {_cmp_n2} '%authorized_keys%'
+                    )
+                    OR (
+                      (title {_cmp_n2} 'Delete Alert%' OR title {_cmp_n2} 'Perm Mod Alert%' OR title {_cmp_n2} 'Home Mod Alert%')
+                      AND (description {_cmp_n2} '%(/usr/bin/less)%' OR description {_cmp_n2} '%(/usr/bin/more)%' OR description {_cmp_n2} '%(/usr/bin/man)%')
+                      AND description NOT {_cmp_n2} '%/etc/shadow%'
+                      AND description NOT {_cmp_n2} '%/etc/sudoers%'
+                      AND description NOT {_cmp_n2} '%authorized_keys%'
+                    )
+                    OR (
+                      description {_cmp_n2} '%snapd-desktop-integration%'
+                      AND description NOT {_cmp_n2} '%/etc/shadow%'
+                      AND description NOT {_cmp_n2} '%/etc/sudoers%'
+                      AND description NOT {_cmp_n2} '%authorized_keys%'
+                    )
+                    OR (
+                      (title {_cmp_n2} 'Mounts Alert%' OR dedup_key {_cmp_n2} '%AUDIT_MOUNTS%')
+                      AND (description {_cmp_n2} '%(/usr/bin/fusermount3)%' OR description {_cmp_n2} '%(/usr/bin/fusermount)%')
+                    )
+                    OR (
+                      (title {_cmp_n2} 'Home Mod Alert%' OR dedup_key {_cmp_n2} '%AUDIT_HOME_MOD%')
+                      AND description {_cmp_n2} '%(/usr/sbin/sshd)%'
+                      AND description NOT {_cmp_n2} '%.ssh%'
+                      AND description NOT {_cmp_n2} '%authorized_keys%'
+                    )
+                    OR dedup_key {_cmp_n2} '%:NEW_PORT_OPENED:%'
+                    OR title = 'New Port Opened Alert'
+                  )"""
+            _os_noise_al_cond = f"""(
+                    (message {_cmp_n2} '%2F7573722F6C69622F706F737467726573%' AND alert_type = 'AUDIT_DATA_MOD')
+                    OR (
+                      alert_type = 'AUDIT_DELETE'
+                      AND (message {_cmp_n2} '%using ''Log4j%' OR (message {_cmp_n2} '%/bin/java)%' AND (message {_cmp_n2} '%/logs/%' OR message {_cmp_n2} '%.log%' OR message {_cmp_n2} '%/Application/lo%')))
+                      AND message NOT {_cmp_n2} '%/etc/%'
+                      AND message NOT {_cmp_n2} '%/root/%'
+                      AND message NOT {_cmp_n2} '%authorized_keys%'
+                    )
+                    OR (
+                      alert_type IN ('AUDIT_DELETE', 'AUDIT_PERM_MOD', 'AUDIT_HOME_MOD')
+                      AND (message {_cmp_n2} '%(/usr/bin/less)%' OR message {_cmp_n2} '%(/usr/bin/more)%' OR message {_cmp_n2} '%(/usr/bin/man)%')
+                      AND message NOT {_cmp_n2} '%/etc/shadow%'
+                      AND message NOT {_cmp_n2} '%/etc/sudoers%'
+                      AND message NOT {_cmp_n2} '%authorized_keys%'
+                    )
+                    OR (
+                      message {_cmp_n2} '%snapd-desktop-integration%'
+                      AND message NOT {_cmp_n2} '%/etc/shadow%'
+                      AND message NOT {_cmp_n2} '%/etc/sudoers%'
+                      AND message NOT {_cmp_n2} '%authorized_keys%'
+                    )
+                    OR (
+                      alert_type = 'AUDIT_MOUNTS'
+                      AND (message {_cmp_n2} '%(/usr/bin/fusermount3)%' OR message {_cmp_n2} '%(/usr/bin/fusermount)%')
+                    )
+                    OR (
+                      alert_type = 'AUDIT_HOME_MOD'
+                      AND message {_cmp_n2} '%(/usr/sbin/sshd)%'
+                      AND message NOT {_cmp_n2} '%.ssh%'
+                      AND message NOT {_cmp_n2} '%authorized_keys%'
+                    )
+                    OR alert_type = 'NEW_PORT_OPENED'
+                  )"""
+            cur.execute(f"""
+                UPDATE incidents
+                SET status = 'closed',
+                    closed_by = 'system',
+                    closed_note = 'Auto-closed: Benign OS/daemon lifecycle, hex postgres DATA_MOD, Log4j rotation, pager, snap, or info NEW_PORT_OPENED noise',
+                    closed_at = {_ts_now_n2},
+                    updated_at = {_ts_now_n2}
+                WHERE status IN ('open', 'investigating', 'active')
+                  AND {_os_noise_inc_cond}
+            """)
+            cur.execute(f"""
+                UPDATE alerts
+                SET is_resolved = {_res_true_n2},
+                    resolved_at = {_ts_now_n2}
+                WHERE {_unres_cond_n2}
+                  AND {_os_noise_al_cond}
+            """)
+            if hasattr(conn, "commit"):
+                conn.commit()
+            if not is_sqlite:
+                _mark_migration_applied(conn, cur, "20261222_close_os_hex_java_less_snap_port_noise_v1")
+        except Exception as ex_n2:
+            if hasattr(conn, "rollback"):
+                try: conn.rollback()
+                except Exception: pass
+            logger.debug(f"OS noise v2 cleanup notice: {ex_n2}")
+
     # 4. Historical domain user attribution backfill
     if is_sqlite or not _has_migration_applied(cur, "20261204_hist_audit_attr_v1"):
         try:
@@ -4506,7 +4608,7 @@ def save_agent_data(server_id: int, data: dict):
                             pnum = int(p.get("port", 0))
                             proc = p.get("process", "unknown")
                             pid = p.get("pid")
-                            proto = p.get("proto", "tcp")
+                            proto = str(p.get("proto", "tcp") or "tcp").lower()
                             user = p.get("user")
                             cmdline = p.get("cmdline")
                         else:
@@ -4515,7 +4617,7 @@ def save_agent_data(server_id: int, data: dict):
                             proto = "tcp"
                             pid = None; user = None; cmdline = None
                         
-                        if pnum == 0: continue
+                        if pnum == 0 or (proto == "udp" and pnum >= 32768): continue
                         
                         cur.execute("SELECT id FROM open_ports WHERE server_id = %s AND port = %s LIMIT 1;", (server_id, pnum))
                         if not cur.fetchone():
@@ -4532,8 +4634,6 @@ def save_agent_data(server_id: int, data: dict):
                                 cur.execute("UPDATE server_ports SET status = 'open', process_name = %s, pid = %s, user_name = %s, cmdline = %s, last_seen = NOW() WHERE server_id = %s AND port = %s AND proto = %s;", (proc, pid, user, cmdline, server_id, pnum, proto))
                         else:
                             cur.execute("INSERT INTO server_ports (server_id, port, proto, pid, process_name, user_name, cmdline, status, first_seen, last_seen) VALUES (%s, %s, %s, %s, %s, %s, %s, 'open', NOW(), NOW());", (server_id, pnum, proto, pid, proc, user, cmdline))
-                            # Log alert for completely NEW port
-                            log_alert(server_id, "NEW_PORT_OPENED", f"Port {pnum}/{proto} opened by process {proc} (User: {user or 'unknown'})", severity="info")
                             
                     # Any port still in 'checking' status is now closed
                     cur.execute("UPDATE server_ports SET status = 'closed', closed_at = NOW() WHERE server_id = %s AND status = 'checking';", (server_id,))

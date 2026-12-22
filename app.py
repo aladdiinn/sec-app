@@ -4134,6 +4134,41 @@ def _pop_pending_alert_context(server_id, alert_type) -> Optional[dict]:
         return None
     return ctx_map.pop((int(server_id) if server_id else 0, str(alert_type or "")), None)
 
+def _decode_audit_token(val: str, nul_repl: str = " ", strict_ascii: bool = False) -> str:
+    """Decode Linux auditd hex-encoded fields (e.g. '2F757372...' -> '/usr/lib/postgresql/12/bin/postgres (deleted)')."""
+    s = (val or "").strip()
+    if len(s) >= 4 and len(s) % 2 == 0 and re.fullmatch(r'[0-9A-Fa-f]+', s):
+        is_abs_hex = s[:2].lower() == "2f"
+        if not strict_ascii or is_abs_hex or len(s) >= 8:
+            try:
+                decoded = bytes.fromhex(s).decode("utf-8", errors="replace").replace("\x00", nul_repl).strip()
+                if decoded and all(32 <= ord(c) < 127 for c in decoded):
+                    if not strict_ascii or is_abs_hex or any(ch.isalpha() or ch in "/._-" for ch in decoded):
+                        return decoded
+            except Exception:
+                pass
+    return s
+
+
+def _extract_audit_fields(raw_line: str, ev: Optional[dict] = None) -> tuple[str, str, str]:
+    """Extract and hex-decode `(comm, exe, path)` from a kernel auditd line and optional event dict."""
+    line = raw_line or ""
+    ev_d = ev if isinstance(ev, dict) else {}
+    c_m = re.search(r'\bcomm=("([^"]*)"|([^\s]+))', line)
+    e_m = re.search(r'\bexe=("([^"]*)"|([^\s]+))', line)
+    f_m = re.search(r'\bname=("([^"]*)"|([^\s]+))', line) or re.search(r'\bfilename=("([^"]*)"|([^\s]+))', line)
+
+    raw_comm = (c_m.group(2) if (c_m and c_m.group(2) is not None) else (c_m.group(3) if c_m else "")) or str(ev_d.get("comm") or "")
+    raw_exe = (e_m.group(2) if (e_m and e_m.group(2) is not None) else (e_m.group(3) if e_m else "")) or str(ev_d.get("exe") or "")
+    raw_path = (f_m.group(2) if (f_m and f_m.group(2) is not None) else (f_m.group(3) if f_m else "")) or str(ev_d.get("path") or "")
+
+    return (
+        _decode_audit_token(raw_comm, nul_repl="", strict_ascii=True),
+        _decode_audit_token(raw_exe, nul_repl="", strict_ascii=True),
+        _decode_audit_token(raw_path, nul_repl="", strict_ascii=True),
+    )
+
+
 def _extract_audit_cmdline(raw_line: str) -> str:
     """
     Decode full executed command line from raw kernel auditd records:
@@ -4171,16 +4206,11 @@ def _extract_audit_cmdline(raw_line: str) -> str:
                     return decoded[:240]
                 ptitle_fallback = decoded[:240]
         else:
-            pt = ptitle_m.group(3)
-            if _re.match(r'^[0-9A-Fa-f]+$', pt) and len(pt) % 2 == 0:
-                try:
-                    decoded = bytes.fromhex(pt).decode('utf-8', errors='replace').replace('\x00', ' ').strip()
-                    if decoded:
-                        if " " in decoded or "type=EXECVE" not in raw_line:
-                            return decoded[:240]
-                        ptitle_fallback = decoded[:240]
-                except Exception:
-                    pass
+            decoded = _decode_audit_token(ptitle_m.group(3), nul_repl=" ", strict_ascii=False)
+            if decoded and decoded != ptitle_m.group(3).strip():
+                if " " in decoded or "type=EXECVE" not in raw_line:
+                    return decoded[:240]
+                ptitle_fallback = decoded[:240]
 
     execve_m = _re.search(r'type=EXECVE\b[^\n]*', raw_line)
     if execve_m:
@@ -4188,14 +4218,7 @@ def _extract_audit_cmdline(raw_line: str) -> str:
         for am in _re.finditer(r'\ba(\d+)=("([^"]*)"|([0-9A-Fa-f]+))', execve_m.group(0)):
             val = am.group(3)
             if val is None and am.group(4):
-                hx = am.group(4)
-                if len(hx) % 2 == 0:
-                    try:
-                        val = bytes.fromhex(hx).decode('utf-8', errors='replace').replace('\x00', ' ')
-                    except Exception:
-                        val = hx
-                else:
-                    val = hx
+                val = _decode_audit_token(am.group(4), nul_repl=" ", strict_ascii=False)
             if val:
                 args.append(val.strip())
         if args:
@@ -4226,15 +4249,8 @@ def _extract_obj_pid_info(raw_line: str) -> dict:
         if ocomm_m.group(2) is not None:
             ocomm_val = ocomm_m.group(2).strip()
         elif ocomm_m.group(3):
-            hx = ocomm_m.group(3)
-            if len(hx) >= 4 and len(hx) % 2 == 0:
-                try:
-                    decoded = bytes.fromhex(hx).decode('utf-8', errors='replace').replace('\x00', '').strip()
-                    ocomm_val = decoded if decoded and all(32 <= ord(c) < 127 for c in decoded) else hx
-                except Exception:
-                    ocomm_val = hx
-            else:
-                ocomm_val = hx
+            dec_o = _decode_audit_token(ocomm_m.group(3), nul_repl="", strict_ascii=False)
+            ocomm_val = dec_o if dec_o and all(32 <= ord(c) < 127 for c in dec_o) else ocomm_m.group(3)
         elif ocomm_m.group(4):
             ocomm_val = ocomm_m.group(4).strip()
     return {
@@ -4618,17 +4634,25 @@ _BENIGN_EPHEMERAL_DESKTOP_TOKENS = (
     "/.xauthority", ".xauthority", "/.iceauthority", ".iceauthority",
     "/.xsession-errors", "/.pulse-cookie", ".pulse-cookie",
     "/run/user/", "/dev/pts/", "/dev/snd/", "/dev/shm/",
-    "/.cache/", "/.config/pulse", "/.config/dconf",
+    "/.cache/", "/.config/pulse", "/.config/dconf", "/.config/snap",
     "/.local/share/gvfs-metadata", "/.dbus/", "/.x11-unix/",
     "/.ice-unix/", "/var/cache/", "/var/lib/apt/", "/var/lib/dpkg/",
-    "/var/lib/snapd/", "/var/log/",
+    "/var/lib/snapd/", "/var/log/", "/snap/snapd-desktop-integration/",
+    "/var/snap/snapd-desktop-integration/", "/snapd-desktop-integration/",
+    "/var/snap/",
 )
+_DB_ENGINE_BINS = frozenset({
+    "postgres", "postmaster", "mysqld", "mariadbd", "mongod", "redis-server",
+})
+_BENIGN_PAGER_BINS = frozenset({
+    "less", "more", "most", "man", "info", "zless", "bzless", "xzless",
+})
 
 
 def _normalized_exe_comm(comm: str = "", exe: str = "") -> tuple[str, str, str]:
-    """Return normalized lowercase `(comm, exe, exe_basename)` stripping ` (deleted)`."""
-    comm_low = (comm or "").strip().lower()
-    exe_low = (exe or "").strip().lower()
+    """Return normalized lowercase `(comm, exe, exe_basename)` decoding auditd hex and stripping ` (deleted)`."""
+    comm_low = _decode_audit_token(comm, nul_repl="", strict_ascii=True).strip().lower()
+    exe_low = _decode_audit_token(exe, nul_repl="", strict_ascii=True).strip().lower()
     if exe_low.endswith(" (deleted)"):
         exe_low = exe_low[:-10].strip()
     exe_base = os.path.basename(exe_low) if exe_low else ""
@@ -4742,12 +4766,28 @@ def _is_benign_os_lifecycle_audit_event(
             return True
 
     if key_low in ("home_mod", "delete", "perm_mod", "mac-policy", "session", "time-change", "system-locale", "mounts", "app_mod", "data_mod", "(null)", "null", ""):
+        if key_low in ("data_mod", "app_mod", "delete", "perm_mod") and exe_base in _DB_ENGINE_BINS:
+            return True
+        if key_low in ("delete", "data_mod", "app_mod", "perm_mod") and (
+            exe_base in ("java", "javaw") or comm_low.startswith(("log4j", "logback"))
+        ):
+            if comm_low.startswith(("log4j", "logback", "gc", "tomcat", "catalina")) or not f_low or any(
+                tok in f_low for tok in ("/logs/", "/log/", ".log", ".gz", "/temp/", "/tmp/", "/work/", "/cache/", "/webapps/", ":/application/", "(null)", "null")
+            ):
+                return True
+        if key_low in ("delete", "perm_mod", "home_mod") and (
+            exe_base in _BENIGN_PAGER_BINS or comm_low in _BENIGN_PAGER_BINS
+        ):
+            return True
+        if key_low in ("home_mod", "perm_mod") and (exe_base == "sshd" or comm_low == "sshd"):
+            if "authorized_keys" not in f_low and ".ssh" not in f_low:
+                return True
         if key_low == "delete" and f_low.startswith(("/application", "/data", "/var/log/audit")):
             return False
         if key_low == "time-change":
             return exe_base in ("chronyd", "systemd-timesyncd", "ntpd", "ntpdate") or comm_low in ("chronyd", "systemd-timesyncd", "ntpd", "ntpdate")
         if key_low == "mounts":
-            return exe_base in ("snapd", "snap-confine", "udisksd", "systemd", "dockerd", "containerd", "kubelet")
+            return exe_base in ("snapd", "snap-confine", "udisksd", "systemd", "dockerd", "containerd", "kubelet", "fusermount", "fusermount3", "gvfsd-fuse", "xdg-document-portal")
         if (
             exe_base in _BENIGN_DESKTOP_OR_OS_TOOLS
             or comm_low in _BENIGN_DESKTOP_OR_OS_TOOLS
@@ -5410,7 +5450,7 @@ def _create_alert_dedup(server_id, alert_type, severity, title, message):
     cache_key = (int(server_id) if server_id else 0, str(alert_type), cmd_sub) if cmd_sub else (int(server_id) if server_id else 0, str(alert_type))
     now = time.time()
     last_time = _dedup_alerts_cache.get(cache_key, 0)
-    dedup_window = 86400 if ('DANGEROUS_PORT' in alert_type or at_up in ('STORAGE_PRESSURE', 'PG_HBA_INSECURE')) else (300 if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR", "DB_LOG_THROTTLED", "DB_LOG_GAP") else 15)
+    dedup_window = 86400 if ('DANGEROUS_PORT' in alert_type or alert_type.startswith('PORT_SCAN_') or at_up in ('STORAGE_PRESSURE', 'PG_HBA_INSECURE')) else (300 if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR", "DB_LOG_THROTTLED", "DB_LOG_GAP") else 15)
     if at_up in ("TOMCAT_CRITICAL_ERROR", "TOMCAT_APP_ERROR") and not cmd_sub:
         sid_int = int(server_id) if server_id else 0
         recent_sourced = max(
@@ -5944,11 +5984,8 @@ def _check_unified_fim(server_id, data):
                 continue
             if matched_key == "session" and not _is_rule_enabled('AUDIT_SESSION', default=False) and not _is_rule_enabled('session', default=False):
                 continue
-            c_m = re.search(r'comm="?([^"\s]+)"?', last_event.get("line", "")) if last_event else None
-            e_m = re.search(r'exe="?([^"\s]+)"?', last_event.get("line", "")) if last_event else None
             fc_line = last_event.get("line", "") if last_event else ""
-            fc_comm = (c_m.group(1) if c_m else (last_event.get("comm") if isinstance(last_event, dict) else "")) or ""
-            fc_exe = (e_m.group(1) if e_m else (last_event.get("exe") if isinstance(last_event, dict) else "")) or ""
+            fc_comm, fc_exe, _fc_path_ignored = _extract_audit_fields(fc_line, last_event)
             fc_cmd = _extract_audit_cmdline(fc_line) or fc_comm
             fc_auid_low = str(auid_str or "").strip().lower()
             if not fc_auid_low and last_event:
@@ -5966,8 +6003,8 @@ def _check_unified_fim(server_id, data):
             display_key = matched_key.replace('_', ' ').title()
             title = f"{display_key} Alert by {actor}"
             
-            tool_str = f" using '{c_m.group(1)}'" if c_m else ""
-            exe_str = f" ({e_m.group(1)})" if e_m else ""
+            tool_str = f" using '{fc_comm}'" if fc_comm else ""
+            exe_str = f" ({fc_exe})" if fc_exe else ""
 
             human_msg = f"Detection Rule [Kernel Audit]: {matched_key} event triggered by user '{actor}' (AUID: {auid_str}){tool_str}{exe_str} on file '{path}'."
 
@@ -6007,26 +6044,23 @@ def _check_unified_fim(server_id, data):
                     seen_cmds.add(cmd_sig)
                     candidate_events.append(ev)
         else:
-            last_event = events[-1]
+            selected_event = None
             for ev in reversed(events):
                 if _is_rate_limit_summary_audit_event(ev):
                     continue
                 ev_line = ev.get("line", "")
-                f_m = re.search(r'name="?([^"\s]+)"?', ev_line) or re.search(r'filename="?([^"\s]+)"?', ev_line)
-                fn_raw = f_m.group(1) if f_m else (ev.get("path") or "")
+                ev_comm, ev_exe, fn_raw = _extract_audit_fields(ev_line, ev)
                 fn = fn_raw.lower()
                 if any(noise in fn for noise in [".bash_history", "/logs/", ".log", "/.git/"]):
                     continue
-                ev_cm = re.search(r'comm="?([^"\s]+)"?', ev_line)
-                ev_em = re.search(r'exe="?([^"\s]+)"?', ev_line)
-                ev_comm = (ev_cm.group(1) if ev_cm else (ev.get("comm") or ""))
-                ev_exe = (ev_em.group(1) if ev_em else (ev.get("exe") or ""))
                 ev_cmd = _extract_audit_cmdline(ev_line) or ev_comm
                 if _is_benign_os_lifecycle_audit_event(key, fn_raw, comm=ev_comm, exe=ev_exe, cmdline=ev_cmd, line=ev_line):
                     continue
-                last_event = ev
+                selected_event = ev
                 break
-            candidate_events = [last_event]
+            if selected_event is None:
+                continue
+            candidate_events = [selected_event]
 
         for cur_event in candidate_events:
             if _is_rate_limit_summary_audit_event(cur_event):
@@ -6072,16 +6106,11 @@ def _check_unified_fim(server_id, data):
             elif not eff_user or eff_user.lower() == "unknown":
                 eff_user = real_actor if real_actor and not real_actor.startswith("attribution unverified") else "root"
 
-            c_m = re.search(r'comm="?([^"\s]+)"?', line)
-            e_m = re.search(r'exe="?([^"\s]+)"?', line)
-            f_m = re.search(r'name="?([^"\s]+)"?', line) or re.search(r'filename="?([^"\s]+)"?', line)
-
-            filename_str = f_m.group(1) if f_m else (cur_event.get("path") or "")
-            exe_str_val = e_m.group(1) if e_m else (cur_event.get("exe") or "")
+            comm_str_val, exe_str_val, filename_str = _extract_audit_fields(line, cur_event)
             f_lower = filename_str.lower()
-            cmdline = _extract_audit_cmdline(line) or cur_event.get("comm") or (os.path.basename(exe_str_val) if exe_str_val else "")
+            cmdline = _extract_audit_cmdline(line) or comm_str_val or (os.path.basename(exe_str_val) if exe_str_val else "")
 
-            comm_raw_low = (c_m.group(1) if c_m else (cur_event.get("comm") or "")).lower()
+            comm_raw_low = comm_str_val.lower()
             cmd_check_low = f"{cmdline} {line}".lower()
 
             # Option 2: Mute routine `system daemon` (AUID 4294967295 / -1 / unset) activity except critical RCE/backdoor indicators
@@ -6169,6 +6198,10 @@ def _check_unified_fim(server_id, data):
                     continue
                 if any(ephem in f_lower for ephem in ["/run/", "/tmp/", "/temp/", "/proc/", "/sys/", "/dev/", ".pid", ".socket", ".cgroup"]):
                     continue
+                if not f_lower.startswith(("/var/log/audit", "/var/log/auth.log", "/var/log/secure")) and (
+                    "/logs/" in f_lower or f_lower.endswith((".log", ".log.gz", ".tmp", ".swp", ".lock"))
+                ):
+                    continue
             if key == "session" and not _is_rule_enabled('AUDIT_SESSION', default=False) and not _is_rule_enabled('session', default=False):
                 continue
             if ("apache" in f_lower or "tomcat" in f_lower) and any(x in f_lower for x in ["/temp/", "/work/", "/webapps/"]):
@@ -6182,7 +6215,7 @@ def _check_unified_fim(server_id, data):
                     continue
             if key == "perm_mod" and "sudo" in exe_str_val.lower() and f_lower.startswith("/dev/pts/"):
                 continue
-            if c_m and c_m.group(1).lower() in ("who", "id", "groups", "w"):
+            if comm_raw_low in ("who", "id", "groups", "w"):
                 continue
             if key in ("(null)", "", "null") and "who" in exe_str_val.lower():
                 continue
@@ -6222,9 +6255,9 @@ def _check_unified_fim(server_id, data):
             else:
                 title = f"{display_key} Alert by {real_actor}"
 
-            comm_str = f" using '{c_m.group(1)}'" if c_m else ""
-            exe_str = f" ({exe_str_val})" if e_m else ""
-            file_str = f" on file '{filename_str}'" if f_m else ""
+            comm_str = f" using '{comm_str_val}'" if comm_str_val else ""
+            exe_str = f" ({exe_str_val})" if exe_str_val else ""
+            file_str = f" on file '{filename_str}'" if filename_str else ""
             kill_msg_suffix = ""
             if kill_target:
                 t_svc = kill_target.get("target_service") or "process"
@@ -6265,7 +6298,7 @@ def _check_unified_fim(server_id, data):
             tw = db.get_active_timed_change_window(server_id)
             if tw:
                 expected_tools = ("apt", "dpkg", "useradd", "usermod", "passwd", "visudo", "systemd")
-                comm_val = (c_m.group(1) if c_m else "").lower()
+                comm_val = comm_raw_low
                 if any(t in comm_val for t in expected_tools) or any(t in exe_str_val.lower() for t in expected_tools):
                     shadow_sev = "info"
                     reason = f"Inside active timed change window #{tw['id']} '{tw['title']}': expected maintenance tool demoted to INFO"
@@ -6332,7 +6365,7 @@ def _check_unified_fim(server_id, data):
             _set_pending_alert_context(server_id, rule_name, {
                 "event_ts": epoch_val,
                 "cmdline": cmdline,
-                "comm": c_m.group(1) if c_m else (cur_event.get("comm") or ""),
+                "comm": comm_str_val,
                 "evidence_data": ev_payload
             })
 
@@ -6372,6 +6405,7 @@ def _check_port_scan(server_id, data):
                     "proc": str(p.get("process") or p.get("proc") or "unknown").lower(),
                     "user": str(p.get("user") or "root"),
                     "pid": p.get("pid"),
+                    "proto": str(p.get("proto") or "tcp").lower(),
                     "ip": str(p.get("ip") or p.get("address") or p.get("bind") or p.get("bind_address") or "0.0.0.0").strip()
                 }
             except Exception:
@@ -6427,6 +6461,9 @@ def _check_port_scan(server_id, data):
         whitelisted_public = [22, 80, 443, 8080, 8443, 8000, 5000]
         for p in new_ports:
             p_info = ports_detail.get(p, {})
+            proto_name = str(p_info.get("proto") or "tcp").lower()
+            if proto_name == "udp" and p >= 32768:
+                continue
             proc_name = p_info.get("proc", "unknown")
             user_name = p_info.get("user", "root")
             pid_val = p_info.get("pid")
@@ -11835,10 +11872,26 @@ def get_processes():
     except: pass
     return procs[:30]
 
+def _parse_bind_ip_from_socket(local_addr_str, match_start):
+    bind_ip = (local_addr_str[:match_start] if local_addr_str else "").strip()
+    if bind_ip.startswith("[") and bind_ip.endswith("]"):
+        bind_ip = bind_ip[1:-1]
+    if "%" in bind_ip:
+        bind_ip = bind_ip.split("%", 1)[0]
+    if bind_ip.lower().startswith("::ffff:"):
+        bind_ip = bind_ip[7:]
+    if bind_ip in ("*", "::", ""):
+        return "0.0.0.0"
+    return bind_ip
+
+
 def get_open_ports():
     ports = []
     try:
-        import pwd
+        try:
+            import pwd
+        except ImportError:
+            pwd = None
         # Extract TCP and UDP ports
         out = subprocess.check_output(["ss", "-tulnpH"], stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
         for line in out.strip().split("\\n"):
@@ -11862,6 +11915,9 @@ def get_open_ports():
             
             if m:
                 port = int(m.group(1))
+                if proto == "udp" and port >= 32768:
+                    continue
+                bind_ip = _parse_bind_ip_from_socket(local_addr_str, m.start())
                 proc_name = "unknown"
                 pid = None
                 user_name = "unknown"
@@ -11875,13 +11931,14 @@ def get_open_ports():
                     
                     try:
                         # Get user
-                        with open(f"/proc/{{pid}}/status", "r") as sf:
-                            for sline in sf:
-                                if sline.startswith("Uid:"):
-                                    uid = int(sline.split()[1])
-                                    try: user_name = pwd.getpwuid(uid).pw_name
-                                    except: user_name = str(uid)
-                                    break
+                        if pwd is not None:
+                            with open(f"/proc/{{pid}}/status", "r") as sf:
+                                for sline in sf:
+                                    if sline.startswith("Uid:"):
+                                        uid = int(sline.split()[1])
+                                        try: user_name = pwd.getpwuid(uid).pw_name
+                                        except: user_name = str(uid)
+                                        break
                                     
                         # Get cmdline
                         with open(f"/proc/{{pid}}/cmdline", "r") as cf:
@@ -11892,7 +11949,7 @@ def get_open_ports():
                     except Exception:
                         pass
                 
-                ports.append({{"port": port, "proto": proto, "process": proc_name, "pid": pid, "user": user_name, "cmdline": cmdline}})
+                ports.append({{"port": port, "proto": proto, "address": bind_ip, "process": proc_name, "pid": pid, "user": user_name, "cmdline": cmdline}})
     except Exception as e:
         try:
             out = subprocess.check_output(["netstat", "-tulnp"], stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
@@ -11900,10 +11957,17 @@ def get_open_ports():
                 m = re.search(r':(\\d+)\\s+', line)
                 if m:
                     port = int(m.group(1))
+                    proto = "udp" if line.strip().lower().startswith("udp") else "tcp"
+                    if proto == "udp" and port >= 32768:
+                        continue
+                    parts = line.split()
+                    local_addr = parts[3] if len(parts) > 3 and ":" in parts[3] else ""
+                    lm = re.search(r':(\\d+)$', local_addr) if local_addr else None
+                    bind_ip = _parse_bind_ip_from_socket(local_addr, lm.start()) if lm else "0.0.0.0"
                     proc = re.search(r'\\s+\\d+/([^ \\n]+)', line)
                     pname = proc.group(1).strip() if proc else "unknown"
                     if pname.endswith(":"): pname = pname[:-1]
-                    ports.append({{"port": port, "proto": "tcp", "process": pname, "pid": None, "user": "unknown", "cmdline": ""}})
+                    ports.append({{"port": port, "proto": proto, "address": bind_ip, "process": pname, "pid": None, "user": "unknown", "cmdline": ""}})
         except: pass
     return ports
 

@@ -1529,10 +1529,26 @@ def get_processes():
     except: pass
     return procs[:30]
 
+def _parse_bind_ip_from_socket(local_addr_str, match_start):
+    bind_ip = (local_addr_str[:match_start] if local_addr_str else "").strip()
+    if bind_ip.startswith("[") and bind_ip.endswith("]"):
+        bind_ip = bind_ip[1:-1]
+    if "%" in bind_ip:
+        bind_ip = bind_ip.split("%", 1)[0]
+    if bind_ip.lower().startswith("::ffff:"):
+        bind_ip = bind_ip[7:]
+    if bind_ip in ("*", "::", ""):
+        return "0.0.0.0"
+    return bind_ip
+
+
 def get_open_ports():
     ports = []
     try:
-        import pwd
+        try:
+            import pwd
+        except ImportError:
+            pwd = None
         # Extract TCP and UDP ports
         out = subprocess.check_output(["ss", "-tulnpH"], stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
         for line in out.strip().splitlines():
@@ -1556,6 +1572,9 @@ def get_open_ports():
             
             if m:
                 port = int(m.group(1))
+                if proto == "udp" and port >= 32768:
+                    continue
+                bind_ip = _parse_bind_ip_from_socket(local_addr_str, m.start())
                 proc_name = "unknown"
                 pid = None
                 user_name = "unknown"
@@ -1569,13 +1588,14 @@ def get_open_ports():
                     
                     try:
                         # Get user
-                        with open(f"/proc/{pid}/status", "r") as sf:
-                            for sline in sf:
-                                if sline.startswith("Uid:"):
-                                    uid = int(sline.split()[1])
-                                    try: user_name = pwd.getpwuid(uid).pw_name
-                                    except: user_name = str(uid)
-                                    break
+                        if pwd is not None:
+                            with open(f"/proc/{pid}/status", "r") as sf:
+                                for sline in sf:
+                                    if sline.startswith("Uid:"):
+                                        uid = int(sline.split()[1])
+                                        try: user_name = pwd.getpwuid(uid).pw_name
+                                        except: user_name = str(uid)
+                                        break
                                     
                         # Get cmdline
                         with open(f"/proc/{pid}/cmdline", "r") as cf:
@@ -1586,7 +1606,7 @@ def get_open_ports():
                     except Exception:
                         pass
                 
-                ports.append({"port": port, "proto": proto, "process": proc_name, "pid": pid, "user": user_name, "cmdline": cmdline})
+                ports.append({"port": port, "proto": proto, "address": bind_ip, "process": proc_name, "pid": pid, "user": user_name, "cmdline": cmdline})
     except Exception as e:
         try:
             out = subprocess.check_output(["netstat", "-tulnp"], stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
@@ -1594,10 +1614,17 @@ def get_open_ports():
                 m = re.search(r':(\d+)\s+', line)
                 if m:
                     port = int(m.group(1))
+                    proto = "udp" if line.strip().lower().startswith("udp") else "tcp"
+                    if proto == "udp" and port >= 32768:
+                        continue
+                    parts = line.split()
+                    local_addr = parts[3] if len(parts) > 3 and ":" in parts[3] else ""
+                    lm = re.search(r':(\d+)$', local_addr) if local_addr else None
+                    bind_ip = _parse_bind_ip_from_socket(local_addr, lm.start()) if lm else "0.0.0.0"
                     proc = re.search(r'\s+\d+/([^ \n]+)', line)
                     pname = proc.group(1).strip() if proc else "unknown"
                     if pname.endswith(":"): pname = pname[:-1]
-                    ports.append({"port": port, "proto": "tcp", "process": pname, "pid": None, "user": "unknown", "cmdline": ""})
+                    ports.append({"port": port, "proto": proto, "address": bind_ip, "process": pname, "pid": None, "user": "unknown", "cmdline": ""})
         except: pass
     return ports
 
