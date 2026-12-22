@@ -1,0 +1,9 @@
+{
+  "version": "2.2.10",
+  "target_version": "2.2.10",
+  "min_supported_version": "1.6.0",
+  "sha256": "3f0b6f9ac694537be922d98ba6891a6c63bd83bad0aaba5575d8302f85860dc3",
+  "signature": "JYkaUmfO8OMGbpzsyq6dTI41TYZZpcK8aMsz64FUpHkCyOSlvYJuRSrKlBYRzsaOVpPUHxavgnAsADp2YBkeAw==",
+  "size": 209223,
+  "public_key": "60183709e8f276193b4ed817e3a8223a2b2bd589f0ebd1899839aa303ee342f0"
+}
