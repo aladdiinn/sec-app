@@ -435,6 +435,115 @@ class TestAgentResourceGuardrails(unittest.TestCase):
             app_module._process_conn_baselines.clear()
             app_module._process_conn_baselines.update(orig_baselines)
 
+    def test_self_cpu_collector_and_heartbeat_push_fields(self):
+        """Verify zero-subprocess agent + auditd CPU% measurement (agent_extracted and /setup_node.sh) and API parsing."""
+        ns, _ = _extract_setup_agent_module()
+        orig_ext_state = agent_extracted._self_cpu_state
+        orig_ns_state = ns.get("_self_cpu_state")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                proc_root = os.path.join(td, "proc")
+                os.makedirs(os.path.join(proc_root, "738"), exist_ok=True)
+                os.makedirs(os.path.join(proc_root, "999"), exist_ok=True)
+                stat_p = os.path.join(td, "stat")
+                self_p = os.path.join(td, "self_stat")
+                aud_pid_p = os.path.join(td, "auditd.pid")
+                cg_stat_p = os.path.join(td, "cpu.stat")
+
+                def _write_samples(host_total, self_ticks, aud_ticks=None, aud_pid="738", cg_usec=None):
+                    with open(stat_p, "w", encoding="utf-8") as fh:
+                        # user + idle = host_total
+                        fh.write(f"cpu  {host_total} 0 0 0 0 0 0 0 0 0\n")
+                    with open(self_p, "w", encoding="utf-8") as fh:
+                        # comm includes spaces & parens to verify rfind(')') parsing; fields 14 & 15 are index 11 & 12 after ') '
+                        fields_after = ["S"] + ["0"] * 10 + [str(self_ticks), "0", "0", "0"]
+                        fh.write(f"123 (python3 (agent)) {' '.join(fields_after)}\n")
+                    if aud_ticks is not None:
+                        with open(aud_pid_p, "w", encoding="utf-8") as fh:
+                            fh.write(f"{aud_pid}\n")
+                        aud_dir = os.path.join(proc_root, str(aud_pid))
+                        os.makedirs(aud_dir, exist_ok=True)
+                        with open(os.path.join(aud_dir, "stat"), "w", encoding="utf-8") as fh:
+                            afields = ["S"] + ["0"] * 10 + [str(aud_ticks), "0", "0", "0"]
+                            fh.write(f"{aud_pid} (auditd) {' '.join(afields)}\n")
+                    elif os.path.exists(aud_pid_p):
+                        os.remove(aud_pid_p)
+                    if cg_usec is not None:
+                        with open(cg_stat_p, "w", encoding="utf-8") as fh:
+                            fh.write(f"usage_usec {cg_usec}\nnr_periods 0\n")
+
+                # 1. Baseline sample -> (None, None)
+                agent_extracted._self_cpu_state = None
+                ns["_self_cpu_state"] = None
+                _write_samples(host_total=10000, self_ticks=100, aud_ticks=50, aud_pid="738")
+                with patch("time.monotonic", side_effect=[100.0, 100.0]):
+                    self.assertEqual(
+                        agent_extracted._get_agent_self_cpu(stat_p, self_p, (aud_pid_p,), proc_root, cg_stat_p, min_interval=5.0),
+                        (None, None),
+                    )
+                    self.assertEqual(
+                        ns["_get_agent_self_cpu"](stat_p, self_p, (aud_pid_p,), proc_root, cg_stat_p, min_interval=5.0),
+                        (None, None),
+                    )
+
+                # 2. +10s later: d_host=4000, d_self=16 (0.40%), d_aud=8 (0.20%)
+                _write_samples(host_total=14000, self_ticks=116, aud_ticks=58, aud_pid="738")
+                with patch("time.monotonic", side_effect=[110.0, 110.0]):
+                    res_ext = agent_extracted._get_agent_self_cpu(stat_p, self_p, (aud_pid_p,), proc_root, cg_stat_p, min_interval=5.0)
+                    res_ns = ns["_get_agent_self_cpu"](stat_p, self_p, (aud_pid_p,), proc_root, cg_stat_p, min_interval=5.0)
+                self.assertEqual(res_ext, (0.4, 0.2))
+                self.assertEqual(res_ns, (0.4, 0.2))
+
+                # 3. Call within min_interval (dt=1s < 5s) -> must return cached (0.4, 0.2) without corrupting baseline
+                _write_samples(host_total=14001, self_ticks=117, aud_ticks=59, aud_pid="738")
+                with patch("time.monotonic", return_value=111.0):
+                    self.assertEqual(
+                        agent_extracted._get_agent_self_cpu(stat_p, self_p, (aud_pid_p,), proc_root, cg_stat_p, min_interval=5.0),
+                        (0.4, 0.2),
+                    )
+
+                # 4. Cgroup fallback when /run/auditd.pid is absent: +10s, 2 CPUs, 100_000 usec => 0.50%
+                agent_extracted._self_cpu_state = None
+                _write_samples(host_total=20000, self_ticks=200, aud_ticks=None, cg_usec=1000000)
+                with patch("time.monotonic", return_value=200.0):
+                    self.assertEqual(
+                        agent_extracted._get_agent_self_cpu(stat_p, self_p, (aud_pid_p,), proc_root, cg_stat_p, min_interval=5.0, cpu_count=2),
+                        (None, None),
+                    )
+                _write_samples(host_total=22000, self_ticks=210, aud_ticks=None, cg_usec=1100000)
+                with patch("time.monotonic", return_value=210.0):
+                    res_cg = agent_extracted._get_agent_self_cpu(stat_p, self_p, (aud_pid_p,), proc_root, cg_stat_p, min_interval=5.0, cpu_count=2)
+                self.assertEqual(res_cg, (0.5, 0.5))
+
+                # 5. Missing /proc returns cleanly without raising
+                agent_extracted._self_cpu_state = None
+                self.assertEqual(
+                    agent_extracted._get_agent_self_cpu(os.path.join(td, "nope"), self_p, (), proc_root, os.path.join(td, "no_cg")),
+                    (None, None),
+                )
+
+            # HeartbeatThread must emit agent_cpu_pct and auditd_cpu_pct
+            sent = []
+            with patch.object(agent_extracted, "_get_agent_self_memory", return_value=(36.6, 48.2)), \
+                 patch.object(agent_extracted, "_get_agent_self_cpu", return_value=(0.42, 0.18)), \
+                 patch.object(agent_extracted, "get_cpu_percent", return_value=2.0), \
+                 patch.object(agent_extracted, "get_memory_percent", return_value=40.0), \
+                 patch.object(agent_extracted, "get_disk_percent", return_value=30.0), \
+                 patch.object(agent_extracted, "send_agent_request", side_effect=lambda ep, data=None, **kw: sent.append(json.loads(data.decode())) or b'{"ok":true}'):
+                hb = agent_extracted.HeartbeatThread()
+                self.assertTrue(hb.send_heartbeat_once())
+            self.assertEqual(sent[0]["agent_cpu_pct"], 0.42)
+            self.assertEqual(sent[0]["auditd_cpu_pct"], 0.18)
+
+            # Backend % parser validation
+            self.assertEqual(app_module._parse_optional_pct(0.426), 0.43)
+            self.assertEqual(app_module._parse_optional_pct(150.0), 100.0)
+            self.assertIsNone(app_module._parse_optional_pct(-1.0))
+            self.assertIsNone(app_module._parse_optional_pct(""))
+        finally:
+            agent_extracted._self_cpu_state = orig_ext_state
+            ns["_self_cpu_state"] = orig_ns_state
+
 
 if __name__ == "__main__":
     unittest.main()

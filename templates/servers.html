@@ -260,6 +260,28 @@
                         <div id="i3-m-resource" style="font-size:22px; font-weight:700; color:var(--green); margin:4px 0">0</div>
                     </div>
                 </div>
+                <div id="i3-agent-footprint" class="sp-agent-footprint-box" style="margin-top:14px; padding:12px 14px; background:var(--bg2); border:1px solid var(--border); border-radius:8px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:10px;">
+                        <span style="font-size:12px; font-weight:700; color:var(--text);">SOC Agent &amp; Auditd Footprint</span>
+                        <span id="i3-af-status" style="font-size:11px; color:var(--text2); font-family:monospace;">Waiting for telemetry</span>
+                    </div>
+                    <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
+                        <div style="padding:10px 12px; background:var(--card); border:1px solid var(--border); border-radius:6px;">
+                            <div style="display:flex; justify-content:space-between; align-items:baseline; gap:6px;">
+                                <span style="font-size:11px; color:var(--text2);">Agent + Auditd CPU</span>
+                                <strong id="i3-af-cpu" style="font-size:15px; color:var(--cyan); font-family:monospace;">--</strong>
+                            </div>
+                            <div id="i3-af-cpu-detail" style="font-size:11px; color:var(--text2); margin-top:4px; font-family:monospace;">Agent: -- · Auditd: --</div>
+                        </div>
+                        <div style="padding:10px 12px; background:var(--card); border:1px solid var(--border); border-radius:6px;">
+                            <div style="display:flex; justify-content:space-between; align-items:baseline; gap:6px;">
+                                <span style="font-size:11px; color:var(--text2);">Agent RAM Usage</span>
+                                <strong id="i3-af-ram" style="font-size:15px; color:var(--cyan); font-family:monospace;">--</strong>
+                            </div>
+                            <div id="i3-af-ram-detail" style="font-size:11px; color:var(--text2); margin-top:4px; font-family:monospace;">RSS: -- · Cgroup: -- / 256 MB cap</div>
+                        </div>
+                    </div>
+                </div>
             </div>
         </div>
 
@@ -1108,9 +1130,11 @@ function formatLocal(dateStr) {
             if (document.getElementById('i3-m-cpu')) document.getElementById('i3-m-cpu').innerText = cpu + '%';
             if (document.getElementById('i3-m-ram')) document.getElementById('i3-m-ram').innerText = ram + '%';
             if (document.getElementById('i3-m-disk')) document.getElementById('i3-m-disk').innerText = disk + '%';
+            if (typeof spRenderModalAgentFootprint === 'function') spRenderModalAgentFootprint(cached);
         } else {
             if (nameEl) nameEl.innerText = 'Loading asset details...';
             if (subEl) subEl.innerText = 'Please wait...';
+            if (typeof spRenderModalAgentFootprint === 'function') spRenderModalAgentFootprint(null);
         }
 
         if (typeof resetModalUserAuditState === 'function') resetModalUserAuditState();
@@ -1190,6 +1214,7 @@ function formatLocal(dateStr) {
                 document.getElementById('i3-conn-bar').style.width = Math.min(cpu, 100) + '%';
                 document.getElementById('i3-conn-bar').style.background = cpu > 85 ? 'var(--red)' : cpu > 70 ? 'var(--amber)' : 'var(--cyan)';
             }
+            if (typeof spRenderModalAgentFootprint === 'function') spRenderModalAgentFootprint(srv);
 
             window._spActiveModalServerId = serverId;
             window._spActiveModalSrv = srv;

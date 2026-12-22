@@ -7694,15 +7694,27 @@ def authenticate_agent_request(request: Request, body_data: dict = None) -> tupl
 
     return server_id, None
 
-def _parse_optional_mb(val):
-    """Parse optional non-negative MB telemetry gauge, returning rounded float or None."""
+def _parse_optional_metric(val, decimals=1, max_val=None):
+    """Parse optional non-negative telemetry float, optionally clamping to max_val."""
     if val is None or val == "":
         return None
     try:
-        num = round(float(val), 1)
-        return num if num >= 0.0 else None
+        num = float(val)
+        if num < 0.0:
+            return None
+        if max_val is not None and num > max_val:
+            num = float(max_val)
+        return round(num, decimals)
     except Exception:
         return None
+
+def _parse_optional_mb(val):
+    """Parse optional non-negative MB telemetry gauge, returning rounded float or None."""
+    return _parse_optional_metric(val, decimals=1)
+
+def _parse_optional_pct(val):
+    """Parse optional 0-100 percentage telemetry gauge rounded to 2 decimals."""
+    return _parse_optional_metric(val, decimals=2, max_val=100.0)
 
 def _handle_agent_heartbeat_sync(request: Request, data: dict):
     server_id, err_msg = authenticate_agent_request(request, data)
@@ -7715,10 +7727,13 @@ def _handle_agent_heartbeat_sync(request: Request, data: dict):
     degraded = data.get("degraded_collectors") or {}
     rss_mb = _parse_optional_mb(data.get("agent_rss_mb"))
     cg_mb = _parse_optional_mb(data.get("agent_cgroup_mb"))
+    agent_cpu_pct = _parse_optional_pct(data.get("agent_cpu_pct"))
+    auditd_cpu_pct = _parse_optional_pct(data.get("auditd_cpu_pct"))
 
     db.update_server_heartbeat(
         server_id, cpu=cpu, memory=mem, disk=disk, degraded_collectors=degraded,
         agent_rss_mb=rss_mb, agent_cgroup_mb=cg_mb,
+        agent_cpu_pct=agent_cpu_pct, auditd_cpu_pct=auditd_cpu_pct,
     )
     _persist_agent_public_ip(request, server_id, data)
 
@@ -7791,12 +7806,18 @@ def _handle_agent_push_sync(request: Request, data: dict):
                 disk_val = float(disk_raw) if disk_raw is not None else float((data.get("metrics") or {}).get("disk") or 0)
                 rss_mb = _parse_optional_mb(data.get("agent_rss_mb"))
                 cg_mb = _parse_optional_mb(data.get("agent_cgroup_mb"))
+                agent_cpu_pct = _parse_optional_pct(data.get("agent_cpu_pct"))
+                auditd_cpu_pct = _parse_optional_pct(data.get("auditd_cpu_pct"))
 
-                if not version.is_newer_version(version.AGENT_VERSION, agent_version):
-                    update_q = "UPDATE servers SET last_seen = NOW(), last_push_at = NOW(), status = 'online', agent_version = %s, update_status = 'up_to_date', target_agent_version = NULL, cpu_percent = %s, memory_percent = %s, disk_percent = %s, agent_rss_mb = COALESCE(%s, agent_rss_mb), agent_cgroup_mb = COALESCE(%s, agent_cgroup_mb)"
-                else:
-                    update_q = "UPDATE servers SET last_seen = NOW(), last_push_at = NOW(), status = 'online', agent_version = %s, cpu_percent = %s, memory_percent = %s, disk_percent = %s, agent_rss_mb = COALESCE(%s, agent_rss_mb), agent_cgroup_mb = COALESCE(%s, agent_cgroup_mb)"
-                params = [agent_version, cpu_val, mem_val, disk_val, rss_mb, cg_mb]
+                ver_clear_sql = "update_status = 'up_to_date', target_agent_version = NULL, " if not version.is_newer_version(version.AGENT_VERSION, agent_version) else ""
+                update_q = (
+                    "UPDATE servers SET last_seen = NOW(), last_push_at = NOW(), status = 'online', agent_version = %s, "
+                    + ver_clear_sql
+                    + "cpu_percent = %s, memory_percent = %s, disk_percent = %s, "
+                    + "agent_rss_mb = COALESCE(%s, agent_rss_mb), agent_cgroup_mb = COALESCE(%s, agent_cgroup_mb), "
+                    + "agent_cpu_pct = COALESCE(%s, agent_cpu_pct), auditd_cpu_pct = COALESCE(%s, auditd_cpu_pct)"
+                )
+                params = [agent_version, cpu_val, mem_val, disk_val, rss_mb, cg_mb, agent_cpu_pct, auditd_cpu_pct]
                 if machine_id:
                     update_q += ", machine_id = CASE WHEN machine_id IS NULL OR machine_id = '' THEN %s ELSE machine_id END"
                     params.append(machine_id)
@@ -14250,6 +14271,121 @@ def _get_agent_self_memory(proc_status_path="/proc/self/status", cgroup_paths=No
         pass
     return rss_mb, cg_mb
 
+_self_cpu_lock = threading.Lock()
+_self_cpu_state = None
+
+def _read_proc_stat_total(stat_path="/proc/stat"):
+    # Read total CPU jiffies across all cores from /proc/stat
+    try:
+        with open(stat_path, "r", encoding="utf-8", errors="ignore") as f:
+            parts = f.readline().split()
+        if len(parts) >= 5 and parts[0] == "cpu":
+            return sum(int(x) for x in parts[1:] if x.isdigit())
+    except Exception:
+        pass
+    return None
+
+def _read_proc_pid_ticks(pid_stat_path):
+    # Read (utime + stime) ticks from /proc/<pid>/stat
+    try:
+        with open(pid_stat_path, "r", encoding="utf-8", errors="ignore") as f:
+            raw = f.read()
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        rest = raw[rparen + 2:].split()
+        if len(rest) <= 12:
+            return None
+        return int(rest[11]) + int(rest[12])
+    except Exception:
+        return None
+
+def _read_auditd_cpu_sample(auditd_pid_paths=None, proc_root="/proc", auditd_cgroup_path=None):
+    # Read auditd CPU counter via /proc/<pid>/stat or cgroup cpu.stat without subprocesses
+    pid_paths = auditd_pid_paths if auditd_pid_paths is not None else ("/run/auditd.pid", "/var/run/auditd.pid")
+    for pp in pid_paths:
+        try:
+            if pp and os.path.exists(pp):
+                with open(pp, "r", encoding="utf-8", errors="ignore") as f:
+                    pid_txt = f.read().strip()
+                if pid_txt.isdigit():
+                    ticks = _read_proc_pid_ticks(os.path.join(proc_root, pid_txt, "stat"))
+                    if ticks is not None:
+                        return ("ticks", pid_txt, ticks)
+        except Exception:
+            pass
+    cg_stat = auditd_cgroup_path if auditd_cgroup_path is not None else "/sys/fs/cgroup/system.slice/auditd.service/cpu.stat"
+    try:
+        if cg_stat and os.path.exists(cg_stat):
+            with open(cg_stat, "r", encoding="utf-8", errors="ignore") as cf:
+                for line in cf:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0] == "usage_usec" and parts[1].isdigit():
+                        return ("usec", "cg", int(parts[1]))
+    except Exception:
+        pass
+    return None
+
+def _get_agent_self_cpu(
+    stat_path="/proc/stat",
+    self_stat_path="/proc/self/stat",
+    auditd_pid_paths=None,
+    proc_root="/proc",
+    auditd_cgroup_path=None,
+    min_interval=5.0,
+    cpu_count=None,
+):
+    # Return (agent_cpu_pct, auditd_cpu_pct) using zero-subprocess file reads
+    global _self_cpu_state
+    now_mono = time.monotonic()
+    with _self_cpu_lock:
+        state = _self_cpu_state
+        if state is not None and min_interval > 0 and (now_mono - state["ts"]) < min_interval:
+            return state.get("last_agent"), state.get("last_auditd")
+
+        host_total = _read_proc_stat_total(stat_path)
+        self_ticks = _read_proc_pid_ticks(self_stat_path)
+        audit_sample = _read_auditd_cpu_sample(
+            auditd_pid_paths=auditd_pid_paths,
+            proc_root=proc_root,
+            auditd_cgroup_path=auditd_cgroup_path,
+        )
+        if host_total is None or self_ticks is None:
+            return (state.get("last_agent") if state else None), (state.get("last_auditd") if state else None)
+
+        agent_pct = state.get("last_agent") if state else None
+        auditd_pct = state.get("last_auditd") if state else None
+
+        if state is not None:
+            d_host = host_total - state["host_total"]
+            d_self = self_ticks - state["self_ticks"]
+            if d_host > 0 and d_self >= 0:
+                agent_pct = round(min(100.0, max(0.0, (d_self / float(d_host)) * 100.0)), 2)
+
+            prev_audit = state.get("audit_sample")
+            if audit_sample is not None and prev_audit is not None and audit_sample[0] == prev_audit[0] and audit_sample[1] == prev_audit[1]:
+                d_aud = audit_sample[2] - prev_audit[2]
+                if d_aud >= 0:
+                    if audit_sample[0] == "ticks" and d_host > 0:
+                        auditd_pct = round(min(100.0, max(0.0, (d_aud / float(d_host)) * 100.0)), 2)
+                    elif audit_sample[0] == "usec":
+                        dt_sec = now_mono - state["ts"]
+                        ncpu = max(1, int(cpu_count or os.cpu_count() or 1))
+                        if dt_sec > 0:
+                            auditd_pct = round(min(100.0, max(0.0, (d_aud / (dt_sec * ncpu * 1000000.0)) * 100.0)), 2)
+            elif audit_sample is None:
+                auditd_pct = None
+
+        _self_cpu_state = {{
+            "ts": now_mono,
+            "host_total": host_total,
+            "self_ticks": self_ticks,
+            "audit_sample": audit_sample,
+            "last_agent": agent_pct,
+            "last_auditd": auditd_pct,
+        }}
+        return agent_pct, auditd_pct
+
 # Main loop
 def main():
     global push_count, daily_inventory_done_date, discovered_paths, ASSIGNED_SERVER_ID
@@ -14275,6 +14411,7 @@ def main():
                     print(f"[{APP_BRAND} Agent] Host CPU {{cpu}}% >= {{CPU_BACKOFF_HIGH_PCT}}% — entering telemetry backoff (resumes <= {{CPU_BACKOFF_LOW_PCT}}%, heartbeat active).", flush=True)
                 sid_hb = check_assigned_server_id()
                 hb_rss_mb, hb_cg_mb = _get_agent_self_memory()
+                hb_cpu_pct, hb_auditd_pct = _get_agent_self_cpu()
                 hb_payload = {{
                     "server_id": sid_hb,
                     "agent_version": AGENT_VERSION,
@@ -14288,6 +14425,8 @@ def main():
                     "disk_percent": get_disk_percent(),
                     "agent_rss_mb": hb_rss_mb,
                     "agent_cgroup_mb": hb_cg_mb,
+                    "agent_cpu_pct": hb_cpu_pct,
+                    "auditd_cpu_pct": hb_auditd_pct,
                     "degraded_collectors": {{"cpu_backoff": {{"status": "backoff", "message": f"Host CPU {{cpu}}% >= {{CPU_BACKOFF_HIGH_PCT}}%"}}}},
                 }}
                 hb_bytes = json.dumps(hb_payload).encode("utf-8")
@@ -14317,6 +14456,7 @@ def main():
             mem = get_memory_percent()
             disk = get_disk_percent()
             self_rss_mb, self_cg_mb = _get_agent_self_memory()
+            self_cpu_pct, auditd_cpu_pct = _get_agent_self_cpu()
             procs = get_processes()
             ports = get_open_ports()
             bash_cmds = get_bash_commands()
@@ -14344,6 +14484,8 @@ def main():
                 "disk_percent": disk,
                 "agent_rss_mb": self_rss_mb,
                 "agent_cgroup_mb": self_cg_mb,
+                "agent_cpu_pct": self_cpu_pct,
+                "auditd_cpu_pct": auditd_cpu_pct,
                 "network_rx_bytes": rx,
                 "network_tx_bytes": tx,
                 "processes": procs,

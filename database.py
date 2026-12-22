@@ -931,7 +931,9 @@ def init_db(run_heavy_migrations: bool = True):
                 ("is_canary", "BOOLEAN DEFAULT FALSE"),
                 ("public_ip", "VARCHAR(64)"),
                 ("agent_rss_mb", "DOUBLE PRECISION"),
-                ("agent_cgroup_mb", "DOUBLE PRECISION")
+                ("agent_cgroup_mb", "DOUBLE PRECISION"),
+                ("agent_cpu_pct", "DOUBLE PRECISION"),
+                ("auditd_cpu_pct", "DOUBLE PRECISION")
             ], schema_snapshot=schema_snap)
 
             # Create autonomous agent update events audit table
@@ -7234,8 +7236,8 @@ def get_linked_server_ids(server_id) -> list:
 
     return sorted(list(linked_ids))
 
-def update_server_heartbeat(server_id: int, cpu=0.0, memory=0.0, disk=0.0, degraded_collectors=None, agent_rss_mb=None, agent_cgroup_mb=None):
-    """Updates server heartbeat timestamp, metrics, degraded collector errors, and agent self-memory."""
+def update_server_heartbeat(server_id: int, cpu=0.0, memory=0.0, disk=0.0, degraded_collectors=None, agent_rss_mb=None, agent_cgroup_mb=None, agent_cpu_pct=None, auditd_cpu_pct=None):
+    """Updates server heartbeat timestamp, metrics, degraded collector errors, and agent footprint."""
     conn = get_db_connection()
     if not conn: return False
     try:
@@ -7262,9 +7264,11 @@ def update_server_heartbeat(server_id: int, cpu=0.0, memory=0.0, disk=0.0, degra
                     disk_percent = COALESCE(%s, disk_percent),
                     degraded_collectors = %s,
                     agent_rss_mb = COALESCE(%s, agent_rss_mb),
-                    agent_cgroup_mb = COALESCE(%s, agent_cgroup_mb)
+                    agent_cgroup_mb = COALESCE(%s, agent_cgroup_mb),
+                    agent_cpu_pct = COALESCE(%s, agent_cpu_pct),
+                    auditd_cpu_pct = COALESCE(%s, auditd_cpu_pct)
                 WHERE id = %s;
-            """, (cpu, memory, disk, deg_json, agent_rss_mb, agent_cgroup_mb, server_id))
+            """, (cpu, memory, disk, deg_json, agent_rss_mb, agent_cgroup_mb, agent_cpu_pct, auditd_cpu_pct, server_id))
             if hasattr(conn, 'commit'): conn.commit()
             return True
     finally: conn.close()

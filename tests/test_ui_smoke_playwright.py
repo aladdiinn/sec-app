@@ -807,9 +807,13 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         res = page.evaluate("""() => {
             const d1 = new Date(2026, 11, 22, 10, 31, 57);
             const d2 = new Date(2026, 11, 11, 18, 31, 6);
+            const dMid = new Date(2026, 11, 22, 0, 15, 30);
             return {
                 loc1: d1.toLocaleString(),
                 loc2: d2.toLocaleString(),
+                locMid: dMid.toLocaleString(),
+                time2: d2.toLocaleTimeString(),
+                timeShort2: d2.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                 date1: d1.toLocaleDateString(),
                 date2: d2.toLocaleDateString(),
                 socDt2: window.formatSocDateTime(d2),
@@ -818,15 +822,18 @@ class TestPlaywrightUISmoke(unittest.TestCase):
                 numStr: (12345).toLocaleString('en-US'),
             };
         }""")
-        self.assertTrue(res["loc1"].startswith("22/12/2026,"), res)
-        self.assertIn("AM", res["loc1"])
-        self.assertTrue(res["loc2"].startswith("11/12/2026,"), res)
-        self.assertIn("PM", res["loc2"])
+        self.assertEqual(res["loc1"], "22/12/2026, 10:31:57", res)
+        self.assertEqual(res["loc2"], "11/12/2026, 18:31:06", res)
+        self.assertEqual(res["locMid"], "22/12/2026, 00:15:30", res)
+        self.assertEqual(res["time2"], "18:31:06", res)
+        self.assertEqual(res["timeShort2"], "18:31", res)
+        self.assertNotIn("AM", res["loc1"])
+        self.assertNotIn("PM", res["loc2"])
         self.assertEqual(res["date1"], "22/12/2026")
         self.assertEqual(res["date2"], "11/12/2026")
         self.assertEqual(res["socD2"], "11/12/2026")
-        self.assertEqual(res["socDt2"], res["appDt2"])
-        self.assertTrue(res["appDt2"].startswith("11/12/2026,"), res)
+        self.assertEqual(res["socDt2"], "11/12/2026, 18:31:06")
+        self.assertEqual(res["appDt2"], "11/12/2026, 18:31:06")
         self.assertEqual(res["numStr"], "12,345")
 
         page.goto(f"{self.base_url}/db-siem", wait_until="domcontentloaded", timeout=10000)
@@ -834,8 +841,9 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         page.click("#dbs-sess-show-auto")
         page.wait_for_function("() => document.getElementById('dbs-sessions-tbody')?.innerText.includes('mdm_deployment')", timeout=8000)
         tbody_text = page.inner_text("#dbs-sessions-tbody")
-        self.assertRegex(tbody_text, r"\b\d{2}/\d{2}/20\d{2},\s")
-        self._assert_clean_page(ctx, page, errs, s500, "Standard DD/MM/YYYY date formatting")
+        self.assertRegex(tbody_text, r"\b\d{2}/\d{2}/20\d{2},\s+\d{2}:\d{2}:\d{2}\b")
+        self.assertNotRegex(tbody_text, r"\b(?:AM|PM)\b")
+        self._assert_clean_page(ctx, page, errs, s500, "Standard DD/MM/YYYY 24-hour date formatting")
 
     def test_13_report_previews_show_host_ip_project_and_website_scope(self):
         ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
@@ -864,6 +872,47 @@ class TestPlaywrightUISmoke(unittest.TestCase):
 
         page.evaluate("""() => { document.getElementById('preview-modal').style.display = 'none'; }""")
         self._assert_clean_page(ctx, page, errs, s500, "Report previews host/IP/project scope")
+
+    def test_14_asset_card_clean_and_modal_agent_footprint(self):
+        """Front asset card omits agent RAM/CPU badges while Asset Detail modal shows Agent+Auditd CPU and RAM."""
+        db_file = os.path.join(self.temp_dir, "smoke.db")
+        conn = sqlite3.connect(db_file)
+        try:
+            conn.execute(
+                "UPDATE servers SET agent_rss_mb = 36.6, agent_cgroup_mb = 48.2, agent_cpu_pct = 0.42, auditd_cpu_pct = 0.18 WHERE id = 1;"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        page.goto(f"{self.base_url}/dashboard", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => document.querySelector('#services-cards-grid .sp-asset-card') !== null", timeout=10000)
+
+        card_sub = page.inner_text("#services-cards-grid .sp-asset-card .sp-card-sub")
+        self.assertNotIn("37MB", card_sub)
+        self.assertNotIn("36.6", card_sub)
+        self.assertNotIn("MB", card_sub)
+
+        page.evaluate("openImage3Modal(1)")
+        page.wait_for_function("() => document.getElementById('i3-af-ram')?.innerText.includes('36.6 MB')", timeout=10000)
+        self.assertEqual(page.inner_text("#i3-af-cpu").strip(), "0.60%")
+        self.assertIn("Agent: 0.42%", page.inner_text("#i3-af-cpu-detail"))
+        self.assertIn("Auditd: 0.18%", page.inner_text("#i3-af-cpu-detail"))
+        self.assertEqual(page.inner_text("#i3-af-ram").strip(), "36.6 MB")
+        self.assertIn("Cgroup: 48.2 MB / 256 MB cap", page.inner_text("#i3-af-ram-detail"))
+        self.assertIn("Guarded", page.inner_text("#i3-af-status"))
+
+        page.goto(f"{self.base_url}/servers", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => document.querySelector('.sp-asset-card .sp-card-sub') !== null && typeof openImage3Modal === 'function'", timeout=10000)
+        srv_sub = page.inner_text(".sp-asset-card .sp-card-sub")
+        self.assertNotIn("MB", srv_sub)
+
+        page.evaluate("openImage3Modal(1)")
+        page.wait_for_function("() => document.getElementById('i3-af-ram')?.innerText.includes('36.6 MB')", timeout=10000)
+        self.assertEqual(page.inner_text("#i3-af-cpu").strip(), "0.60%")
+        self.assertIn("Auditd: 0.18%", page.inner_text("#i3-af-cpu-detail"))
+        self._assert_clean_page(ctx, page, errs, s500, "Asset card clean + modal Agent/Auditd footprint")
 
 
 if __name__ == "__main__":

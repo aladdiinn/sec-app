@@ -357,6 +357,121 @@ def _get_agent_self_memory(proc_status_path="/proc/self/status", cgroup_paths=No
         pass
     return rss_mb, cg_mb
 
+_self_cpu_lock = threading.Lock()
+_self_cpu_state = None
+
+def _read_proc_stat_total(stat_path="/proc/stat"):
+    """Read total CPU jiffies across all cores from the first line of /proc/stat."""
+    try:
+        with open(stat_path, "r", encoding="utf-8", errors="ignore") as f:
+            parts = f.readline().split()
+        if len(parts) >= 5 and parts[0] == "cpu":
+            return sum(int(x) for x in parts[1:] if x.isdigit())
+    except Exception:
+        pass
+    return None
+
+def _read_proc_pid_ticks(pid_stat_path):
+    """Read (utime + stime) ticks from /proc/<pid>/stat handling comms with spaces or parens."""
+    try:
+        with open(pid_stat_path, "r", encoding="utf-8", errors="ignore") as f:
+            raw = f.read()
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        rest = raw[rparen + 2:].split()
+        if len(rest) <= 12:
+            return None
+        return int(rest[11]) + int(rest[12])
+    except Exception:
+        return None
+
+def _read_auditd_cpu_sample(auditd_pid_paths=None, proc_root="/proc", auditd_cgroup_path=None):
+    """Read auditd CPU counter via /proc/<pid>/stat or cgroup v2 cpu.stat without subprocesses."""
+    pid_paths = auditd_pid_paths if auditd_pid_paths is not None else ("/run/auditd.pid", "/var/run/auditd.pid")
+    for pp in pid_paths:
+        try:
+            if pp and os.path.exists(pp):
+                with open(pp, "r", encoding="utf-8", errors="ignore") as f:
+                    pid_txt = f.read().strip()
+                if pid_txt.isdigit():
+                    ticks = _read_proc_pid_ticks(os.path.join(proc_root, pid_txt, "stat"))
+                    if ticks is not None:
+                        return ("ticks", pid_txt, ticks)
+        except Exception:
+            pass
+    cg_stat = auditd_cgroup_path if auditd_cgroup_path is not None else "/sys/fs/cgroup/system.slice/auditd.service/cpu.stat"
+    try:
+        if cg_stat and os.path.exists(cg_stat):
+            with open(cg_stat, "r", encoding="utf-8", errors="ignore") as cf:
+                for line in cf:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0] == "usage_usec" and parts[1].isdigit():
+                        return ("usec", "cg", int(parts[1]))
+    except Exception:
+        pass
+    return None
+
+def _get_agent_self_cpu(
+    stat_path="/proc/stat",
+    self_stat_path="/proc/self/stat",
+    auditd_pid_paths=None,
+    proc_root="/proc",
+    auditd_cgroup_path=None,
+    min_interval=5.0,
+    cpu_count=None,
+):
+    """Return (agent_cpu_pct, auditd_cpu_pct) as % of total host CPU without spawning subprocesses."""
+    global _self_cpu_state
+    now_mono = time.monotonic()
+    with _self_cpu_lock:
+        state = _self_cpu_state
+        if state is not None and min_interval > 0 and (now_mono - state["ts"]) < min_interval:
+            return state.get("last_agent"), state.get("last_auditd")
+
+        host_total = _read_proc_stat_total(stat_path)
+        self_ticks = _read_proc_pid_ticks(self_stat_path)
+        audit_sample = _read_auditd_cpu_sample(
+            auditd_pid_paths=auditd_pid_paths,
+            proc_root=proc_root,
+            auditd_cgroup_path=auditd_cgroup_path,
+        )
+        if host_total is None or self_ticks is None:
+            return (state.get("last_agent") if state else None), (state.get("last_auditd") if state else None)
+
+        agent_pct = state.get("last_agent") if state else None
+        auditd_pct = state.get("last_auditd") if state else None
+
+        if state is not None:
+            d_host = host_total - state["host_total"]
+            d_self = self_ticks - state["self_ticks"]
+            if d_host > 0 and d_self >= 0:
+                agent_pct = round(min(100.0, max(0.0, (d_self / float(d_host)) * 100.0)), 2)
+
+            prev_audit = state.get("audit_sample")
+            if audit_sample is not None and prev_audit is not None and audit_sample[0] == prev_audit[0] and audit_sample[1] == prev_audit[1]:
+                d_aud = audit_sample[2] - prev_audit[2]
+                if d_aud >= 0:
+                    if audit_sample[0] == "ticks" and d_host > 0:
+                        auditd_pct = round(min(100.0, max(0.0, (d_aud / float(d_host)) * 100.0)), 2)
+                    elif audit_sample[0] == "usec":
+                        dt_sec = now_mono - state["ts"]
+                        ncpu = max(1, int(cpu_count or os.cpu_count() or 1))
+                        if dt_sec > 0:
+                            auditd_pct = round(min(100.0, max(0.0, (d_aud / (dt_sec * ncpu * 1000000.0)) * 100.0)), 2)
+            elif audit_sample is None:
+                auditd_pct = None
+
+        _self_cpu_state = {
+            "ts": now_mono,
+            "host_total": host_total,
+            "self_ticks": self_ticks,
+            "audit_sample": audit_sample,
+            "last_agent": agent_pct,
+            "last_auditd": auditd_pct,
+        }
+        return agent_pct, auditd_pct
+
 class HeartbeatThread(threading.Thread):
     """
     Dedicated background thread that sends heartbeat metrics (CPU, RAM, Disk, Machine ID)
@@ -375,6 +490,7 @@ class HeartbeatThread(threading.Thread):
             mem = get_memory_percent()
             disk = get_disk_percent()
             self_rss_mb, self_cg_mb = _get_agent_self_memory()
+            self_cpu_pct, auditd_cpu_pct = _get_agent_self_cpu()
             mid = get_machine_id()
             tok = str(AGENT_TOKEN) if (AGENT_TOKEN and not str(AGENT_TOKEN).startswith("$")) else ""
             sid = ASSIGNED_SERVER_ID
@@ -400,6 +516,8 @@ class HeartbeatThread(threading.Thread):
                 "disk_percent": disk,
                 "agent_rss_mb": self_rss_mb,
                 "agent_cgroup_mb": self_cg_mb,
+                "agent_cpu_pct": self_cpu_pct,
+                "auditd_cpu_pct": auditd_cpu_pct,
                 "degraded_collectors": deg_map,
                 "cpu_backoff": _cpu_backoff_active,
                 "timestamp": time.time()
@@ -4758,6 +4876,7 @@ def main():
             mem = _safe_run("memory", get_memory_percent, 0.0)
             disk = _safe_run("disk", get_disk_percent, 0.0)
             self_rss_mb, self_cg_mb = _get_agent_self_memory()
+            self_cpu_pct, auditd_cpu_pct = _get_agent_self_cpu()
             procs = _safe_run("processes", get_processes, [])
             ports = _safe_run("ports", get_open_ports, [])
             bash_cmds = _safe_run("bash_commands", get_bash_commands, [])
@@ -4803,6 +4922,8 @@ def main():
                 "disk_percent": disk,
                 "agent_rss_mb": self_rss_mb,
                 "agent_cgroup_mb": self_cg_mb,
+                "agent_cpu_pct": self_cpu_pct,
+                "auditd_cpu_pct": auditd_cpu_pct,
                 "network_rx_bytes": rx,
                 "network_tx_bytes": tx,
                 "processes": procs,

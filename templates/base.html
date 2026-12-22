@@ -15,21 +15,29 @@
         document.documentElement.setAttribute('data-theme', t);
         window.USER_ROLE = "{{ session.get('user_role', 'normal') }}";
 
-        // Global standard Day/Month/Year (en-GB) date formatting across the entire SOC UI
+        // Global standard Day/Month/Year 24-hour (en-GB) date formatting across the entire SOC UI
         var origDateLocaleStr = Date.prototype.toLocaleString;
         var origDateOnlyStr = Date.prototype.toLocaleDateString;
         var origTimeOnlyStr = Date.prototype.toLocaleTimeString;
         function _useGbLocale(locales) {
           return locales === undefined || locales === null || (Array.isArray(locales) && locales.length === 0);
         }
-        function _upperMeridiem(s) {
-          return String(s).replace(/\b(am|pm)\b/g, function(m) { return m.toUpperCase(); });
-        }
-        var _defaultDtOpts = { day: '2-digit', month: '2-digit', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true };
+        var _defaultDtOpts = { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, hourCycle: 'h23' };
         var _defaultDOnlyOpts = { day: '2-digit', month: '2-digit', year: 'numeric' };
+        var _defaultTOnlyOpts = { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, hourCycle: 'h23' };
+        function _force24HourOpts(options, fallbackOpts) {
+          if (options === undefined || options === null) return fallbackOpts;
+          var copy = {};
+          for (var k in options) {
+            if (Object.prototype.hasOwnProperty.call(options, k)) copy[k] = options[k];
+          }
+          copy.hour12 = false;
+          if (!copy.hourCycle) copy.hourCycle = 'h23';
+          return copy;
+        }
         Date.prototype.toLocaleString = function(locales, options) {
           if (_useGbLocale(locales)) {
-            return _upperMeridiem(origDateLocaleStr.call(this, 'en-GB', options === undefined ? _defaultDtOpts : options));
+            return origDateLocaleStr.call(this, 'en-GB', _force24HourOpts(options, _defaultDtOpts));
           }
           return origDateLocaleStr.call(this, locales, options);
         };
@@ -41,7 +49,7 @@
         };
         Date.prototype.toLocaleTimeString = function(locales, options) {
           if (_useGbLocale(locales)) {
-            return _upperMeridiem(origTimeOnlyStr.call(this, 'en-GB', options));
+            return origTimeOnlyStr.call(this, 'en-GB', _force24HourOpts(options, _defaultTOnlyOpts));
           }
           return origTimeOnlyStr.call(this, locales, options);
         };
@@ -49,7 +57,7 @@
         window.formatSocDateTime = function(val, fallback) {
           if (val === undefined || val === null || val === '') return fallback !== undefined ? fallback : '';
           var d = val instanceof Date ? val : new Date(val);
-          return isNaN(d.getTime()) ? String(val) : _upperMeridiem(origDateLocaleStr.call(d, 'en-GB', _defaultDtOpts));
+          return isNaN(d.getTime()) ? String(val) : origDateLocaleStr.call(d, 'en-GB', _defaultDtOpts);
         };
         window.formatSocDate = function(val, fallback) {
           if (val === undefined || val === null || val === '') return fallback !== undefined ? fallback : '';
@@ -62,7 +70,7 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     {% block extra_css %}{% endblock %}
-    <script src="/static/js/asset_status.js?v=4.0"></script>
+    <script src="/static/js/asset_status.js?v=4.1"></script>
     <link rel="stylesheet" href="/static/css/theme.css?v=19" />
     <style>
         /* Sidebar Navigation Dividers */

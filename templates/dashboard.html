@@ -738,6 +738,28 @@
                 <div class="donut-gauges-row" id="i3-modal-donuts" style="padding:14px 10px; margin-top:14px;">
                     <!-- Rendered by updateModalDonuts -->
                 </div>
+                <div id="i3-agent-footprint" class="sp-agent-footprint-box" style="margin-top:14px; padding:12px 14px; background:var(--bg3); border:1px solid var(--border); border-radius:8px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:10px;">
+                        <span style="font-size:12px; font-weight:700; color:var(--text);">SOC Agent &amp; Auditd Footprint</span>
+                        <span id="i3-af-status" style="font-size:11px; color:var(--text2); font-family:monospace;">Waiting for telemetry</span>
+                    </div>
+                    <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
+                        <div style="padding:10px 12px; background:var(--card); border:1px solid var(--border); border-radius:6px;">
+                            <div style="display:flex; justify-content:space-between; align-items:baseline; gap:6px;">
+                                <span style="font-size:11px; color:var(--text2);">Agent + Auditd CPU</span>
+                                <strong id="i3-af-cpu" style="font-size:15px; color:var(--cyan); font-family:monospace;">--</strong>
+                            </div>
+                            <div id="i3-af-cpu-detail" style="font-size:11px; color:var(--text2); margin-top:4px; font-family:monospace;">Agent: -- · Auditd: --</div>
+                        </div>
+                        <div style="padding:10px 12px; background:var(--card); border:1px solid var(--border); border-radius:6px;">
+                            <div style="display:flex; justify-content:space-between; align-items:baseline; gap:6px;">
+                                <span style="font-size:11px; color:var(--text2);">Agent RAM Usage</span>
+                                <strong id="i3-af-ram" style="font-size:15px; color:var(--cyan); font-family:monospace;">--</strong>
+                            </div>
+                            <div id="i3-af-ram-detail" style="font-size:11px; color:var(--text2); margin-top:4px; font-family:monospace;">RSS: -- · Cgroup: -- / 256 MB cap</div>
+                        </div>
+                    </div>
+                </div>
                 <div style="display:none">
                     <div id="i3-m-cpu">0%</div>
                     <div id="i3-m-ram">0%</div>
@@ -1704,9 +1726,11 @@ async function openImage3Modal(serverId, opts) {
         if (document.getElementById('i3-m-ram')) document.getElementById('i3-m-ram').innerText = ram + '%';
         if (document.getElementById('i3-m-disk')) document.getElementById('i3-m-disk').innerText = disk + '%';
         if (typeof updateModalDonuts === 'function') updateModalDonuts(cpu, ram, disk);
+        if (typeof spRenderModalAgentFootprint === 'function') spRenderModalAgentFootprint(cached);
     } else {
         document.getElementById('i3-srv-name').innerText = 'Loading asset details...';
         document.getElementById('i3-srv-sub').innerText = 'Please wait...';
+        if (typeof spRenderModalAgentFootprint === 'function') spRenderModalAgentFootprint(null);
     }
 
     // Reset tabs
@@ -1802,6 +1826,7 @@ async function openImage3Modal(serverId, opts) {
         document.getElementById('i3-m-ram').style.color = ram > 85 ? 'var(--red)' : 'var(--text)';
         document.getElementById('i3-m-disk').innerText = disk + '%';
         updateModalDonuts(cpu, ram, disk);
+        if (typeof spRenderModalAgentFootprint === 'function') spRenderModalAgentFootprint(srv);
 
 
         // Incidents tab: Deduplicated Compact Rows matching Alerts page

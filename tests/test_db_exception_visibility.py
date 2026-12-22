@@ -409,9 +409,16 @@ class TestDbExceptionVisibilityAndDashboardStatus(unittest.TestCase):
         with open(os.path.join(root, "templates", "base.html"), "r", encoding="utf-8") as f:
             base_src = f.read()
         self.assertIn("window.SOC_DATE_LOCALE = 'en-GB';", base_src)
+        self.assertIn("hour12: false", base_src)
+        self.assertIn("hourCycle: 'h23'", base_src)
+        self.assertNotIn("hour12: true", base_src)
         self.assertIn("window.formatSocDateTime", base_src)
         self.assertIn("Date.prototype.toLocaleString", base_src)
         self.assertIn("Date.prototype.toLocaleDateString", base_src)
+        with open(os.path.join(root, "templates", "app_detail_modal.html"), "r", encoding="utf-8") as f:
+            adm_src = f.read()
+        self.assertNotIn("hour12: true", adm_src)
+        self.assertIn("hour12: false", adm_src)
         with open(os.path.join(root, "app.py"), "r", encoding="utf-8") as f:
             app_src = f.read()
         self.assertIn('strftime("%d/%m/%Y %H:%M:%S UTC")', app_src)

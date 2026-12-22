@@ -596,7 +596,7 @@ function formatAppDateTime(val) {
     if (!val) return '';
     if (typeof window.formatSocDateTime === 'function') return window.formatSocDateTime(val);
     const d = new Date(val);
-    return isNaN(d.getTime()) ? String(val) : d.toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true }).replace(/\b(am|pm)\b/g, m => m.toUpperCase());
+    return isNaN(d.getTime()) ? String(val) : d.toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, hourCycle: 'h23' });
 }
 
 // Modal Open & Close

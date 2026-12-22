@@ -462,16 +462,6 @@ function renderCompactAssetCard(s, opts = {}) {
 
     const canAdmin = window.USER_ROLE !== 'normal';
 
-    let rssHtml = '';
-    const rssVal = s.agent_rss_mb != null ? Number(s.agent_rss_mb) : null;
-    if (rssVal !== null && Number.isFinite(rssVal) && rssVal > 0) {
-        const rssColor = rssVal >= 190 ? '#f87171' : (rssVal >= 120 ? '#fbbf24' : '#94a3b8');
-        const cgTip = (s.agent_cgroup_mb != null && Number.isFinite(Number(s.agent_cgroup_mb)))
-            ? ` | cgroup: ${Number(s.agent_cgroup_mb).toFixed(1)} MB`
-            : '';
-        rssHtml = `<span style="margin-left:6px; font-size:10px; color:${rssColor};" title="Agent RSS: ${rssVal.toFixed(1)} MB${_spEsc(cgTip)}">&bull; ${Math.round(rssVal)}MB</span>`;
-    }
-
     return `
     <div id="${cardDomId}" class="sp-card sp-asset-card ${stateClass} fade-in" onclick="openImage3Modal(${id})">
         <div class="sp-card-head">
@@ -488,7 +478,7 @@ function renderCompactAssetCard(s, opts = {}) {
         <div class="sp-card-sub">
             <span class="sp-sub-ip" title="${ip}">${ip}</span>
             <span class="sp-sep">|</span>
-            <span class="sp-sub-ver"><span>v${_spEsc(rawAgentV)}</span>${rssHtml}${upHtml}</span>
+            <span class="sp-sub-ver"><span>v${_spEsc(rawAgentV)}</span>${upHtml}</span>
         </div>
 
         <div class="sp-metric-box sp-metric-2">
@@ -2021,3 +2011,67 @@ function spRenderDbSessions(containerId, countBadgeId, sessions, opts = {}) {
         </table>
     </div>`;
 }
+
+window.spRenderModalAgentFootprint = function spRenderModalAgentFootprint(srv) {
+    const box = document.getElementById('i3-agent-footprint');
+    if (!box) return;
+    const s = srv || {};
+    const numOrNull = (val) => {
+        if (val === null || val === undefined || val === '') return null;
+        const n = Number(val);
+        return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+    const fmtCpu = (val) => {
+        if (val === null) return '--';
+        return val >= 1.0 ? `${val.toFixed(1)}%` : `${val.toFixed(2)}%`;
+    };
+
+    const agCpu = numOrNull(s.agent_cpu_pct);
+    const auCpu = numOrNull(s.auditd_cpu_pct);
+    const rssMb = numOrNull(s.agent_rss_mb);
+    const cgMb = numOrNull(s.agent_cgroup_mb);
+    const totalCpu = (agCpu !== null || auCpu !== null) ? ((agCpu || 0) + (auCpu || 0)) : null;
+
+    const cpuEl = document.getElementById('i3-af-cpu');
+    const cpuSubEl = document.getElementById('i3-af-cpu-detail');
+    const ramEl = document.getElementById('i3-af-ram');
+    const ramSubEl = document.getElementById('i3-af-ram-detail');
+    const statusEl = document.getElementById('i3-af-status');
+
+    if (cpuEl) {
+        cpuEl.innerText = totalCpu !== null ? fmtCpu(totalCpu) : '--';
+        cpuEl.style.color = totalCpu === null
+            ? 'var(--text2)'
+            : (totalCpu >= 8.0 ? 'var(--red)' : (totalCpu >= 4.0 ? 'var(--amber)' : 'var(--green)'));
+    }
+    if (cpuSubEl) {
+        cpuSubEl.innerText = `Agent: ${fmtCpu(agCpu)} · Auditd: ${fmtCpu(auCpu)}`;
+    }
+
+    const ramPrimary = rssMb !== null ? rssMb : cgMb;
+    if (ramEl) {
+        ramEl.innerText = ramPrimary !== null ? `${ramPrimary.toFixed(1)} MB` : '--';
+        ramEl.style.color = ramPrimary === null
+            ? 'var(--text2)'
+            : (ramPrimary >= 190.0 ? 'var(--red)' : (ramPrimary >= 120.0 ? 'var(--amber)' : 'var(--green)'));
+    }
+    if (ramSubEl) {
+        const rssStr = rssMb !== null ? `${rssMb.toFixed(1)} MB` : '--';
+        const cgStr = cgMb !== null ? `${cgMb.toFixed(1)} MB` : '--';
+        ramSubEl.innerText = `RSS: ${rssStr} · Cgroup: ${cgStr} / 256 MB cap`;
+    }
+
+    if (statusEl) {
+        const ver = String(s.agent_version || '').trim();
+        if (totalCpu === null && ramPrimary === null) {
+            statusEl.innerText = ver ? `v${ver} · Waiting for telemetry` : 'Waiting for telemetry';
+            statusEl.style.color = 'var(--text2)';
+        } else if ((ramPrimary !== null && ramPrimary >= 190.0) || (totalCpu !== null && totalCpu >= 8.0)) {
+            statusEl.innerText = `${ver ? 'v' + ver + ' · ' : ''}Near cgroup cap (10% CPU / 256 MB)`;
+            statusEl.style.color = 'var(--amber)';
+        } else {
+            statusEl.innerText = `${ver ? 'v' + ver + ' · ' : ''}Guarded (10% CPU / 256 MB max)`;
+            statusEl.style.color = 'var(--green)';
+        }
+    }
+};
