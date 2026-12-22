@@ -363,8 +363,9 @@
             <div class="threat-feed-search">
                 <div class="threat-feed-search-wrap">
                     <input type="text" id="threat-feed-filter" autocomplete="off"
-                        placeholder="Search website URL, IP, host, title (click for suggestions)..."
+                        placeholder="Search website URL, asset host, IP, title (click for suggestions)..."
                         onfocus="showThreatSuggestions(this.value)"
+                        onclick="showThreatSuggestions(this.value)"
                         oninput="onThreatFilterInput(this.value)">
                     <button type="button" id="threat-feed-clear" onclick="clearThreatFilter()" title="Clear search"
                         style="display:none; position:absolute; right:8px; background:none; border:none; color:var(--muted); cursor:pointer; font-size:15px; line-height:1;">&times;</button>
@@ -390,11 +391,14 @@ let threatMap = null;
 let threatMarkersLayer = null;
 let allCriticalAlerts = [];
 let allWebsitesCatalog = [];
+let allAssetsCatalog = [];
 let filteredCriticalAlerts = [];
 let markerByKey = {};
 let selectedAlertKey = null;
 let activeFeedScope = 'all';
 let activeSevScope = 'critical';
+let selectedWebsiteId = null;
+let selectedAssetId = null;
 let lastPayloadSignature = '';
 let initialBoundsApplied = false;
 
@@ -430,15 +434,20 @@ function initThreatMap() {
 async function loadThreatMapData(forceFetch = false) {
     try {
         const qs = new URLSearchParams({ severities: activeSevScope });
+        if (selectedWebsiteId !== null) qs.set('app_id', String(selectedWebsiteId));
+        else if (selectedAssetId !== null) qs.set('server_id', String(selectedAssetId));
         const res = await fetch(`/api/dashboard/geoip?${qs.toString()}`);
         if (!res.ok) return;
         const data = await res.json();
         const items = Array.isArray(data) ? data : (data.items || []);
         const websites = Array.isArray(data?.websites) ? data.websites : [];
+        const assets = Array.isArray(data?.assets) ? data.assets : [];
         const summary = Array.isArray(data) ? null : (data.summary || null);
 
         allWebsitesCatalog = websites;
-        const sig = activeSevScope + '|' + JSON.stringify(items.map(i => [i.key, i.severity, i.occurrences, i.last_seen, i.status]));
+        allAssetsCatalog = assets;
+        const scopeKey = selectedWebsiteId !== null ? `w:${selectedWebsiteId}` : (selectedAssetId !== null ? `s:${selectedAssetId}` : 'all');
+        const sig = activeSevScope + '|' + scopeKey + '|' + JSON.stringify(items.map(i => [i.key, i.severity, i.occurrences, i.last_seen, i.status]));
         if (!forceFetch && sig === lastPayloadSignature) return;
         lastPayloadSignature = sig;
 
@@ -541,9 +550,37 @@ function setFeedScope(scope) {
     document.getElementById('feed-tab-all')?.classList.toggle('active', activeFeedScope === 'all');
     document.getElementById('feed-tab-web')?.classList.toggle('active', activeFeedScope === 'web');
     document.getElementById('feed-tab-server')?.classList.toggle('active', activeFeedScope === 'server');
+
+    const inp = document.getElementById('threat-feed-filter');
+    if (inp) {
+        inp.placeholder = activeFeedScope === 'web'
+            ? 'Search website name, URL, project (click for suggestions)...'
+            : (activeFeedScope === 'server'
+                ? 'Search asset hostname, IP, project (click for suggestions)...'
+                : 'Search website URL, asset host, IP, title (click for suggestions)...');
+    }
+
+    let needRefetch = false;
+    if (activeFeedScope === 'server' && selectedWebsiteId !== null) {
+        selectedWebsiteId = null;
+        if (inp) inp.value = '';
+        if (document.getElementById('threat-feed-clear')) document.getElementById('threat-feed-clear').style.display = 'none';
+        needRefetch = true;
+    } else if (activeFeedScope === 'web' && selectedAssetId !== null) {
+        selectedAssetId = null;
+        if (inp) inp.value = '';
+        if (document.getElementById('threat-feed-clear')) document.getElementById('threat-feed-clear').style.display = 'none';
+        needRefetch = true;
+    }
+
     const dd = document.getElementById('threat-suggest-dropdown');
-    if (dd && document.activeElement === document.getElementById('threat-feed-filter')) {
-        showThreatSuggestions(document.getElementById('threat-feed-filter').value);
+    if (dd && ((dd.style.display && dd.style.display !== 'none') || document.activeElement === inp)) {
+        showThreatSuggestions(inp ? inp.value : '');
+    }
+    if (needRefetch) {
+        lastPayloadSignature = '';
+        loadThreatMapData(true);
+        return;
     }
     applyFeedFilter(true);
 }
@@ -551,7 +588,15 @@ function setFeedScope(scope) {
 function onThreatFilterInput(val) {
     const clr = document.getElementById('threat-feed-clear');
     if (clr) clr.style.display = String(val || '').trim() ? 'block' : 'none';
+    const hadScoped = (selectedWebsiteId !== null || selectedAssetId !== null);
+    selectedWebsiteId = null;
+    selectedAssetId = null;
     showThreatSuggestions(val);
+    if (hadScoped) {
+        lastPayloadSignature = '';
+        loadThreatMapData(true);
+        return;
+    }
     applyFeedFilter(true);
 }
 
@@ -559,11 +604,31 @@ function clearThreatFilter() {
     const inp = document.getElementById('threat-feed-filter');
     const clr = document.getElementById('threat-feed-clear');
     const dd = document.getElementById('threat-suggest-dropdown');
+    const hadScoped = (selectedWebsiteId !== null || selectedAssetId !== null);
+    selectedWebsiteId = null;
+    selectedAssetId = null;
     if (inp) inp.value = '';
     if (clr) clr.style.display = 'none';
     if (dd) dd.style.display = 'none';
+    if (hadScoped) {
+        lastPayloadSignature = '';
+        loadThreatMapData(true);
+        return;
+    }
     applyFeedFilter(true);
     fitMapToCriticalAlerts(filteredCriticalAlerts);
+}
+
+function _renderThreatCountBadges(item) {
+    const crit = Number(item.critical_count || 0);
+    const high = Number(item.high_count || 0);
+    const open = Number(item.open_count || 0);
+    return `<span style="font-size:10px; font-family:monospace; white-space:nowrap;">
+        ${crit ? `<span style="color:#f87171; font-weight:700;">Crit:${crit}</span> ` : ''}
+        ${high ? `<span style="color:#fb923c; font-weight:700;">High:${high}</span> ` : ''}
+        ${(!crit && !high && open) ? `<span style="color:#facc15;">Open:${open}</span>` : ''}
+        ${(!open) ? '<span style="color:var(--muted);">0 open</span>' : ''}
+    </span>`;
 }
 
 function showThreatSuggestions(rawQuery) {
@@ -571,8 +636,9 @@ function showThreatSuggestions(rawQuery) {
     if (!dd) return;
     const qRaw = String(rawQuery || '').toLowerCase().trim();
     const qNorm = normalizeUrlSearch(qRaw);
+    const maxPerSection = activeFeedScope === 'all' ? 6 : 12;
 
-    const webMatches = (allWebsitesCatalog || []).filter(w => {
+    const webMatches = activeFeedScope === 'server' ? [] : (allWebsitesCatalog || []).filter(w => {
         if (!qRaw) return true;
         const wNorm = normalizeUrlSearch(w.primary_url);
         return (
@@ -581,20 +647,43 @@ function showThreatSuggestions(rawQuery) {
             (qNorm && wNorm.includes(qNorm)) ||
             String(w.project_name || '').toLowerCase().includes(qRaw)
         );
-    }).slice(0, 12);
+    }).slice(0, maxPerSection);
 
-    const assetTargetsMap = new Map();
+    let assetMatches = [];
     if (activeFeedScope !== 'web') {
-        (allCriticalAlerts || []).filter(a => a.source_category !== 'web').forEach(a => {
-            const key = a.target_name || a.ip;
-            if (!key) return;
-            if (qRaw && !`${a.target_name} ${a.ip} ${a.target_url}`.toLowerCase().includes(qRaw)) return;
-            const prev = assetTargetsMap.get(key) || { name: a.target_name || key, ip: a.ip || '', count: 0 };
-            prev.count += 1;
-            assetTargetsMap.set(key, prev);
-        });
+        if (Array.isArray(allAssetsCatalog) && allAssetsCatalog.length > 0) {
+            assetMatches = allAssetsCatalog.filter(a => {
+                if (!qRaw) return true;
+                return (
+                    String(a.name || '').toLowerCase().includes(qRaw) ||
+                    String(a.ip_address || '').toLowerCase().includes(qRaw) ||
+                    String(a.public_ip || '').toLowerCase().includes(qRaw) ||
+                    String(a.project_name || '').toLowerCase().includes(qRaw)
+                );
+            }).slice(0, maxPerSection);
+        } else {
+            const assetTargetsMap = new Map();
+            (allCriticalAlerts || []).filter(a => a.source_category !== 'web').forEach(a => {
+                const key = a.target_id || a.target_name || a.ip;
+                if (!key) return;
+                if (qRaw && !`${a.target_name} ${a.ip} ${a.target_url} ${a.project_name}`.toLowerCase().includes(qRaw)) return;
+                const prev = assetTargetsMap.get(key) || {
+                    id: a.target_id || 0,
+                    name: a.target_name || String(key),
+                    ip_address: a.ip || '',
+                    project_name: a.project_name || 'Unassigned',
+                    critical_count: 0,
+                    high_count: 0,
+                    open_count: 0,
+                };
+                prev.open_count += 1;
+                if (String(a.severity || '').toLowerCase() === 'critical') prev.critical_count += 1;
+                else if (String(a.severity || '').toLowerCase() === 'high') prev.high_count += 1;
+                assetTargetsMap.set(key, prev);
+            });
+            assetMatches = Array.from(assetTargetsMap.values()).slice(0, maxPerSection);
+        }
     }
-    const assetMatches = Array.from(assetTargetsMap.values()).slice(0, 6);
 
     if (webMatches.length === 0 && assetMatches.length === 0) {
         dd.style.display = 'none';
@@ -606,29 +695,25 @@ function showThreatSuggestions(rawQuery) {
         html += `<div style="padding:5px 10px; font-size:9.5px; font-weight:800; color:var(--green-1); text-transform:uppercase; background:var(--card-2); border-bottom:1px solid var(--border);">🌐 Monitored Websites (Select to view alerts)</div>`;
         html += webMatches.map(w => {
             const urlDisp = w.primary_url || w.name;
-            const safePick = (w.primary_url || w.name || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-            const countsBadge = `<span style="font-size:10px; font-family:monospace; white-space:nowrap;">
-                ${w.critical_count ? `<span style="color:#f87171; font-weight:700;">Crit:${w.critical_count}</span> ` : ''}
-                ${w.high_count ? `<span style="color:#fb923c; font-weight:700;">High:${w.high_count}</span> ` : ''}
-                ${(!w.critical_count && !w.high_count && w.open_count) ? `<span style="color:#facc15;">Open:${w.open_count}</span>` : ''}
-                ${(!w.open_count) ? '<span style="color:var(--muted);">0 open</span>' : ''}
-            </span>`;
-            return `<div class="threat-suggest-item" onclick="selectThreatWebsiteSuggestion('${safePick}', ${w.critical_count || 0}, ${w.high_count || 0}, ${w.open_count || 0})">
+            return `<div class="threat-suggest-item" onclick="selectThreatWebsiteSuggestion(${Number(w.id)})">
                 <div style="min-width:0; flex:1;">
                     <div style="font-weight:700; color:var(--navy); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">🌐 ${escapeHtml(w.name)}</div>
                     <div style="font-size:10px; color:var(--muted); font-family:monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(urlDisp)} · ${escapeHtml(w.project_name)}</div>
                 </div>
-                ${countsBadge}
+                ${_renderThreatCountBadges(w)}
             </div>`;
         }).join('');
     }
-    if (assetMatches.length > 0 && activeFeedScope !== 'web') {
-        html += `<div style="padding:5px 10px; font-size:9.5px; font-weight:800; color:var(--amber); text-transform:uppercase; background:var(--card-2); border-bottom:1px solid var(--border);">🖥️ Active Asset Targets</div>`;
+    if (assetMatches.length > 0) {
+        html += `<div style="padding:5px 10px; font-size:9.5px; font-weight:800; color:var(--amber); text-transform:uppercase; background:var(--card-2); border-bottom:1px solid var(--border);">🖥️ Monitored Assets (Select to view alerts)</div>`;
         html += assetMatches.map(a => {
-            const safeAsset = String(a.name || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-            return `<div class="threat-suggest-item" onclick="selectThreatAssetSuggestion('${safeAsset}')">
-                <div style="min-width:0; flex:1;"><span style="font-weight:700; color:var(--navy);">🖥️ ${escapeHtml(a.name)}</span></div>
-                <span style="font-size:10px; color:var(--amber); font-family:monospace;">${a.count} alert(s)</span>
+            const ipDisp = a.ip_address || a.public_ip || 'No IP';
+            return `<div class="threat-suggest-item" onclick="selectThreatAssetSuggestion(${Number(a.id)}, '${String(a.name || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')">
+                <div style="min-width:0; flex:1;">
+                    <div style="font-weight:700; color:var(--navy); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">🖥️ ${escapeHtml(a.name)}</div>
+                    <div style="font-size:10px; color:var(--muted); font-family:monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(ipDisp)} · ${escapeHtml(a.project_name || 'Unassigned')}</div>
+                </div>
+                ${_renderThreatCountBadges(a)}
             </div>`;
         }).join('');
     }
@@ -636,12 +721,18 @@ function showThreatSuggestions(rawQuery) {
     dd.style.display = 'block';
 }
 
-function selectThreatWebsiteSuggestion(filterVal, critCnt, highCnt, openCnt) {
+function selectThreatWebsiteSuggestion(appId) {
+    const w = (allWebsitesCatalog || []).find(item => Number(item.id) === Number(appId));
+    if (!w) return;
     const inp = document.getElementById('threat-feed-filter');
     const clr = document.getElementById('threat-feed-clear');
     const dd = document.getElementById('threat-suggest-dropdown');
-    if (inp) inp.value = filterVal || '';
-    if (clr) clr.style.display = filterVal ? 'block' : 'none';
+    const displayLabel = w.name || w.primary_url || '';
+
+    selectedWebsiteId = Number(w.id);
+    selectedAssetId = null;
+    if (inp) inp.value = displayLabel;
+    if (clr) clr.style.display = displayLabel ? 'block' : 'none';
     if (dd) dd.style.display = 'none';
 
     activeFeedScope = 'web';
@@ -649,28 +740,48 @@ function selectThreatWebsiteSuggestion(filterVal, critCnt, highCnt, openCnt) {
     document.getElementById('feed-tab-web')?.classList.add('active');
     document.getElementById('feed-tab-server')?.classList.remove('active');
 
-    // If selected website has 0 CRITICAL alerts but has HIGH / Open alerts, auto-include HIGH/ALL so attacks show immediately
-    if (Number(critCnt || 0) === 0 && Number(highCnt || 0) > 0 && activeSevScope === 'critical') {
-        setThreatSeverityScope('critical,high', { fetchNow: true });
-        return;
+    const critCnt = Number(w.critical_count || 0);
+    const highCnt = Number(w.high_count || 0);
+    const openCnt = Number(w.open_count || 0);
+    if (critCnt === 0 && highCnt > 0 && activeSevScope === 'critical') {
+        setThreatSeverityScope('critical,high', { fetchNow: false });
+    } else if (critCnt === 0 && highCnt === 0 && openCnt > 0 && activeSevScope !== 'all') {
+        setThreatSeverityScope('all', { fetchNow: false });
     }
-    if (Number(critCnt || 0) === 0 && Number(highCnt || 0) === 0 && Number(openCnt || 0) > 0 && activeSevScope !== 'all') {
-        setThreatSeverityScope('all', { fetchNow: true });
-        return;
-    }
-    applyFeedFilter(true);
-    fitMapToCriticalAlerts(filteredCriticalAlerts);
+
+    lastPayloadSignature = '';
+    loadThreatMapData(true);
 }
 
-function selectThreatAssetSuggestion(assetName) {
+function selectThreatAssetSuggestion(serverId, fallbackName) {
+    const a = (allAssetsCatalog || []).find(item => Number(item.id) === Number(serverId));
     const inp = document.getElementById('threat-feed-filter');
     const clr = document.getElementById('threat-feed-clear');
     const dd = document.getElementById('threat-suggest-dropdown');
-    if (inp) inp.value = assetName || '';
-    if (clr) clr.style.display = assetName ? 'block' : 'none';
+    const displayLabel = (a && a.name) || fallbackName || '';
+
+    selectedAssetId = Number(serverId) || null;
+    selectedWebsiteId = null;
+    if (inp) inp.value = displayLabel;
+    if (clr) clr.style.display = displayLabel ? 'block' : 'none';
     if (dd) dd.style.display = 'none';
-    applyFeedFilter(true);
-    fitMapToCriticalAlerts(filteredCriticalAlerts);
+
+    activeFeedScope = 'server';
+    document.getElementById('feed-tab-all')?.classList.remove('active');
+    document.getElementById('feed-tab-web')?.classList.remove('active');
+    document.getElementById('feed-tab-server')?.classList.add('active');
+
+    const critCnt = Number((a && a.critical_count) || 0);
+    const highCnt = Number((a && a.high_count) || 0);
+    const openCnt = Number((a && a.open_count) || 0);
+    if (critCnt === 0 && highCnt > 0 && activeSevScope === 'critical') {
+        setThreatSeverityScope('critical,high', { fetchNow: false });
+    } else if (critCnt === 0 && highCnt === 0 && openCnt > 0 && activeSevScope !== 'all') {
+        setThreatSeverityScope('all', { fetchNow: false });
+    }
+
+    lastPayloadSignature = '';
+    loadThreatMapData(true);
 }
 
 function formatLocationName(pt) {
@@ -745,6 +856,12 @@ function applyFeedFilter(rehighlight = true) {
     filteredCriticalAlerts = allCriticalAlerts.filter(pt => {
         if (activeFeedScope === 'web' && pt.source_category !== 'web') return false;
         if (activeFeedScope === 'server' && pt.source_category === 'web') return false;
+        if (selectedWebsiteId !== null) {
+            return pt.source_category === 'web' && Number(pt.target_id) === Number(selectedWebsiteId);
+        }
+        if (selectedAssetId !== null) {
+            return pt.source_category !== 'web' && Number(pt.target_id) === Number(selectedAssetId);
+        }
         if (!rawQ) return true;
         const targetUrl = String(pt.target_url || '').toLowerCase();
         const normTargetUrl = normalizeUrlSearch(targetUrl);

@@ -505,6 +505,66 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
         for tok in ("threat-suggest-dropdown", "normalizeUrlSearch", "setThreatSeverityScope", "sev-btn-high"):
             self.assertIn(tok, tm_html)
 
+    def test_threat_map_asset_suggestions_and_scoped_target_drills(self):
+        """Threat Map surfaces assets catalog and supports app_id / server_id drills even when >100 newer alerts exist elsewhere."""
+        c = sqlite3.connect(self.db_path)
+        c.execute(
+            "INSERT INTO applications (id, name, primary_url, project_id) VALUES (55, 'JVVNL-Bijlimitra', 'https://www.bijlimitra.com', 2);"
+        )
+        # Seed 110 newer high alerts on app 55 so default limit=100 fleet fetch pushes app 9 out of the top-100 slice
+        for i in range(110):
+            c.execute(
+                "INSERT INTO app_incidents (id, application_id, title, attacker_key, client_ip, user_name, severity, status, events_count, stages_count, first_event_at, last_event_at) "
+                "VALUES (?, 55, ?, ?, '157.50.206.39', '', 'high', 'open', 5, 1, datetime('now'), datetime('now', '+' || ? || ' seconds'));",
+                (1000 + i, f"Noise Flood #{i}", f"kno:{i}", i + 10),
+            )
+        # Seed 110 newer server alerts on server 13 so server 11's alerts are pushed out of global top-100
+        for i in range(110):
+            c.execute(
+                "INSERT INTO alerts (id, server_id, alert_type, severity, title, message, status, is_resolved, created_at) "
+                "VALUES (?, 13, 'WEB_BURST', 'warning', ?, 'msg', 'open', 0, datetime('now', '+' || ? || ' seconds'));",
+                (2000 + i, f"Server 13 Warning #{i}", i + 10),
+            )
+        c.commit()
+        c.close()
+
+        scoped_user = {"id": 10, "username": "jvvnl_op", "role": "normal", "is_admin": False}
+        req_base = Request({
+            "type": "http", "method": "GET", "path": "/api/dashboard/geoip",
+            "query_string": b"", "headers": [], "client": ("127.0.0.1", 50000),
+            "session": {"user_id": 10, "project_id": 2},
+        })
+
+        with patch.object(db, "get_db_connection", side_effect=lambda: _RowConn(self.db_path)), \
+             patch.object(app_module, "get_session_user", return_value=scoped_user), \
+             patch.object(app_module, "is_admin_user", return_value=False), \
+             patch.object(db, "get_user_allowed_project_ids", return_value=[2]):
+            res_fleet = _run_async(app_module.api_get_geoip(req_base, severities="all"))
+            res_app9 = _run_async(app_module.api_get_geoip(req_base, severities="all", app_id=9))
+            res_srv11 = _run_async(app_module.api_get_geoip(req_base, severities="all", server_id=11))
+
+        # Fleet response returns full assets catalog in project 2 with counts
+        assets = res_fleet.get("assets") or []
+        srv11 = next((a for a in assets if a["id"] == 11), None)
+        srv13 = next((a for a in assets if a["id"] == 13), None)
+        self.assertIsNotNone(srv11)
+        self.assertEqual(srv11["name"], "srv-jvvnl-1")
+        self.assertEqual(srv11["ip_address"], "192.168.150.11")
+        self.assertEqual(srv11["critical_count"], 2)
+        self.assertEqual(srv11["open_count"], 3)
+        self.assertIsNotNone(srv13)
+        self.assertEqual(srv13["open_count"], 110)
+
+        # Without app_id/server_id, newer 110 alerts pushed app 9 / server 11 out of top 100
+        self.assertFalse(any(it.get("target_id") == 9 for it in res_fleet["items"]))
+        self.assertFalse(any(it.get("source_category") != "web" and it.get("target_id") == 11 for it in res_fleet["items"]))
+
+        # Selecting app_id=9 or server_id=11 returns their alerts reliably (not 0!)
+        self.assertGreater(len(res_app9["items"]), 0)
+        self.assertTrue(all(it["source_category"] == "web" and it["target_id"] == 9 for it in res_app9["items"]))
+        self.assertEqual(len(res_srv11["items"]), 3)
+        self.assertTrue(all(it["source_category"] != "web" and it["target_id"] == 11 for it in res_srv11["items"]))
+
 
 if __name__ == "__main__":
     unittest.main()

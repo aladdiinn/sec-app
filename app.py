@@ -2826,12 +2826,14 @@ def _extract_critical_alert_origin_ip(raw_client_ip: str = "", evidence_data=Non
     )["ip"]
 
 
-def _build_critical_threat_map_payload(request: Request, severities: Optional[str] = "critical", app_id: Optional[int] = None) -> dict:
-    """Return active open Threat Map alerts (default CRITICAL; supports critical,high / all) + Website facets."""
+def _build_critical_threat_map_payload(request: Request, severities: Optional[str] = "critical", app_id: Optional[int] = None, server_id: Optional[int] = None) -> dict:
+    """Return active open Threat Map alerts (default CRITICAL; supports critical,high / all) + Website & Asset facets."""
     import math
     pid = get_effective_project_id(request)
-    raw_items = db.get_active_critical_threat_alerts(project_id=pid, limit=100, severities=severities, app_id=app_id)
+    fetch_limit = 200 if (app_id is not None or server_id is not None) else 100
+    raw_items = db.get_active_critical_threat_alerts(project_id=pid, limit=fetch_limit, severities=severities, app_id=app_id, server_id=server_id)
     websites_meta = db.get_threat_map_websites(project_id=pid)
+    assets_meta = db.get_threat_map_assets(project_id=pid)
 
     coord_counts = {}
     enriched_items = []
@@ -3008,6 +3010,7 @@ def _build_critical_threat_map_payload(request: Request, severities: Optional[st
     return {
         "items": enriched_items,
         "websites": websites_meta,
+        "assets": assets_meta,
         "summary": {
             "total_critical": len(enriched_items),
             "critical_count": crit_count,
@@ -3023,10 +3026,10 @@ def _build_critical_threat_map_payload(request: Request, severities: Optional[st
 
 @app.get("/api/dashboard/geoip")
 @app.get("/api/dashboard/threat-map")
-def api_get_geoip(request: Request, severities: Optional[str] = "critical", app_id: Optional[int] = None):
+def api_get_geoip(request: Request, severities: Optional[str] = "critical", app_id: Optional[int] = None, server_id: Optional[int] = None):
     if not get_session_user(request):
         return JSONResponse(status_code=401, content={"ok": False, "message": "Unauthorized"})
-    return _build_critical_threat_map_payload(request, severities=severities, app_id=app_id)
+    return _build_critical_threat_map_payload(request, severities=severities, app_id=app_id, server_id=server_id)
 
 @app.get("/api/events")
 def api_get_events(server_id: Optional[int] = None, limit: int = 100):

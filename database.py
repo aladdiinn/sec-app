@@ -9936,6 +9936,17 @@ def clear_threat(ip: str):
     finally:
         conn.close()
 
+def _tally_threat_catalog_sev(counts_map: dict, item_id: int, severity: str) -> None:
+    """Accumulate critical/high/open alert counts for Threat Map website or asset catalog entries."""
+    c = counts_map.setdefault(int(item_id), {"critical_count": 0, "high_count": 0, "open_count": 0})
+    c["open_count"] += 1
+    sv = str(severity or "medium").strip().lower()
+    if sv == "critical":
+        c["critical_count"] += 1
+    elif sv == "high":
+        c["high_count"] += 1
+
+
 def get_threat_map_websites(project_id=None) -> list:
     """Return monitored websites in scope with open Critical / High / Total Website SIEM alert counts."""
     conn = get_db_connection()
@@ -9966,14 +9977,7 @@ def get_threat_map_websites(project_id=None) -> list:
                       AND LOWER(COALESCE(status, 'open')) IN ('open', 'investigating', 'active', '');
                 """, tuple(app_ids))
                 for r in (cur.fetchall() or []):
-                    aid = int(r["application_id"])
-                    sv = str(r["sev"] or "medium")
-                    c = counts_by_app.setdefault(aid, {"critical_count": 0, "high_count": 0, "open_count": 0})
-                    c["open_count"] += 1
-                    if sv == "critical":
-                        c["critical_count"] += 1
-                    elif sv == "high":
-                        c["high_count"] += 1
+                    _tally_threat_catalog_sev(counts_by_app, r["application_id"], r["sev"])
             except Exception:
                 try:
                     conn.rollback()
@@ -10000,6 +10004,113 @@ def get_threat_map_websites(project_id=None) -> list:
         conn.close()
 
 
+def get_threat_map_assets(project_id=None) -> list:
+    """Return monitored server/DB assets in scope with deduplicated open Critical / High / Total alert counts."""
+    conn = get_db_connection()
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cur:
+            srv_pid_sql, srv_pid_params = _build_pid_filter("s.project_id", project_id)
+            pub_ip_expr = _servers_public_ip_select_expr(cur, "s")
+            cur.execute(f"""
+                SELECT s.id, s.hostname, s.name,
+                       COALESCE(s.ip_address, s.ip, '') AS ip_address,
+                       {pub_ip_expr},
+                       s.project_id,
+                       COALESCE(p.name, 'Unassigned') AS project_name
+                FROM servers s
+                LEFT JOIN projects p ON p.id = s.project_id
+                WHERE LOWER(COALESCE(s.status, 'online')) != 'merged' {srv_pid_sql}
+                ORDER BY COALESCE(s.hostname, s.name, '') ASC;
+            """, tuple(srv_pid_params))
+            servers = [dict(r) for r in (cur.fetchall() or [])]
+            if not servers:
+                return []
+            srv_ids = [int(s["id"]) for s in servers]
+            ph = ",".join(["%s"] * len(srv_ids))
+            counts_by_srv = {}
+            seen_inc_ids = set()
+            seen_keys = set()
+
+            try:
+                cur.execute(f"""
+                    SELECT id, server_id, title, dedup_key, LOWER(COALESCE(severity, 'medium')) AS sev
+                    FROM incidents
+                    WHERE server_id IN ({ph})
+                      AND LOWER(COALESCE(status, 'open')) IN ('open', 'investigating', 'active', '');
+                """, tuple(srv_ids))
+                for r in (cur.fetchall() or []):
+                    sid = r.get("server_id")
+                    if sid is None:
+                        continue
+                    seen_inc_ids.add(r.get("id"))
+                    t_norm = str(r.get("title") or "").strip().lower()
+                    dk_norm = str(r.get("dedup_key") or "").strip().lower()
+                    if (t_norm and (sid, "t", t_norm) in seen_keys) or (dk_norm and (sid, "d", dk_norm) in seen_keys):
+                        continue
+                    if t_norm:
+                        seen_keys.add((sid, "t", t_norm))
+                    if dk_norm:
+                        seen_keys.add((sid, "d", dk_norm))
+                    _tally_threat_catalog_sev(counts_by_srv, sid, r.get("sev"))
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+            try:
+                cur.execute(f"""
+                    SELECT server_id, case_id, title, dedup_key, LOWER(COALESCE(severity, 'medium')) AS sev
+                    FROM alerts
+                    WHERE server_id IN ({ph})
+                      AND is_resolved IS NOT TRUE
+                      AND LOWER(COALESCE(status, 'open')) IN ('open', 'investigating', 'active', '');
+                """, tuple(srv_ids))
+                for r in (cur.fetchall() or []):
+                    sid = r.get("server_id")
+                    if sid is None:
+                        continue
+                    cid = r.get("case_id")
+                    t_norm = str(r.get("title") or "").strip().lower()
+                    dk_norm = str(r.get("dedup_key") or "").strip().lower()
+                    if (cid and cid in seen_inc_ids) or (dk_norm and (sid, "d", dk_norm) in seen_keys) or (t_norm and (sid, "t", t_norm) in seen_keys):
+                        continue
+                    if t_norm:
+                        seen_keys.add((sid, "t", t_norm))
+                    if dk_norm:
+                        seen_keys.add((sid, "d", dk_norm))
+                    _tally_threat_catalog_sev(counts_by_srv, sid, r.get("sev"))
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+            out = []
+            for s in servers:
+                sid = int(s["id"])
+                cnt = counts_by_srv.get(sid, {"critical_count": 0, "high_count": 0, "open_count": 0})
+                disp_name = str(s.get("hostname") or s.get("name") or f"Asset #{sid}").strip()
+                out.append({
+                    "id": sid,
+                    "name": disp_name,
+                    "ip_address": str(s.get("ip_address") or "").strip(),
+                    "public_ip": str(s.get("server_public_ip") or "").strip(),
+                    "project_id": s.get("project_id"),
+                    "project_name": s.get("project_name") or "Unassigned",
+                    **cnt,
+                })
+            out.sort(key=lambda a: (-a["critical_count"], -a["high_count"], -a["open_count"], a["name"].lower()))
+            return out
+    except Exception as e:
+        logger.debug(f"get_threat_map_assets error: {e}")
+        return []
+    finally:
+        conn.close()
+
+
 def _parse_threat_map_severities(severities=None) -> tuple:
     """Normalize Threat Map severity filter ('critical' default, 'critical,high', or 'all') into allowed tokens."""
     raw = str(severities or "critical").strip().lower()
@@ -10012,7 +10123,7 @@ def _parse_threat_map_severities(severities=None) -> tuple:
     return allowed
 
 
-def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severities=None, app_id=None):
+def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severities=None, app_id=None, server_id=None):
     """Fetch deduplicated active/open threat alerts across Website SIEM and Server SIEM."""
     conn = get_db_connection()
     if not conn:
@@ -10028,38 +10139,39 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severit
 
     try:
         with conn.cursor() as cur:
-            # 1. Website SIEM active open incidents (app_incidents)
+            # 1. Website SIEM active open incidents (skipped when filtering to a single server_id)
             app_details_map = {}
             raw_app_inc_rows = []
-            try:
-                app_pid_sql, app_pid_params = _build_pid_filter("a.project_id", project_id)
-                app_filter_sql = ""
-                app_filter_params = []
-                if app_id is not None:
-                    app_filter_sql = " AND ai.application_id = %s"
-                    app_filter_params.append(int(app_id))
-                cur.execute(f"""
-                    SELECT ai.id, ai.application_id, ai.title, ai.attacker_key, ai.client_ip, ai.user_name,
-                           ai.severity, ai.status, ai.events_count, ai.stages_count, ai.mitre_tactics,
-                           ai.first_event_at, ai.last_event_at,
-                           a.name AS target_name, a.primary_url, a.project_id,
-                           COALESCE(p.name, 'Unassigned') AS project_name
-                    FROM app_incidents ai
-                    JOIN applications a ON a.id = ai.application_id
-                    LEFT JOIN projects p ON p.id = a.project_id
-                    WHERE LOWER(COALESCE(ai.severity, '')) IN ({sev_ph})
-                      AND LOWER(COALESCE(ai.status, 'open')) IN ('open', 'investigating', 'active', '')
-                      {app_pid_sql}
-                      {app_filter_sql}
-                    ORDER BY COALESCE(ai.last_event_at, ai.first_event_at) DESC
-                    LIMIT %s;
-                """, tuple(list(sev_tuple) + app_pid_params + app_filter_params + [cap]))
-                raw_app_inc_rows = cur.fetchall() or []
-            except Exception:
+            if server_id is None:
                 try:
-                    conn.rollback()
+                    app_pid_sql, app_pid_params = _build_pid_filter("a.project_id", project_id)
+                    app_filter_sql = ""
+                    app_filter_params = []
+                    if app_id is not None:
+                        app_filter_sql = " AND ai.application_id = %s"
+                        app_filter_params.append(int(app_id))
+                    cur.execute(f"""
+                        SELECT ai.id, ai.application_id, ai.title, ai.attacker_key, ai.client_ip, ai.user_name,
+                               ai.severity, ai.status, ai.events_count, ai.stages_count, ai.mitre_tactics,
+                               ai.first_event_at, ai.last_event_at,
+                               a.name AS target_name, a.primary_url, a.project_id,
+                               COALESCE(p.name, 'Unassigned') AS project_name
+                        FROM app_incidents ai
+                        JOIN applications a ON a.id = ai.application_id
+                        LEFT JOIN projects p ON p.id = a.project_id
+                        WHERE LOWER(COALESCE(ai.severity, '')) IN ({sev_ph})
+                          AND LOWER(COALESCE(ai.status, 'open')) IN ('open', 'investigating', 'active', '')
+                          {app_pid_sql}
+                          {app_filter_sql}
+                        ORDER BY COALESCE(ai.last_event_at, ai.first_event_at) DESC
+                        LIMIT %s;
+                    """, tuple(list(sev_tuple) + app_pid_params + app_filter_params + [cap]))
+                    raw_app_inc_rows = cur.fetchall() or []
                 except Exception:
-                    pass
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
 
             if raw_app_inc_rows:
                 app_ids_needed = list({int(r.get("application_id")) for r in raw_app_inc_rows if r.get("application_id") is not None})
@@ -10101,6 +10213,9 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severit
 
             # 2. Server SIEM active open incidents (skipped when filtering to a single website app_id)
             srv_pid_sql, srv_pid_params = _build_pid_filter("s.project_id", project_id)
+            srv_filter_sql_i = " AND i.server_id = %s" if server_id is not None else ""
+            srv_filter_sql_a = " AND a.server_id = %s" if server_id is not None else ""
+            srv_filter_params = [int(server_id)] if server_id is not None else []
             pub_ip_expr = _servers_public_ip_select_expr(cur, "s")
             if app_id is None:
                 try:
@@ -10120,9 +10235,10 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severit
                         WHERE LOWER(COALESCE(i.severity, '')) IN ({sev_ph})
                           AND LOWER(COALESCE(i.status, 'open')) IN ('open', 'investigating', 'active', '')
                           {srv_pid_sql}
+                          {srv_filter_sql_i}
                         ORDER BY COALESCE(i.last_seen, i.updated_at, i.created_at) DESC
                         LIMIT %s;
-                    """, tuple(list(sev_tuple) + srv_pid_params + [cap]))
+                    """, tuple(list(sev_tuple) + srv_pid_params + srv_filter_params + [cap]))
                     for row in (cur.fetchall() or []):
                         rec = dict(row)
                         seen_incident_ids.add(rec.get("id"))
@@ -10166,9 +10282,10 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severit
                           AND a.is_resolved IS NOT TRUE
                           AND LOWER(COALESCE(a.status, 'open')) IN ('open', 'investigating', 'active', '')
                           {srv_pid_sql}
+                          {srv_filter_sql_a}
                         ORDER BY COALESCE(a.last_seen, a.created_at) DESC
                         LIMIT %s;
-                    """, tuple(list(sev_tuple) + srv_pid_params + [cap]))
+                    """, tuple(list(sev_tuple) + srv_pid_params + srv_filter_params + [cap]))
                     for row in (cur.fetchall() or []):
                         rec = dict(row)
                         cid = rec.get("case_id")

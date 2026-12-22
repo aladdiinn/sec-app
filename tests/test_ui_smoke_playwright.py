@@ -914,6 +914,68 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         self.assertIn("Auditd: 0.18%", page.inner_text("#i3-af-cpu-detail"))
         self._assert_clean_page(ctx, page, errs, s500, "Asset card clean + modal Agent/Auditd footprint")
 
+    def test_15_threat_map_website_and_asset_suggestions(self):
+        """Threat Map shows scoped Website & Asset suggestions and loads selected target alerts accurately."""
+        db_file = os.path.join(self.temp_dir, "smoke.db")
+        conn = sqlite3.connect(db_file)
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO applications (id, name, primary_url, environment, status, created_by)
+                VALUES (1, 'Smoke Portal', 'https://portal.example.local/login', 'Production', 'RECEIVING', 'smoke'),
+                       (2, 'Noise Flood Site', 'https://noise.example.local', 'Production', 'RECEIVING', 'smoke');
+                """
+            )
+            # Push 105 newer open incidents onto app 2 so app 1 drops outside the unfiltered limit=100 window
+            for idx in range(105):
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO app_incidents
+                    (id, application_id, title, attacker_key, client_ip, user_name, severity, status, events_count, stages_count, first_event_at, last_event_at)
+                    VALUES (?, 2, ?, ?, '157.50.206.39', '', 'high', 'open', 5, 1, datetime('now'), datetime('now', '+' || ? || ' seconds'));
+                    """,
+                    (500 + idx, f"Noise Flood #{idx}", f"noise:{idx}", idx + 10),
+                )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO app_incidents
+                (id, application_id, title, attacker_key, client_ip, user_name, severity, status, events_count, stages_count, first_event_at, last_event_at)
+                VALUES (101, 1, 'Portal KNO Enumeration Alert', 'kno:1', '157.50.206.39', '', 'high', 'open', 12, 1, datetime('now', '-5 minutes'), datetime('now', '-5 minutes'));
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        page.goto(f"{self.base_url}/threat-map", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => Array.isArray(allWebsitesCatalog) && Array.isArray(allAssetsCatalog) && allAssetsCatalog.length > 0", timeout=10000)
+
+        # 1. On WEBSITES tab, clicking search shows Smoke Portal (High:1) and clicking it fetches app_id=1 so >0 alerts render
+        page.click("#feed-tab-web")
+        page.click("#threat-feed-filter")
+        page.wait_for_function("() => document.getElementById('threat-suggest-dropdown')?.style.display === 'block'", timeout=5000)
+        dd_web = page.inner_text("#threat-suggest-dropdown")
+        self.assertIn("Smoke Portal", dd_web)
+        self.assertNotIn("MONITORED ASSETS", dd_web.upper())
+
+        page.click("#threat-suggest-dropdown .threat-suggest-item:has-text('Smoke Portal')")
+        page.wait_for_function("() => document.getElementById('feed-section-websites')?.innerText.includes('Portal KNO Enumeration Alert')", timeout=10000)
+        self.assertEqual(page.input_value("#threat-feed-filter"), "Smoke Portal")
+
+        # 2. Switching to ASSETS tab clears website selection & clicking search immediately surfaces Monitored Assets (no websites hiding assets)
+        page.click("#feed-tab-server")
+        page.click("#threat-feed-filter")
+        page.wait_for_function("() => document.getElementById('threat-suggest-dropdown')?.style.display === 'block' && (document.getElementById('threat-suggest-dropdown')?.textContent || '').includes('Monitored Assets')", timeout=5000)
+        dd_srv = page.inner_text("#threat-suggest-dropdown")
+        self.assertIn("smoke-srv-01", dd_srv)
+        self.assertNotIn("MONITORED WEBSITES", dd_srv.upper())
+
+        page.click("#threat-suggest-dropdown .threat-suggest-item:has-text('smoke-srv-01')")
+        page.wait_for_function("() => document.getElementById('feed-section-assets')?.innerText.includes('Smoke Critical Alert')", timeout=10000)
+        self.assertEqual(page.input_value("#threat-feed-filter"), "smoke-srv-01")
+        self._assert_clean_page(ctx, page, errs, s500, "Threat map website and asset suggestions")
+
 
 if __name__ == "__main__":
     unittest.main()
