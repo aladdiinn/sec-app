@@ -1,0 +1,9 @@
+{
+  "version": "2.2.13",
+  "target_version": "2.2.13",
+  "min_supported_version": "1.6.0",
+  "sha256": "f48857da5638d345fb307f6911318847bac953476a8bb53ea2094ae48ac38718",
+  "signature": "D2m/p8WFSgH6dqxcABesYqhfoMZSOojr+lx8akrAUZgtiGAlg5+sT9g5AFba6eOG8az0eAfCh4daAyxgGPNXBg==",
+  "size": 218949,
+  "public_key": "60183709e8f276193b4ed817e3a8223a2b2bd589f0ebd1899839aa303ee342f0"
+}
