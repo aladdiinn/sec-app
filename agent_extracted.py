@@ -4462,6 +4462,119 @@ def collect_db_siem_telemetry(force_discovery=False):
     }
 
 
+SYSTEMD_LIMITS_DIR = "/etc/systemd/system"
+_SYSTEMD_RUN_DIR = "/run/systemd/system"
+_SYSTEMD_SERVICE_SEARCH_DIRS = ("/etc/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system")
+_SYSTEMD_LIMITS_CONF = (
+    "[Service]\n"
+    "Nice=10\n"
+    "IOSchedulingClass=idle\n"
+    "CPUAccounting=yes\n"
+    "CPUQuota=10%\n"
+    "MemoryAccounting=yes\n"
+    "MemoryHigh=infinity\n"
+    "MemoryMax=256M\n"
+    "MemorySwapMax=0\n"
+    "TasksMax=50\n"
+)
+
+
+def _systemd_unit_exists(sp_unit, base_dir=None):
+    dirs = (base_dir,) if base_dir else _SYSTEMD_SERVICE_SEARCH_DIRS
+    for d in dirs:
+        if os.path.exists(os.path.join(d, f"{sp_unit}.service")):
+            return True
+    return False
+
+
+def ensure_systemd_resource_limits(systemd_dir=None, run_dir=None, run_cmd=None):
+    """Idempotently sync systemd cgroup limits (MemoryHigh=infinity, MemoryMax=256M, MemorySwapMax=0) for existing agent units."""
+    try:
+        if run_dir is None and systemd_dir is None and os.name != "posix":
+            return False
+        if systemd_dir is None and getattr(os, "geteuid", lambda: -1)() != 0:
+            return False
+        chk_run_dir = run_dir or _SYSTEMD_RUN_DIR
+        if not os.path.isdir(chk_run_dir):
+            return False
+        import shutil
+        if run_cmd is None and not shutil.which("systemctl"):
+            return False
+        exec_cmd = run_cmd or (lambda cmd, timeout=15: subprocess.run(cmd, capture_output=True, text=True, timeout=timeout))
+
+        target_root = systemd_dir or SYSTEMD_LIMITS_DIR
+        changed = False
+        present_units = []
+        for sp_unit in ("securepulse", "securepulse-agent"):
+            if not _systemd_unit_exists(sp_unit, base_dir=systemd_dir):
+                continue
+            present_units.append(sp_unit)
+            dropin_dir = os.path.join(target_root, f"{sp_unit}.service.d")
+            dropin_file = os.path.join(dropin_dir, "securepulse-limits.conf")
+            existing = ""
+            try:
+                if os.path.exists(dropin_file):
+                    with open(dropin_file, "r", encoding="utf-8") as fh:
+                        existing = fh.read().strip()
+            except Exception:
+                existing = ""
+
+            if existing != _SYSTEMD_LIMITS_CONF.strip():
+                try:
+                    os.makedirs(dropin_dir, exist_ok=True)
+                    tmp_conf = f"{dropin_file}.tmp"
+                    with open(tmp_conf, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(_SYSTEMD_LIMITS_CONF)
+                    os.chmod(tmp_conf, 0o644)
+                    os.replace(tmp_conf, dropin_file)
+                    changed = True
+                except (PermissionError, OSError):
+                    return False
+
+            if not changed:
+                try:
+                    res_show = exec_cmd(
+                        ["systemctl", "show", sp_unit, "-p", "MemoryHigh", "-p", "MemorySwapMax", "-p", "MemoryMax"],
+                        timeout=10,
+                    )
+                    show_out = getattr(res_show, "stdout", "") or ""
+                    for ln in show_out.splitlines():
+                        if "=" not in ln:
+                            continue
+                        k, v = ln.split("=", 1)
+                        k = k.strip()
+                        v = v.strip()
+                        if k == "MemoryHigh" and v not in ("", "infinity"):
+                            changed = True
+                        elif k == "MemorySwapMax" and v not in ("", "0", "(null)"):
+                            changed = True
+                        elif k == "MemoryMax" and v not in ("", "268435456"):
+                            changed = True
+                except Exception:
+                    pass
+
+        if not present_units or not changed:
+            return False
+
+        exec_cmd(["systemctl", "daemon-reload"], timeout=15)
+        for sp_unit in present_units:
+            act = exec_cmd(["systemctl", "is-active", "--quiet", sp_unit], timeout=10)
+            if getattr(act, "returncode", 1) == 0:
+                exec_cmd(
+                    [
+                        "systemctl", "set-property", sp_unit,
+                        "CPUAccounting=yes", "CPUQuota=10%", "MemoryAccounting=yes",
+                        "MemoryHigh=infinity", "MemoryMax=256M", "TasksMax=50",
+                    ],
+                    timeout=10,
+                )
+                exec_cmd(["systemctl", "set-property", sp_unit, "MemorySwapMax=0"], timeout=10)
+                exec_cmd(["systemctl", "set-property", sp_unit, "Nice=10"], timeout=10)
+        return True
+    except Exception:
+        return False
+
+
 # Main loop
 def main():
     global push_count, daily_inventory_done_date, daily_malware_scan_done_date, discovered_paths, ASSIGNED_SERVER_ID
@@ -4476,6 +4589,7 @@ def main():
 
     # Inform systemd service manager of active ready state immediately
     notify_systemd("READY=1")
+    threading.Thread(target=ensure_systemd_resource_limits, daemon=True).start()
 
     # Start dedicated independent heartbeat thread and send immediate initial heartbeat before heavy collectors run
     hb_thread = HeartbeatThread(interval=PUSH_INTERVAL)

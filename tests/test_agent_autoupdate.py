@@ -690,5 +690,101 @@ print("[{APP_BRAND}] Note: unescaped literal placeholder")
             js_src = f.read()
         self.assertIn("else if (upStat === 'up_to_date' || !upStat)", js_src)
 
+    def test_r9_autoupdate_syncs_systemd_resource_limits_dropin_and_watchdog(self):
+        """R9: Auto-updated agents sync MemoryHigh=infinity/MemoryMax=256M/MemorySwapMax=0 drop-in & watchdog without SSH."""
+        import importlib.util
+        import types
+        import app as app_module
+
+        root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        built_agent = os.path.join(root_dir, "static", "agents", f"agent-{version.AGENT_VERSION}.py")
+        self.assertTrue(os.path.exists(built_agent), f"Built agent artifact missing: {built_agent}")
+
+        spec = importlib.util.spec_from_file_location("sp_agent_r9", built_agent)
+        ag_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ag_mod)
+
+        # 1. Verify watchdog & /setup_agent_updater.sh write drop-in + daemon-reload before restart
+        with open(built_agent, "r", encoding="utf-8") as fh:
+            ag_src = fh.read()
+        wd_block = ag_src.split("def _spawn_restart_watchdog", 1)[1].split("def check_and_apply_update", 1)[0]
+        for token in (
+            "securepulse-limits.conf",
+            "MemoryHigh=infinity",
+            "MemoryMax=256M",
+            "MemorySwapMax=0",
+            'if [ -w "/etc/systemd/system/$sp_unit.service.d" ]',
+            "systemctl daemon-reload",
+        ):
+            self.assertIn(token, wd_block)
+        self.assertLess(wd_block.index("systemctl daemon-reload"), wd_block.index("systemctl restart securepulse"))
+
+        class MockReq:
+            method = "GET"
+            base_url = "https://soc.bsmartone.com:3443/"
+            headers = {}
+
+        upd_resp = app_module.setup_agent_updater_endpoint(MockReq())
+        upd_sh = upd_resp.body.decode("utf-8")
+        for token in ("securepulse-limits.conf", "MemoryHigh=infinity", "MemoryMax=256M", "MemorySwapMax=0", "systemctl daemon-reload"):
+            self.assertIn(token, upd_sh)
+        self.assertLess(upd_sh.index("systemctl daemon-reload"), upd_sh.index("systemctl restart securepulse"))
+
+        # 2. Verify ensure_systemd_resource_limits() creates drop-in, reloads, applies live set-property, and is idempotent
+        with tempfile.TemporaryDirectory() as td:
+            sys_dir = os.path.join(td, "systemd")
+            run_dir = os.path.join(td, "run_systemd")
+            os.makedirs(sys_dir, exist_ok=True)
+            os.makedirs(run_dir, exist_ok=True)
+            with open(os.path.join(sys_dir, "securepulse.service"), "w", encoding="utf-8") as fh:
+                fh.write("[Service]\nMemoryHigh=200M\nMemoryMax=256M\n")
+
+            cmds = []
+
+            def fake_run(cmd, timeout=15):
+                cmds.append(list(cmd))
+                if cmd[:2] == ["systemctl", "show"]:
+                    return types.SimpleNamespace(returncode=0, stdout="MemoryHigh=infinity\nMemorySwapMax=0\nMemoryMax=268435456\n")
+                return types.SimpleNamespace(returncode=0, stdout="")
+
+            changed1 = ag_mod.ensure_systemd_resource_limits(systemd_dir=sys_dir, run_dir=run_dir, run_cmd=fake_run)
+            self.assertTrue(changed1)
+            dropin_path = os.path.join(sys_dir, "securepulse.service.d", "securepulse-limits.conf")
+            self.assertTrue(os.path.exists(dropin_path))
+            with open(dropin_path, "r", encoding="utf-8") as fh:
+                conf_txt = fh.read()
+            for directive in ("MemoryHigh=infinity", "MemoryMax=256M", "MemorySwapMax=0", "CPUQuota=10%", "Nice=10"):
+                self.assertIn(directive, conf_txt)
+            self.assertIn(["systemctl", "daemon-reload"], cmds)
+            self.assertTrue(any(c[:3] == ["systemctl", "set-property", "securepulse"] and "MemoryHigh=infinity" in c for c in cmds))
+            self.assertIn(["systemctl", "set-property", "securepulse", "MemorySwapMax=0"], cmds)
+
+            # Second run must be idempotent when drop-in and live show match
+            cmds.clear()
+            changed2 = ag_mod.ensure_systemd_resource_limits(systemd_dir=sys_dir, run_dir=run_dir, run_cmd=fake_run)
+            self.assertFalse(changed2)
+            self.assertEqual(cmds, [["systemctl", "show", "securepulse", "-p", "MemoryHigh", "-p", "MemorySwapMax", "-p", "MemoryMax"]])
+
+            # Live mismatch (e.g. MemoryHigh=209715200 / MemorySwapMax=infinity) must trigger live set-property repair
+            cmds.clear()
+
+            def fake_run_stale(cmd, timeout=15):
+                cmds.append(list(cmd))
+                if cmd[:2] == ["systemctl", "show"]:
+                    return types.SimpleNamespace(returncode=0, stdout="MemoryHigh=209715200\nMemorySwapMax=infinity\nMemoryMax=268435456\n")
+                return types.SimpleNamespace(returncode=0, stdout="")
+
+            changed3 = ag_mod.ensure_systemd_resource_limits(systemd_dir=sys_dir, run_dir=run_dir, run_cmd=fake_run_stale)
+            self.assertTrue(changed3)
+            self.assertIn(["systemctl", "daemon-reload"], cmds)
+            self.assertIn(["systemctl", "set-property", "securepulse", "MemorySwapMax=0"], cmds)
+
+            # Non-systemd host or PermissionError (ProtectSystem=strict) must degrade cleanly without raising
+            self.assertFalse(ag_mod.ensure_systemd_resource_limits(systemd_dir=sys_dir, run_dir=os.path.join(td, "no_systemd"), run_cmd=fake_run))
+            with patch.object(ag_mod.os, "replace", side_effect=PermissionError("read-only filesystem")):
+                with open(dropin_path, "w", encoding="utf-8") as fh:
+                    fh.write("[Service]\nMemoryHigh=200M\n")
+                self.assertFalse(ag_mod.ensure_systemd_resource_limits(systemd_dir=sys_dir, run_dir=run_dir, run_cmd=fake_run))
+
 if __name__ == "__main__":
     unittest.main()

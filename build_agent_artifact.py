@@ -92,6 +92,28 @@ def _spawn_restart_watchdog(sid, target_ver):
             f.write(f"""#!/bin/bash
 sleep 2
 echo "[WATCHDOG] Restarting SecurePulse agent service after update to v{target_ver}..." >> /var/log/securepulse_agent.log
+if command -v systemctl >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+    for sp_unit in securepulse securepulse-agent; do
+        if [ -e "/etc/systemd/system/$sp_unit.service" ] || [ -e "/lib/systemd/system/$sp_unit.service" ] || [ -e "/usr/lib/systemd/system/$sp_unit.service" ]; then
+            mkdir -p "/etc/systemd/system/$sp_unit.service.d" 2>/dev/null || true
+            if [ -w "/etc/systemd/system/$sp_unit.service.d" ]; then
+                cat << 'SP_CAP_EOF' > "/etc/systemd/system/$sp_unit.service.d/securepulse-limits.conf" 2>/dev/null || true
+[Service]
+Nice=10
+IOSchedulingClass=idle
+CPUAccounting=yes
+CPUQuota=10%
+MemoryAccounting=yes
+MemoryHigh=infinity
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=50
+SP_CAP_EOF
+            fi
+        fi
+    done
+    systemctl daemon-reload 2>/dev/null || true
+fi
 systemctl restart securepulse 2>/dev/null || systemctl restart securepulse-agent 2>/dev/null || nohup python3 /opt/securepulse/node_push_agent.py >> /var/log/securepulse_agent.log 2>&1 &
 
 HEALTHY=0

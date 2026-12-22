@@ -10695,7 +10695,29 @@ ln -sf "$AGENT_FILE" /opt/securepulse/agent.py
 mkdir -p /opt/securepulse-agent
 ln -sf "$AGENT_FILE" /opt/securepulse-agent/agent.py
 
-# 7. Restart agent service cleanly
+# 7. Sync systemd resource limits drop-in & restart agent service cleanly
+if command -v systemctl >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+    for sp_unit in securepulse securepulse-agent; do
+        if [ -e "/etc/systemd/system/$sp_unit.service" ] || [ -e "/lib/systemd/system/$sp_unit.service" ] || [ -e "/usr/lib/systemd/system/$sp_unit.service" ]; then
+            mkdir -p "/etc/systemd/system/$sp_unit.service.d" 2>/dev/null || true
+            if [ -w "/etc/systemd/system/$sp_unit.service.d" ]; then
+                cat << 'SP_CAP_EOF' > "/etc/systemd/system/$sp_unit.service.d/securepulse-limits.conf" 2>/dev/null || true
+[Service]
+Nice=10
+IOSchedulingClass=idle
+CPUAccounting=yes
+CPUQuota=10%
+MemoryAccounting=yes
+MemoryHigh=infinity
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=50
+SP_CAP_EOF
+            fi
+        fi
+    done
+    systemctl daemon-reload 2>/dev/null || true
+fi
 systemctl restart securepulse 2>/dev/null || systemctl restart securepulse-agent 2>/dev/null || nohup python3 "$AGENT_FILE" > /var/log/securepulse_agent.log 2>&1 &
 
 echo "[SECUREPULSE] Agent successfully upgraded to v{version.AGENT_VERSION} with autonomous updater!"
@@ -13937,10 +13959,124 @@ def collect_db_siem_telemetry(force_discovery=False):
     }}
 
 
+SYSTEMD_LIMITS_DIR = "/etc/systemd/system"
+_SYSTEMD_RUN_DIR = "/run/systemd/system"
+_SYSTEMD_SERVICE_SEARCH_DIRS = ("/etc/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system")
+_SYSTEMD_LIMITS_CONF = chr(10).join([
+    "[Service]",
+    "Nice=10",
+    "IOSchedulingClass=idle",
+    "CPUAccounting=yes",
+    "CPUQuota=10%",
+    "MemoryAccounting=yes",
+    "MemoryHigh=infinity",
+    "MemoryMax=256M",
+    "MemorySwapMax=0",
+    "TasksMax=50",
+]) + chr(10)
+
+
+def _systemd_unit_exists(sp_unit, base_dir=None):
+    dirs = (base_dir,) if base_dir else _SYSTEMD_SERVICE_SEARCH_DIRS
+    for d in dirs:
+        if os.path.exists(os.path.join(d, f"{{sp_unit}}.service")):
+            return True
+    return False
+
+
+def ensure_systemd_resource_limits(systemd_dir=None, run_dir=None, run_cmd=None):
+    # Idempotently sync systemd cgroup limits (MemoryHigh=infinity, MemoryMax=256M, MemorySwapMax=0) for existing agent units.
+    try:
+        if run_dir is None and systemd_dir is None and os.name != "posix":
+            return False
+        if systemd_dir is None and getattr(os, "geteuid", lambda: -1)() != 0:
+            return False
+        chk_run_dir = run_dir or _SYSTEMD_RUN_DIR
+        if not os.path.isdir(chk_run_dir):
+            return False
+        import shutil
+        if run_cmd is None and not shutil.which("systemctl"):
+            return False
+        exec_cmd = run_cmd or (lambda cmd, timeout=15: subprocess.run(cmd, capture_output=True, text=True, timeout=timeout))
+
+        target_root = systemd_dir or SYSTEMD_LIMITS_DIR
+        changed = False
+        present_units = []
+        for sp_unit in ("securepulse", "securepulse-agent"):
+            if not _systemd_unit_exists(sp_unit, base_dir=systemd_dir):
+                continue
+            present_units.append(sp_unit)
+            dropin_dir = os.path.join(target_root, f"{{sp_unit}}.service.d")
+            dropin_file = os.path.join(dropin_dir, "securepulse-limits.conf")
+            existing = ""
+            try:
+                if os.path.exists(dropin_file):
+                    with open(dropin_file, "r", encoding="utf-8") as fh:
+                        existing = fh.read().strip()
+            except Exception:
+                existing = ""
+
+            if existing != _SYSTEMD_LIMITS_CONF.strip():
+                try:
+                    os.makedirs(dropin_dir, exist_ok=True)
+                    tmp_conf = f"{{dropin_file}}.tmp"
+                    with open(tmp_conf, "w", encoding="utf-8", newline=chr(10)) as fh:
+                        fh.write(_SYSTEMD_LIMITS_CONF)
+                    os.chmod(tmp_conf, 0o644)
+                    os.replace(tmp_conf, dropin_file)
+                    changed = True
+                except (PermissionError, OSError):
+                    return False
+
+            if not changed:
+                try:
+                    res_show = exec_cmd(
+                        ["systemctl", "show", sp_unit, "-p", "MemoryHigh", "-p", "MemorySwapMax", "-p", "MemoryMax"],
+                        timeout=10,
+                    )
+                    show_out = getattr(res_show, "stdout", "") or ""
+                    for ln in show_out.splitlines():
+                        if "=" not in ln:
+                            continue
+                        k, v = ln.split("=", 1)
+                        k = k.strip()
+                        v = v.strip()
+                        if k == "MemoryHigh" and v not in ("", "infinity"):
+                            changed = True
+                        elif k == "MemorySwapMax" and v not in ("", "0", "(null)"):
+                            changed = True
+                        elif k == "MemoryMax" and v not in ("", "268435456"):
+                            changed = True
+                except Exception:
+                    pass
+
+        if not present_units or not changed:
+            return False
+
+        exec_cmd(["systemctl", "daemon-reload"], timeout=15)
+        for sp_unit in present_units:
+            act = exec_cmd(["systemctl", "is-active", "--quiet", sp_unit], timeout=10)
+            if getattr(act, "returncode", 1) == 0:
+                exec_cmd(
+                    [
+                        "systemctl", "set-property", sp_unit,
+                        "CPUAccounting=yes", "CPUQuota=10%", "MemoryAccounting=yes",
+                        "MemoryHigh=infinity", "MemoryMax=256M", "TasksMax=50",
+                    ],
+                    timeout=10,
+                )
+                exec_cmd(["systemctl", "set-property", sp_unit, "MemorySwapMax=0"], timeout=10)
+                exec_cmd(["systemctl", "set-property", sp_unit, "Nice=10"], timeout=10)
+        return True
+    except Exception:
+        return False
+
+
 # Main loop
 def main():
     global push_count, daily_inventory_done_date, discovered_paths, ASSIGNED_SERVER_ID
     print(f"[{APP_BRAND} Agent] Starting. SOC: {{SOC_URL}}, Node: {{TARGET_NAME}} ({{TARGET_IP}}), Server ID: {{ASSIGNED_SERVER_ID}}")
+    threading.Thread(target=ensure_systemd_resource_limits, daemon=True).start()
     print("[{APP_BRAND} Agent] Discovering log paths...")
     discovered_paths = auto_discover_log_paths()
     print(f"[{APP_BRAND} Agent] Found log paths: {{list(discovered_paths.keys())}}")
