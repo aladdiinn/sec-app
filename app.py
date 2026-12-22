@@ -21308,20 +21308,6 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
             if not app_row:
                 raise HTTPException(status_code=404, detail="Application not found or revoked")
             app_data = dict(app_row)
-            app_components = []
-            try:
-                cur.execute("""
-                    SELECT ac.role, ac.node_name, ac.node_ip, ac.target_port,
-                           COALESCE(s.hostname, s.name, '') AS linked_server_hostname,
-                           COALESCE(s.ip_address, s.ip, '') AS linked_server_ip
-                    FROM application_components ac
-                    LEFT JOIN servers s ON ac.server_id = s.id
-                    WHERE ac.application_id = %s
-                    ORDER BY ac.id ASC;
-                """, (app_id,))
-                app_components = [dict(cr) for cr in (cur.fetchall() or [])]
-            except Exception:
-                app_components = []
 
             effective_pid = get_effective_project_id(request)
             if effective_pid is not None:
@@ -21630,6 +21616,21 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
                 cap_note = f"Showing 5,000 of {total_events_in_db:,} matching rows. Download CSV for full dataset."
             else:
                 cap_note = None
+
+            app_components = []
+            try:
+                cur.execute("""
+                    SELECT ac.role, ac.node_name, ac.node_ip, ac.target_port,
+                           COALESCE(s.hostname, s.name, '') AS linked_server_hostname,
+                           COALESCE(s.ip_address, s.ip, '') AS linked_server_ip
+                    FROM application_components ac
+                    LEFT JOIN servers s ON ac.server_id = s.id
+                    WHERE ac.application_id = %s
+                    ORDER BY ac.id ASC;
+                """, (app_id,))
+                app_components = [dict(cr) for cr in (cur.fetchall() or [])]
+            except Exception:
+                app_components = []
 
             return {
                 "status": "ok",
