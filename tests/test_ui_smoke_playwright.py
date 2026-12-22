@@ -948,10 +948,13 @@ class TestPlaywrightUISmoke(unittest.TestCase):
             conn.close()
 
         ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        geoip_urls = []
+        page.on("request", lambda req: geoip_urls.append(req.url) if "/api/dashboard/geoip" in req.url else None)
         page.goto(f"{self.base_url}/threat-map", wait_until="domcontentloaded", timeout=10000)
         page.wait_for_function("() => Array.isArray(allWebsitesCatalog) && Array.isArray(allAssetsCatalog) && allAssetsCatalog.length > 0", timeout=10000)
+        self.assertTrue(any("include_catalogs=1" in u for u in geoip_urls), geoip_urls)
 
-        # 1. On WEBSITES tab, clicking search shows Smoke Portal (High:1) and clicking it fetches app_id=1 so >0 alerts render
+        # 1. On WEBSITES tab, clicking search shows Smoke Portal (High:1) and clicking it fetches app_id=1&include_catalogs=0 so >0 alerts render quickly
         page.click("#feed-tab-web")
         page.click("#threat-feed-filter")
         page.wait_for_function("() => document.getElementById('threat-suggest-dropdown')?.style.display === 'block'", timeout=5000)
@@ -962,6 +965,7 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         page.click("#threat-suggest-dropdown .threat-suggest-item:has-text('Smoke Portal')")
         page.wait_for_function("() => document.getElementById('feed-section-websites')?.innerText.includes('Portal KNO Enumeration Alert')", timeout=10000)
         self.assertEqual(page.input_value("#threat-feed-filter"), "Smoke Portal")
+        self.assertTrue(any("app_id=1" in u and "include_catalogs=0" in u for u in geoip_urls), geoip_urls)
 
         # 2. Switching to ASSETS tab clears website selection & clicking search immediately surfaces Monitored Assets (no websites hiding assets)
         page.click("#feed-tab-server")
@@ -974,6 +978,8 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         page.click("#threat-suggest-dropdown .threat-suggest-item:has-text('smoke-srv-01')")
         page.wait_for_function("() => document.getElementById('feed-section-assets')?.innerText.includes('Smoke Critical Alert')", timeout=10000)
         self.assertEqual(page.input_value("#threat-feed-filter"), "smoke-srv-01")
+        self.assertTrue(any("server_id=1" in u and "include_catalogs=0" in u for u in geoip_urls), geoip_urls)
+        self.assertGreaterEqual(page.evaluate("() => threatResponseCache.size"), 2)
         self._assert_clean_page(ctx, page, errs, s500, "Threat map website and asset suggestions")
 
 

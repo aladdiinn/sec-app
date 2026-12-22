@@ -565,6 +565,18 @@ class TestThreatMapCriticalOnly(unittest.TestCase):
         self.assertEqual(len(res_srv11["items"]), 3)
         self.assertTrue(all(it["source_category"] != "web" and it["target_id"] == 11 for it in res_srv11["items"]))
 
+        # Drill request with include_catalogs=0 skips heavy catalog scans while keeping alerts identical
+        with patch.object(db, "get_db_connection", side_effect=lambda: _RowConn(self.db_path)), \
+             patch.object(app_module, "get_session_user", return_value=scoped_user), \
+             patch.object(app_module, "is_admin_user", return_value=False), \
+             patch.object(db, "get_user_allowed_project_ids", return_value=[2]), \
+             patch.object(db, "get_threat_map_websites", side_effect=AssertionError("should skip websites catalog")), \
+             patch.object(db, "get_threat_map_assets", side_effect=AssertionError("should skip assets catalog")):
+            res_fast = _run_async(app_module.api_get_geoip(req_base, severities="all", server_id=11, include_catalogs=0))
+        self.assertEqual(res_fast["websites"], [])
+        self.assertEqual(res_fast["assets"], [])
+        self.assertEqual(len(res_fast["items"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -401,6 +401,68 @@ let selectedWebsiteId = null;
 let selectedAssetId = null;
 let lastPayloadSignature = '';
 let initialBoundsApplied = false;
+let activeFetchController = null;
+let latestRequestSeq = 0;
+let isThreatSyncing = false;
+let lastCatalogSyncMs = 0;
+const threatResponseCache = new Map();
+const THREAT_CACHE_TTL_MS = 10000;
+const THREAT_CATALOG_REFRESH_MS = 60000;
+
+function getThreatScopeCacheKey() {
+    const pidScope = window.SOC_ACTIVE_PROJECT_ID || 'all';
+    return `${pidScope}|${activeSevScope}|${selectedWebsiteId !== null ? selectedWebsiteId : ''}|${selectedAssetId !== null ? selectedAssetId : ''}`;
+}
+
+function setThreatSyncIndicator(syncing, labelText) {
+    isThreatSyncing = !!syncing;
+    const ind = document.getElementById('feed-live-indicator');
+    if (ind) {
+        ind.textContent = syncing ? (labelText || '⟳ SYNCING...') : '● LIVE';
+        ind.style.color = syncing ? 'var(--amber)' : 'var(--green)';
+    }
+}
+
+function applyThreatPayload(data, opts = {}) {
+    const forceBounds = !!opts.forceBounds;
+    const skipSig = !!opts.skipSig;
+    const items = Array.isArray(data) ? data : (data.items || []);
+    const websites = Array.isArray(data?.websites) && data.websites.length > 0 ? data.websites : null;
+    const assets = Array.isArray(data?.assets) && data.assets.length > 0 ? data.assets : null;
+    const summary = Array.isArray(data) ? null : (data.summary || null);
+
+    if (websites) allWebsitesCatalog = websites;
+    if (assets) allAssetsCatalog = assets;
+
+    const scopeKey = selectedWebsiteId !== null ? `w:${selectedWebsiteId}` : (selectedAssetId !== null ? `s:${selectedAssetId}` : 'all');
+    const sig = activeSevScope + '|' + scopeKey + '|' + JSON.stringify(items.map(i => [i.key, i.severity, i.occurrences, i.last_seen, i.status]));
+    if (!skipSig && sig === lastPayloadSignature) return;
+    lastPayloadSignature = sig;
+
+    setThreatSyncIndicator(false);
+    allCriticalAlerts = items;
+    updateStatsBar(items, summary);
+    applyFeedFilter(false);
+    renderMapMarkers(filteredCriticalAlerts);
+
+    if ((!initialBoundsApplied || forceBounds) && filteredCriticalAlerts.length > 0) {
+        initialBoundsApplied = true;
+        fitMapToCriticalAlerts(filteredCriticalAlerts);
+    }
+
+    if (selectedAlertKey) {
+        const stillOpen = items.find(i => i.key === selectedAlertKey);
+        if (stillOpen) {
+            renderSelectedAlertDetails(stillOpen);
+            updateMarkerStyles();
+        } else {
+            selectedAlertKey = null;
+            renderEmptyAlertDetail();
+        }
+    } else if (items.length === 0) {
+        renderEmptyAlertDetail();
+    }
+}
 
 function escapeHtml(str) {
     if (!str && str !== 0) return '';
@@ -431,49 +493,63 @@ function initThreatMap() {
     threatMarkersLayer = L.layerGroup().addTo(threatMap);
 }
 
-async function loadThreatMapData(forceFetch = false) {
+async function loadThreatMapData(forceFetch = false, opts = {}) {
+    const isBgPoll = !!opts.background;
+    if (isBgPoll && (isThreatSyncing || document.hidden)) return;
+
+    const cacheKey = getThreatScopeCacheKey();
+    const nowMs = Date.now();
+    if (!isBgPoll) {
+        const cached = threatResponseCache.get(cacheKey);
+        if (cached && (nowMs - cached.ts) < THREAT_CACHE_TTL_MS) {
+            applyThreatPayload(cached.data, { forceBounds: forceFetch, skipSig: forceFetch });
+            return;
+        }
+    }
+
+    if (!isBgPoll && activeFetchController) {
+        try { activeFetchController.abort(); } catch (_) {}
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (!isBgPoll) activeFetchController = controller;
+    const reqSeq = ++latestRequestSeq;
+
+    if (!isBgPoll) {
+        setThreatSyncIndicator(true);
+        // Re-render locally so if matching items aren't loaded yet, feed shows "Syncing..." instead of stale "0 open alerts"
+        applyFeedFilter(false);
+    }
+
     try {
         const qs = new URLSearchParams({ severities: activeSevScope });
         if (selectedWebsiteId !== null) qs.set('app_id', String(selectedWebsiteId));
         else if (selectedAssetId !== null) qs.set('server_id', String(selectedAssetId));
-        const res = await fetch(`/api/dashboard/geoip?${qs.toString()}`);
-        if (!res.ok) return;
+
+        const haveCatalogs = (allWebsitesCatalog.length > 0 && allAssetsCatalog.length > 0);
+        const catalogsStale = (nowMs - lastCatalogSyncMs) >= THREAT_CATALOG_REFRESH_MS;
+        const needCatalogs = !haveCatalogs || (isBgPoll && catalogsStale) || !!opts.forceCatalogs;
+        qs.set('include_catalogs', needCatalogs ? '1' : '0');
+
+        const res = await fetch(`/api/dashboard/geoip?${qs.toString()}`, controller ? { signal: controller.signal } : undefined);
+        if (reqSeq !== latestRequestSeq) return;
+        if (!res.ok) {
+            setThreatSyncIndicator(false);
+            return;
+        }
         const data = await res.json();
-        const items = Array.isArray(data) ? data : (data.items || []);
-        const websites = Array.isArray(data?.websites) ? data.websites : [];
-        const assets = Array.isArray(data?.assets) ? data.assets : [];
-        const summary = Array.isArray(data) ? null : (data.summary || null);
+        if (reqSeq !== latestRequestSeq) return;
 
-        allWebsitesCatalog = websites;
-        allAssetsCatalog = assets;
-        const scopeKey = selectedWebsiteId !== null ? `w:${selectedWebsiteId}` : (selectedAssetId !== null ? `s:${selectedAssetId}` : 'all');
-        const sig = activeSevScope + '|' + scopeKey + '|' + JSON.stringify(items.map(i => [i.key, i.severity, i.occurrences, i.last_seen, i.status]));
-        if (!forceFetch && sig === lastPayloadSignature) return;
-        lastPayloadSignature = sig;
+        if (needCatalogs) lastCatalogSyncMs = Date.now();
+        if (threatResponseCache.size > 40) threatResponseCache.clear();
+        threatResponseCache.set(cacheKey, { ts: Date.now(), data });
 
-        allCriticalAlerts = items;
-        updateStatsBar(items, summary);
-        applyFeedFilter(false);
-        renderMapMarkers(filteredCriticalAlerts);
-
-        if ((!initialBoundsApplied || forceFetch) && filteredCriticalAlerts.length > 0) {
-            initialBoundsApplied = true;
-            fitMapToCriticalAlerts(filteredCriticalAlerts);
-        }
-
-        if (selectedAlertKey) {
-            const stillOpen = items.find(i => i.key === selectedAlertKey);
-            if (stillOpen) {
-                renderSelectedAlertDetails(stillOpen);
-                updateMarkerStyles();
-            } else {
-                selectedAlertKey = null;
-                renderEmptyAlertDetail();
-            }
-        } else if (items.length === 0) {
-            renderEmptyAlertDetail();
-        }
+        applyThreatPayload(data, { forceBounds: forceFetch, skipSig: forceFetch });
     } catch (e) {
+        if (e && e.name === 'AbortError') return;
+        if (reqSeq === latestRequestSeq) {
+            setThreatSyncIndicator(false);
+            applyFeedFilter(false);
+        }
         console.warn('Error loading critical threat map data:', e);
     }
 }
@@ -928,11 +1004,18 @@ function renderFeedList(items) {
     const webAlerts = items.filter(i => i.source_category === 'web');
     const assetAlerts = items.filter(i => i.source_category !== 'web');
     const sevHead = activeSevScope === 'critical' ? 'CRITICAL ALERTS' : (activeSevScope === 'critical,high' ? 'CRITICAL & HIGH ALERTS' : 'OPEN ALERTS');
+    const curFilterLabel = (document.getElementById('threat-feed-filter')?.value || '').trim();
 
-    // When a website search matches 0 items in CRITICAL mode, check if that website has High/Open alerts in allWebsitesCatalog
     let emptyWebHtml = `<div style="padding:14px 16px; color:var(--muted); font-size:11px">No matching open alerts for Websites in <b>${escapeHtml(sevHead)}</b>.</div>`;
-    if (webAlerts.length === 0 && activeSevScope === 'critical') {
-        const rawQ = (document.getElementById('threat-feed-filter')?.value || '').toLowerCase().trim();
+    let emptyAssetHtml = `<div style="padding:14px 16px; color:var(--muted); font-size:11px">No open alerts for Assets in <b>${escapeHtml(sevHead)}</b>.</div>`;
+
+    if (isThreatSyncing && (webAlerts.length === 0 || assetAlerts.length === 0)) {
+        const targetNote = curFilterLabel ? ` for <b>${escapeHtml(curFilterLabel)}</b>` : '';
+        const syncMsg = `<div style="padding:16px; color:var(--amber); font-size:11.5px; font-weight:600;">&#8635; Syncing ${escapeHtml(sevHead.toLowerCase())}${targetNote}...</div>`;
+        if (webAlerts.length === 0) emptyWebHtml = syncMsg;
+        if (assetAlerts.length === 0) emptyAssetHtml = syncMsg;
+    } else if (webAlerts.length === 0 && activeSevScope === 'critical') {
+        const rawQ = curFilterLabel.toLowerCase();
         const normQ = normalizeUrlSearch(rawQ);
         const matchedSite = (allWebsitesCatalog || []).find(w => {
             if (!rawQ) return w.high_count > 0 || w.open_count > 0;
@@ -956,7 +1039,7 @@ function renderFeedList(items) {
             <div id="feed-section-websites">
                 <div class="feed-section-header" style="color:var(--green-1)">
                     <span>🌐 WEBSITES — ${sevHead}</span>
-                    <span style="background:var(--tint); color:var(--green-1); padding:1px 7px; border-radius:10px">${webAlerts.length}</span>
+                    <span style="background:var(--tint); color:var(--green-1); padding:1px 7px; border-radius:10px">${isThreatSyncing && webAlerts.length === 0 ? '…' : webAlerts.length}</span>
                 </div>
                 ${webAlerts.length ? webAlerts.map(renderFeedItemRow).join('') : emptyWebHtml}
             </div>
@@ -967,9 +1050,9 @@ function renderFeedList(items) {
             <div id="feed-section-assets">
                 <div class="feed-section-header" style="color:var(--amber)">
                     <span>🖥️ ASSETS — ${sevHead}</span>
-                    <span style="background:var(--amber-tint); color:var(--amber); padding:1px 7px; border-radius:10px">${assetAlerts.length}</span>
+                    <span style="background:var(--amber-tint); color:var(--amber); padding:1px 7px; border-radius:10px">${isThreatSyncing && assetAlerts.length === 0 ? '…' : assetAlerts.length}</span>
                 </div>
-                ${assetAlerts.length ? assetAlerts.map(renderFeedItemRow).join('') : `<div style="padding:14px 16px; color:var(--muted); font-size:11px">No open alerts for Assets in <b>${escapeHtml(sevHead)}</b>.</div>`}
+                ${assetAlerts.length ? assetAlerts.map(renderFeedItemRow).join('') : emptyAssetHtml}
             </div>
         `;
     }
@@ -1113,7 +1196,7 @@ document.addEventListener('click', (ev) => {
 document.addEventListener('DOMContentLoaded', () => {
     initThreatMap();
     loadThreatMapData();
-    setInterval(loadThreatMapData, 15000);
+    setInterval(() => loadThreatMapData(false, { background: true }), 15000);
 });
 </script>
 {% endblock %}

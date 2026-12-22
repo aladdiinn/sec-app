@@ -2826,14 +2826,53 @@ def _extract_critical_alert_origin_ip(raw_client_ip: str = "", evidence_data=Non
     )["ip"]
 
 
-def _build_critical_threat_map_payload(request: Request, severities: Optional[str] = "critical", app_id: Optional[int] = None, server_id: Optional[int] = None) -> dict:
+_THREAT_MAP_CACHE_LOCK = threading.Lock()
+_THREAT_MAP_PAYLOAD_CACHE = {}
+_THREAT_MAP_CATALOG_CACHE = {}
+
+def invalidate_threat_map_cache():
+    """Clear short-TTL Threat Map payload and catalog caches after incident triage/clear actions."""
+    with _THREAT_MAP_CACHE_LOCK:
+        _THREAT_MAP_PAYLOAD_CACHE.clear()
+        _THREAT_MAP_CATALOG_CACHE.clear()
+
+def _build_critical_threat_map_payload(request: Request, severities: Optional[str] = "critical", app_id: Optional[int] = None, server_id: Optional[int] = None, include_catalogs: int = 1) -> dict:
     """Return active open Threat Map alerts (default CRITICAL; supports critical,high / all) + Website & Asset facets."""
     import math
     pid = get_effective_project_id(request)
+    use_cache = (os.getenv("TESTING") != "1")
+    norm_sev = str(severities or "critical").strip().lower()
+    inc_cat = int(bool(include_catalogs))
+    cache_key = (pid, norm_sev, int(app_id) if app_id is not None else None, int(server_id) if server_id is not None else None, inc_cat)
+    now_mono = time.monotonic()
+    if use_cache:
+        with _THREAT_MAP_CACHE_LOCK:
+            cached = _THREAT_MAP_PAYLOAD_CACHE.get(cache_key)
+            if cached and (now_mono - cached[0]) < 10.0:
+                return cached[1]
+
     fetch_limit = 200 if (app_id is not None or server_id is not None) else 100
     raw_items = db.get_active_critical_threat_alerts(project_id=pid, limit=fetch_limit, severities=severities, app_id=app_id, server_id=server_id)
-    websites_meta = db.get_threat_map_websites(project_id=pid)
-    assets_meta = db.get_threat_map_assets(project_id=pid)
+
+    websites_meta = []
+    assets_meta = []
+    if inc_cat:
+        cat_cached = None
+        if use_cache:
+            with _THREAT_MAP_CACHE_LOCK:
+                c_entry = _THREAT_MAP_CATALOG_CACHE.get(pid)
+                if c_entry and (now_mono - c_entry[0]) < 20.0:
+                    cat_cached = c_entry[1]
+        if cat_cached is not None:
+            websites_meta, assets_meta = cat_cached
+        else:
+            websites_meta = db.get_threat_map_websites(project_id=pid)
+            assets_meta = db.get_threat_map_assets(project_id=pid)
+            if use_cache:
+                with _THREAT_MAP_CACHE_LOCK:
+                    if len(_THREAT_MAP_CATALOG_CACHE) > 64:
+                        _THREAT_MAP_CATALOG_CACHE.clear()
+                    _THREAT_MAP_CATALOG_CACHE[pid] = (time.monotonic(), (websites_meta, assets_meta))
 
     coord_counts = {}
     enriched_items = []
@@ -3007,7 +3046,7 @@ def _build_critical_threat_map_payload(request: Request, severities: Optional[st
     asset_count = len(enriched_items) - web_count
     crit_count = sum(1 for it in enriched_items if it.get("severity") == "critical")
     high_count = sum(1 for it in enriched_items if it.get("severity") == "high")
-    return {
+    result_payload = {
         "items": enriched_items,
         "websites": websites_meta,
         "assets": assets_meta,
@@ -3022,14 +3061,20 @@ def _build_critical_threat_map_payload(request: Request, severities: Optional[st
             "top_origin": top_origin,
         },
     }
+    if use_cache:
+        with _THREAT_MAP_CACHE_LOCK:
+            if len(_THREAT_MAP_PAYLOAD_CACHE) > 128:
+                _THREAT_MAP_PAYLOAD_CACHE.clear()
+            _THREAT_MAP_PAYLOAD_CACHE[cache_key] = (time.monotonic(), result_payload)
+    return result_payload
 
 
 @app.get("/api/dashboard/geoip")
 @app.get("/api/dashboard/threat-map")
-def api_get_geoip(request: Request, severities: Optional[str] = "critical", app_id: Optional[int] = None, server_id: Optional[int] = None):
+def api_get_geoip(request: Request, severities: Optional[str] = "critical", app_id: Optional[int] = None, server_id: Optional[int] = None, include_catalogs: int = 1):
     if not get_session_user(request):
         return JSONResponse(status_code=401, content={"ok": False, "message": "Unauthorized"})
-    return _build_critical_threat_map_payload(request, severities=severities, app_id=app_id, server_id=server_id)
+    return _build_critical_threat_map_payload(request, severities=severities, app_id=app_id, server_id=server_id, include_catalogs=include_catalogs)
 
 @app.get("/api/events")
 def api_get_events(server_id: Optional[int] = None, limit: int = 100):
@@ -16526,6 +16571,7 @@ async def api_clear_threat(request: Request):
     if not ip:
         return JSONResponse(status_code=400, content={"ok": False, "message": "IP address required"})
     db.clear_threat(ip)
+    invalidate_threat_map_cache()
     uname = request.session.get('username', 'system')
     db.log_audit(uname, 'CLEAR_THREAT', 'threat_map', 0, f"Dismissed and cleared threat for IP {ip}")
     return {"ok": True, "message": f"Threat {ip} cleared and alerts resolved"}

@@ -4282,7 +4282,7 @@ def resolve_actor_recent_public_ip(actor: str, server_id: int = None, _memo: dic
     if use_ttl_cache:
         with _ACTOR_IP_CACHE_LOCK:
             cached = _ACTOR_PUBLIC_IP_CACHE.get(cache_key)
-            if cached and (now_ts - cached[0] < 30.0):
+            if cached and (now_ts - cached[0] < 120.0):
                 if _memo is not None:
                     _memo[cache_key] = cached[1]
                 return cached[1]
@@ -4295,16 +4295,18 @@ def resolve_actor_recent_public_ip(actor: str, server_id: int = None, _memo: dic
         with conn.cursor() as cur:
             is_sqlite = hasattr(cur, "cursor") and isinstance(cur.cursor, sqlite3.Cursor)
             since_7d = "datetime('now', '-7 days')" if is_sqlite else "NOW() - INTERVAL '7 days'"
-            # 1. Recent public SSH/OS logins for this user (prefer matching server, then global)
+            actor_variants = list(dict.fromkeys([clean_actor, actor_low, clean_actor.title(), clean_actor.upper()]))
+            actor_ph = ",".join(["%s"] * len(actor_variants))
+            # 1. Recent public SSH/OS logins for this user (uses idx_login_history_user_ts)
             try:
                 cur.execute(f"""
                     SELECT server_id, ip_address
                     FROM login_history
-                    WHERE (username = %s OR LOWER(username) = LOWER(%s))
+                    WHERE username IN ({actor_ph})
                       AND timestamp >= {since_7d}
                     ORDER BY CASE WHEN server_id = %s THEN 0 ELSE 1 END, timestamp DESC
                     LIMIT 20;
-                """, (clean_actor, clean_actor, server_id or -1))
+                """, tuple(actor_variants + [server_id or -1]))
                 for r in (cur.fetchall() or []):
                     cand = (r.get("ip_address") if isinstance(r, dict) else r[1]) or ""
                     if is_public_ip_literal(cand):
@@ -4316,24 +4318,49 @@ def resolve_actor_recent_public_ip(actor: str, server_id: int = None, _memo: dic
                 except Exception:
                     pass
 
-            # 2. Recent Website SIEM public client IP seen for this same authenticated user (via X-Forwarded-For)
+            # 2. Recent Website SIEM public client IP seen for this same authenticated user (uses idx_app_events_user per app)
             if not resolved_ip:
                 try:
-                    cur.execute(f"""
-                        SELECT client_ip
-                        FROM app_events
-                        WHERE user_name IS NOT NULL
-                          AND (user_name = %s OR LOWER(user_name) = LOWER(%s))
-                          AND client_ip IS NOT NULL
-                          AND event_time >= {since_7d}
-                        ORDER BY event_time DESC
-                        LIMIT 20;
-                    """, (clean_actor, clean_actor))
-                    for r in (cur.fetchall() or []):
-                        cand = (r.get("client_ip") if isinstance(r, dict) else r[0]) or ""
-                        if is_public_ip_literal(cand):
-                            resolved_ip = cand.strip()
-                            break
+                    if is_sqlite:
+                        cur.execute(f"""
+                            SELECT client_ip
+                            FROM app_events
+                            WHERE user_name IS NOT NULL
+                              AND LOWER(user_name) = LOWER(%s)
+                              AND client_ip IS NOT NULL
+                              AND event_time >= {since_7d}
+                            ORDER BY event_time DESC
+                            LIMIT 20;
+                        """, (clean_actor,))
+                        for r in (cur.fetchall() or []):
+                            cand = (r.get("client_ip") if isinstance(r, dict) else r[0]) or ""
+                            if is_public_ip_literal(cand):
+                                resolved_ip = cand.strip()
+                                break
+                    else:
+                        cur.execute("SELECT id FROM applications ORDER BY id ASC LIMIT 50;")
+                        app_rows = cur.fetchall() or []
+                        app_ids_scan = [int(ar.get("id") if isinstance(ar, dict) else ar[0]) for ar in app_rows if (ar.get("id") if isinstance(ar, dict) else ar[0]) is not None]
+                        if app_ids_scan:
+                            ev_ph = ",".join(["%s"] * len(actor_variants))
+                            for aid_scan in app_ids_scan:
+                                cur.execute(f"""
+                                    SELECT client_ip
+                                    FROM app_events
+                                    WHERE application_id = %s
+                                      AND user_name IN ({ev_ph})
+                                      AND client_ip IS NOT NULL
+                                      AND event_time >= {since_7d}
+                                    ORDER BY event_time DESC
+                                    LIMIT 10;
+                                """, tuple([aid_scan] + actor_variants))
+                                for r in (cur.fetchall() or []):
+                                    cand = (r.get("client_ip") if isinstance(r, dict) else r[0]) or ""
+                                    if is_public_ip_literal(cand):
+                                        resolved_ip = cand.strip()
+                                        break
+                                if resolved_ip:
+                                    break
                 except Exception:
                     try:
                         conn.rollback()
@@ -10115,7 +10142,7 @@ def _parse_threat_map_severities(severities=None) -> tuple:
     """Normalize Threat Map severity filter ('critical' default, 'critical,high', or 'all') into allowed tokens."""
     raw = str(severities or "critical").strip().lower()
     if raw == "all":
-        allowed = ("critical", "high", "medium", "warning", "low")
+        allowed = ("critical", "high", "medium", "warning", "low", "info", "")
     else:
         tokens = [t.strip() for t in raw.split(",") if t.strip()]
         valid = {"critical", "high", "medium", "warning", "low", "info"}
@@ -10130,6 +10157,7 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severit
         return []
 
     cap = max(1, min(int(limit or 100), 200))
+    is_all_sev = (str(severities or "critical").strip().lower() == "all")
     sev_tuple = _parse_threat_map_severities(severities)
     sev_ph = ",".join(["%s"] * len(sev_tuple))
     web_items = []
@@ -10150,6 +10178,8 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severit
                     if app_id is not None:
                         app_filter_sql = " AND ai.application_id = %s"
                         app_filter_params.append(int(app_id))
+                    ai_sev_sql = "" if is_all_sev else f"LOWER(COALESCE(ai.severity, '')) IN ({sev_ph}) AND "
+                    ai_sev_params = [] if is_all_sev else list(sev_tuple)
                     cur.execute(f"""
                         SELECT ai.id, ai.application_id, ai.title, ai.attacker_key, ai.client_ip, ai.user_name,
                                ai.severity, ai.status, ai.events_count, ai.stages_count, ai.mitre_tactics,
@@ -10159,13 +10189,12 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severit
                         FROM app_incidents ai
                         JOIN applications a ON a.id = ai.application_id
                         LEFT JOIN projects p ON p.id = a.project_id
-                        WHERE LOWER(COALESCE(ai.severity, '')) IN ({sev_ph})
-                          AND LOWER(COALESCE(ai.status, 'open')) IN ('open', 'investigating', 'active', '')
+                        WHERE {ai_sev_sql}LOWER(COALESCE(ai.status, 'open')) IN ('open', 'investigating', 'active', '')
                           {app_pid_sql}
                           {app_filter_sql}
                         ORDER BY COALESCE(ai.last_event_at, ai.first_event_at) DESC
                         LIMIT %s;
-                    """, tuple(list(sev_tuple) + app_pid_params + app_filter_params + [cap]))
+                    """, tuple(ai_sev_params + app_pid_params + app_filter_params + [cap]))
                     raw_app_inc_rows = cur.fetchall() or []
                 except Exception:
                     try:
@@ -10178,16 +10207,37 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severit
                 if app_ids_needed:
                     try:
                         placeholders = ",".join(["%s"] * len(app_ids_needed))
+                        sev_cond = ""
+                        sev_params = []
+                        if not is_all_sev:
+                            sev_exact = []
+                            for sv in sev_tuple:
+                                if sv:
+                                    sev_exact.extend([sv, sv.upper(), sv.capitalize()])
+                            sev_exact = list(dict.fromkeys(sev_exact))
+                            sev_ex_ph = ",".join(["%s"] * len(sev_exact)) if sev_exact else "'critical'"
+                            sev_cond = f" AND severity IN ({sev_ex_ph})"
+                            sev_params = sev_exact
+
+                        ip_list = list({str(r.get("client_ip") or "").strip() for r in raw_app_inc_rows if str(r.get("client_ip") or "").strip()})
+                        ip_cond = ""
+                        ip_params = []
+                        if 0 < len(ip_list) <= 60:
+                            ip_ph = ",".join(["%s"] * len(ip_list))
+                            ip_cond = f" AND client_ip IN ({ip_ph})"
+                            ip_params = ip_list
+
                         cur.execute(f"""
                             SELECT application_id, client_ip, event_type, url_path, node, status_code, event_time
                             FROM app_events
                             WHERE application_id IN ({placeholders})
-                              AND LOWER(COALESCE(severity, '')) IN ({sev_ph})
+                              {sev_cond}
+                              {ip_cond}
                               AND event_time >= NOW() - INTERVAL '7 days'
                               AND (status IS NULL OR status IN ('open', 'investigating', 'active', ''))
                             ORDER BY event_time DESC
                             LIMIT %s;
-                        """, tuple(app_ids_needed + list(sev_tuple) + [cap * 2]))
+                        """, tuple(app_ids_needed + sev_params + ip_params + [cap * 2]))
                         for ev in (cur.fetchall() or []):
                             k = (ev.get("application_id"), str(ev.get("client_ip") or "").strip())
                             if k not in app_details_map:
@@ -10218,6 +10268,10 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severit
             srv_filter_params = [int(server_id)] if server_id is not None else []
             pub_ip_expr = _servers_public_ip_select_expr(cur, "s")
             if app_id is None:
+                inc_sev_sql = "" if is_all_sev else f"LOWER(COALESCE(i.severity, '')) IN ({sev_ph}) AND "
+                inc_sev_params = [] if is_all_sev else list(sev_tuple)
+                al_sev_sql = "" if is_all_sev else f"LOWER(COALESCE(a.severity, '')) IN ({sev_ph}) AND "
+                al_sev_params = [] if is_all_sev else list(sev_tuple)
                 try:
                     cur.execute(f"""
                         SELECT i.id, i.server_id, i.title, i.severity, i.description, i.status, i.assigned_to,
@@ -10232,13 +10286,12 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severit
                         FROM incidents i
                         LEFT JOIN servers s ON i.server_id = s.id
                         LEFT JOIN projects p ON p.id = s.project_id
-                        WHERE LOWER(COALESCE(i.severity, '')) IN ({sev_ph})
-                          AND LOWER(COALESCE(i.status, 'open')) IN ('open', 'investigating', 'active', '')
+                        WHERE {inc_sev_sql}LOWER(COALESCE(i.status, 'open')) IN ('open', 'investigating', 'active', '')
                           {srv_pid_sql}
                           {srv_filter_sql_i}
                         ORDER BY COALESCE(i.last_seen, i.updated_at, i.created_at) DESC
                         LIMIT %s;
-                    """, tuple(list(sev_tuple) + srv_pid_params + srv_filter_params + [cap]))
+                    """, tuple(inc_sev_params + srv_pid_params + srv_filter_params + [cap]))
                     for row in (cur.fetchall() or []):
                         rec = dict(row)
                         seen_incident_ids.add(rec.get("id"))
@@ -10278,14 +10331,13 @@ def get_active_critical_threat_alerts(project_id=None, limit: int = 100, severit
                         FROM alerts a
                         LEFT JOIN servers s ON a.server_id = s.id
                         LEFT JOIN projects p ON p.id = s.project_id
-                        WHERE LOWER(COALESCE(a.severity, '')) IN ({sev_ph})
-                          AND a.is_resolved IS NOT TRUE
+                        WHERE {al_sev_sql}a.is_resolved IS NOT TRUE
                           AND LOWER(COALESCE(a.status, 'open')) IN ('open', 'investigating', 'active', '')
                           {srv_pid_sql}
                           {srv_filter_sql_a}
                         ORDER BY COALESCE(a.last_seen, a.created_at) DESC
                         LIMIT %s;
-                    """, tuple(list(sev_tuple) + srv_pid_params + srv_filter_params + [cap]))
+                    """, tuple(al_sev_params + srv_pid_params + srv_filter_params + [cap]))
                     for row in (cur.fetchall() or []):
                         rec = dict(row)
                         cid = rec.get("case_id")
