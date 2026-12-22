@@ -8365,6 +8365,70 @@ def get_active_running_scans_count():
     finally:
         conn.close()
 
+def resolve_report_scope_metadata(cur, project_id=None, server_id=None) -> dict:
+    """Resolve human-readable project name and server details (hostname, IP, public_ip, OS, project) for reports."""
+    p_raw = str(project_id or "all").strip()
+    s_raw = str(server_id or "all").strip()
+
+    srv_meta = None
+    if s_raw and s_raw.lower() not in ("all", "none", ""):
+        try:
+            sid_int = int(s_raw)
+            cur.execute(
+                """
+                SELECT s.id,
+                       COALESCE(s.hostname, s.name) AS hostname,
+                       COALESCE(s.ip_address, s.ip, '') AS ip,
+                       COALESCE(s.public_ip, '') AS public_ip,
+                       COALESCE(s.os_info, '') AS os_info,
+                       COALESCE(s.agent_version, '') AS agent_version,
+                       s.project_id,
+                       COALESCE(p.name, 'Unassigned') AS project_name
+                FROM servers s
+                LEFT JOIN projects p ON s.project_id = p.id
+                WHERE s.id = %s
+                LIMIT 1;
+                """,
+                (sid_int,),
+            )
+            sr = cur.fetchone()
+            if sr:
+                d = dict(sr)
+                srv_meta = {
+                    "id": d["id"],
+                    "hostname": d.get("hostname") or f"server-{d['id']}",
+                    "ip": d.get("ip") or "",
+                    "public_ip": d.get("public_ip") or "",
+                    "os_info": d.get("os_info") or "",
+                    "agent_version": d.get("agent_version") or "",
+                    "project_id": d.get("project_id"),
+                    "project_name": d.get("project_name") or "Unassigned",
+                }
+        except Exception:
+            pass
+
+    proj_name = "All Assigned Projects"
+    if p_raw.lower() == "unassigned":
+        proj_name = "Unassigned Assets"
+    elif p_raw.lower() not in ("all", "none", "") and p_raw.lstrip("-").isdigit():
+        try:
+            cur.execute("SELECT name FROM projects WHERE id = %s LIMIT 1;", (int(p_raw),))
+            pr = cur.fetchone()
+            if pr:
+                proj_name = (pr["name"] if isinstance(pr, dict) else pr[0]) or f"Project #{p_raw}"
+            else:
+                proj_name = f"Project #{p_raw}"
+        except Exception:
+            proj_name = f"Project #{p_raw}"
+    elif srv_meta:
+        proj_name = srv_meta.get("project_name") or "All Assigned Projects"
+
+    return {
+        "project_name": proj_name,
+        "server": srv_meta,
+    }
+
+
 def get_malware_report_data(project_id=None, server_id=None, year=None, month=None, part='full'):
     """
     Compiles complete data model for Malware Scan Report:
@@ -8503,15 +8567,21 @@ def get_malware_report_data(project_id=None, server_id=None, year=None, month=No
         active = sum(1 for f in findings if (f.get('status') if isinstance(f, dict) else f[12]) in ('threat_detected', 'active', 'reappeared'))
 
         intel_meta = get_threat_intel_metadata()
+        with conn.cursor() as cur_meta:
+            scope_meta = resolve_report_scope_metadata(cur_meta, project_id=project_id, server_id=server_id)
 
         return {
             "ok": True,
             "period": period_str,
             "start_date": start_dt.strftime("%Y-%m-%d"),
             "end_date": end_dt.strftime("%Y-%m-%d"),
+            "project_name": scope_meta["project_name"],
+            "server": scope_meta["server"],
             "scope": {
                 "project_id": project_id,
-                "server_id": server_id
+                "project_name": scope_meta["project_name"],
+                "server_id": server_id,
+                "server": scope_meta["server"],
             },
             "metrics": {
                 "total_scans": total_scans,
@@ -15511,7 +15581,10 @@ def get_db_siem_report_data(
             server_rows = [dict(r) for r in (cur.fetchall() or [])]
 
             target_srv_meta = None
-            if server_id and server_rows:
+            scope_meta = resolve_report_scope_metadata(cur, project_id=project_id, server_id=server_id)
+            if server_id and scope_meta.get("server"):
+                target_srv_meta = scope_meta["server"]
+            elif server_id and server_rows:
                 first_s = server_rows[0]
                 target_srv_meta = {
                     "id": first_s["id"],
@@ -15639,6 +15712,7 @@ def get_db_siem_report_data(
             return {
                 "generated_at": datetime.now(timezone.utc).isoformat(),
                 "timeframe_label": tf_label,
+                "project_name": scope_meta["project_name"],
                 "server": target_srv_meta,
                 "port_filter": port_int,
                 "summary": {
@@ -19838,6 +19912,7 @@ def get_user_audit_report_data(
                 tuple(all_params),
             )
             raw_rows = cur.fetchall() or []
+            ua_scope_meta = resolve_report_scope_metadata(cur, project_id=project_id, server_id=server_id)
 
         sessions = []
         groups_map = {}
@@ -19925,7 +20000,9 @@ def get_user_audit_report_data(
             "start_time": start_dt.isoformat(),
             "end_time": end_dt.isoformat(),
             "project_id": project_id or "all",
+            "project_name": ua_scope_meta["project_name"],
             "server_id": server_id or "all",
+            "server": ua_scope_meta["server"],
             "user_filter": "all" if is_all_users else str(username).strip(),
             "grouped": is_all_users,
             "total_rows": total_rows,

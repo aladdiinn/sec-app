@@ -751,6 +751,19 @@
         }
     }
 
+    function renderReportScopeCard(pairs, heading = 'Target & Report Scope') {
+        const clean = (pairs || []).filter(([, val]) => val !== undefined && val !== null && String(val).trim() !== '');
+        if (!clean.length) return '';
+        return `
+            <div class="pdf-card" style="margin-bottom:18px; padding:12px 16px; background:#f8fafc; border:1px solid #cbd5e1; border-left:4px solid #3b82f6; border-radius:8px;">
+                <div style="font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:#1e40af; margin-bottom:8px;">${escapeHtml(heading)}</div>
+                <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px 16px; font-size:11.5px;">
+                    ${clean.map(([k, v]) => `<div><span style="color:#64748b; display:block; font-size:10px; text-transform:uppercase;">${escapeHtml(k)}</span><b style="color:#0f172a; word-break:break-word;">${escapeHtml(String(v))}</b></div>`).join('')}
+                </div>
+            </div>
+        `;
+    }
+
     function renderPDF(title, subtitle, meta, htmlContent, isPreview=false) {
         const out = `
             <div class="pdf-header" style="border-bottom:2px solid #3b82f6; padding-bottom:20px; margin-bottom:30px;">
@@ -818,8 +831,15 @@
             const resolved = alerts.filter(a => a.is_resolved);
             const open = alerts.filter(a => !a.is_resolved);
             const critical = alerts.filter(a => a.severity === 'critical');
+            const projNames = [...new Set(srvItems.map(s => s.project_name || 'Unassigned'))];
 
             const content = `
+                ${renderReportScopeCard([
+                    ['Compliance Framework', typeLabels[type]],
+                    ['Monitored Assets', `${srvItems.length} server(s)`],
+                    ['Projects Covered', projNames.slice(0, 4).join(', ') || 'All Assigned'],
+                    ['Sample Hosts', srvItems.slice(0, 3).map(s => `${s.hostname || s.name} (${s.ip_address || s.ip || ''})`).join(', ') || 'Fleet']
+                ], 'Executive Compliance Scope')}
                 <div class="pdf-section">
                     <h2 class="pdf-h2">Key Performance Indicators</h2>
                     <div style="display:grid; grid-template-columns:1fr 1fr 1fr 1fr; gap:20px; margin-bottom:20px">
@@ -915,13 +935,15 @@
         const caseId = document.getElementById('evidence-case-id').value || 1;
         showToast('Building evidence PDF...', 'info');
         try {
-            const [caseDetails, alertData, auditLogs] = await Promise.all([
+            const [caseDetails, alertData, auditLogs, serversRes] = await Promise.all([
                 apiFetch(`/api/cases/${caseId}/details`).catch(() => ({ case: { id: caseId, title: 'Security Incident', status: 'open' } })),
                 apiFetch(`/api/alerts?limit=200`).catch(() => ({ items: [] })),
-                apiFetch('/api/audit-logs').catch(() => [])
+                apiFetch('/api/audit-logs').catch(() => []),
+                apiFetch('/api/servers').catch(() => [])
             ]);
             const alerts = Array.isArray(alertData) ? alertData : (alertData.items || []);
             const logs = Array.isArray(auditLogs) ? auditLogs : (auditLogs.items || []);
+            const allSrvs = Array.isArray(serversRes) ? serversRes : (serversRes.servers || serversRes.items || []);
             const now = new Date();
             const c = caseDetails.case || { id: caseId, title: 'Security Incident', server_id: null };
             
@@ -933,6 +955,10 @@
             if (caseAlerts.length === 0 && c.server_id) {
                  caseAlerts = alerts.filter(a => a.server_id === c.server_id);
             }
+            const evSrv = allSrvs.find(s => String(s.id) === String(c.server_id || caseAlerts[0]?.server_id || ''));
+            const evHost = evSrv?.hostname || evSrv?.name || caseAlerts[0]?.hostname || 'N/A';
+            const evIp = evSrv?.ip_address || evSrv?.ip || caseAlerts[0]?.ip || caseAlerts[0]?.ip_address || 'N/A';
+            const evProj = evSrv?.project_name || 'Unassigned';
 
             // Compute real tamper-evident SHA-256 digest from case metadata and alerts count
             const rawPayload = `CASE_ID:${c.id}|TITLE:${c.title}|STATUS:${c.status}|TIMESTAMP:${now.toISOString()}|ALERTS_COUNT:${caseAlerts.length}`;
@@ -942,6 +968,14 @@
             const caseLogs = logs.filter(l => l.target_id == caseId || (c.server_id && l.target_id == c.server_id));
 
             const content = `
+                ${renderReportScopeCard([
+                    ['Case ID', `#${c.id}`],
+                    ['Target Server', evHost],
+                    ['Server IP', evIp],
+                    ['Project', evProj],
+                    ['Severity', (c.severity || 'high').toUpperCase()],
+                    ['Status', (c.status || 'open').toUpperCase()]
+                ], 'Forensic Case Target & Scope')}
                 <div class="pdf-section">
                     <h2 class="pdf-h2">Case Metadata</h2>
                     <div class="pdf-card">
@@ -1003,6 +1037,11 @@
             const res = await apiFetch('/api/reports/generate', { method: 'POST', body: JSON.stringify(payload) });
             
             const content = `
+                ${renderReportScopeCard([
+                    ['Report Title', res.title || payload.title || 'Custom Executive Audit'],
+                    ['Date Range', `${formatSocDate(payload.date_from)} to ${formatSocDate(payload.date_to)}`],
+                    ['Top Affected Hosts', (res.top_servers || []).slice(0, 4).map(s => s.hostname || s.server_id).join(', ') || 'None']
+                ], 'Custom Report Scope')}
                 <div class="pdf-section">
                     <h2 class="pdf-h2">Key Performance Indicators</h2>
                     <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:20px; margin-bottom:20px">
@@ -1109,8 +1148,14 @@
             };
             const timeframeLabel = tfLabels[timeframe] || `Last ${hours} Hours`;
             
-            const serversRes = await apiFetch('/api/servers');
+            const [serversRes, projectsRes] = await Promise.all([
+                apiFetch('/api/servers'),
+                apiFetch('/api/projects').catch(() => [])
+            ]);
             const servers = Array.isArray(serversRes) ? serversRes : (serversRes.servers || serversRes.items || []);
+            const projects = Array.isArray(projectsRes) ? projectsRes : (projectsRes.projects || projectsRes.items || []);
+            const projMap = {};
+            projects.forEach(p => { if (p && p.id != null) projMap[String(p.id)] = p.name; });
             
             const q = query.toLowerCase();
             const server = servers.find(s => s.ip === q || s.ip_address === q || (s.hostname && s.hostname.toLowerCase() === q) || String(s.id) === q || (s.name && s.name.toLowerCase() === q) || (s.hostname && s.hostname.toLowerCase().includes(q)));
@@ -1119,6 +1164,12 @@
                 showToast(`Server not found for query: ${query}`, 'error');
                 return;
             }
+            const srvHost = server.hostname || server.name || `server-${server.id}`;
+            const srvIp = server.ip_address || server.ip || 'Unknown';
+            const srvPubIp = server.public_ip || 'N/A';
+            const srvProj = server.project_name || (server.project_id != null ? projMap[String(server.project_id)] : null) || 'Unassigned';
+            const srvOs = server.os_info || 'Linux';
+            const srvVer = server.agent_version ? `v${server.agent_version}` : 'N/A';
             
             const selectedSevs = getSelectedSeverities('srv');
             const alertsUrl = `/api/alerts?server_id=${server.id}&severities=${encodeURIComponent(selectedSevs.join(','))}&hours=${hours}&limit=5000`;
@@ -1135,6 +1186,15 @@
             });
 
             const content = `
+                ${renderReportScopeCard([
+                    ['Server Asset', srvHost],
+                    ['Server IP', srvIp],
+                    ['Public IP', srvPubIp],
+                    ['Project', srvProj],
+                    ['Operating System', srvOs],
+                    ['Agent Version', srvVer],
+                    ['Timeframe', timeframeLabel]
+                ], 'Target Server & Report Scope')}
                 <div class="pdf-section">
                     <h2 class="pdf-h2">Server Level Alerts Log</h2>
                     <div class="pdf-card" style="margin-bottom:20px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:12px 18px">
@@ -1173,8 +1233,8 @@
             `;
             
             renderPDF(
-                `Server Alert Report: ${server.hostname || server.name}`,
-                `Server IP: ${server.ip_address || server.ip || 'Unknown'} | Project ID: ${server.project_id || 'Unassigned'} | Alerts: ${serverAlerts.length}`,
+                `Server Alert Report: ${srvHost}`,
+                `Server: ${srvHost} (${srvIp}) | Project: ${srvProj} | Alerts: ${serverAlerts.length}`,
                 `Timeframe: ${timeframeLabel}\nTotal Alerts Logged: ${serverAlerts.length}\nGenerated: ${formatSocDateTime(new Date())}`,
                 content,
                 isPreview
@@ -1231,12 +1291,24 @@
             const findings = data.findings || [];
             const exclusions = data.exclusions || [];
 
+            const malProjLbl = data.project_name || (projId === 'all' ? 'All Assigned Projects' : (projId === 'unassigned' ? 'Unassigned Assets' : 'Project #' + projId));
+            const malSrv = data.server || null;
+            const malSrvLbl = malSrv ? `${malSrv.hostname} (${malSrv.ip || 'N/A'})` : 'All Scoped Servers';
+
             const content = `
                 <div class="pdf-container">
+                    ${renderReportScopeCard([
+                        ['Project', malProjLbl],
+                        ['Server Asset', malSrv ? malSrv.hostname : 'All Scoped Servers'],
+                        ['Server IP', malSrv ? (malSrv.ip || 'N/A') : 'All'],
+                        ['Public IP', malSrv ? (malSrv.public_ip || 'N/A') : '—'],
+                        ['Period', data.period || ''],
+                        ['Feed Version', `v${intel.feed_version || '2.1.9'}`]
+                    ], 'Malware Scan Target & Scope')}
                     <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:16px;">
                         <div>
                             <h2 class="pdf-h2">Malware Defense & Threat Scanning Executive Report</h2>
-                            <div style="font-size:12px; color:#475569; margin-top:4px;">Period: <strong>${escapeHtml(data.period || '')}</strong> · Scope: ${escapeHtml(projId === 'all' ? 'Entire Linux Fleet' : (projId === 'unassigned' ? 'Unassigned Assets' : 'Project #' + projId))}</div>
+                            <div style="font-size:12px; color:#475569; margin-top:4px;">Period: <strong>${escapeHtml(data.period || '')}</strong> · Project: <strong>${escapeHtml(malProjLbl)}</strong> · Asset: <strong>${escapeHtml(malSrvLbl)}</strong></div>
                         </div>
                         <div style="text-align:right;">
                             <div style="font-size:11px; color:#64748b;">Threat Intel Version: <strong>v${escapeHtml(intel.feed_version || '2.1.9')}</strong></div>
@@ -1360,7 +1432,7 @@
 
             renderPDF(
                 `Malware Defense Report (${escapeHtml(data.period || '')})`,
-                `Project: ${escapeHtml(projId === 'all' ? 'All' : projId)} | Server: ${escapeHtml(serverId === 'all' ? 'All' : serverId)}`,
+                `Project: ${escapeHtml(malProjLbl)} | Server: ${escapeHtml(malSrvLbl)}`,
                 `Generated: ${formatSocDateTime(new Date())}\nFiles Inspected: ${(m.total_files_inspected || 0).toLocaleString()}\nActive Threats: ${m.active_threats || 0}`,
                 content,
                 isPreview
@@ -1851,7 +1923,23 @@
             const users = (data.sections && data.sections.users) || data.users || [];
             const capNote = (data.summary && data.summary.cap_note) || data.cap_note || '';
 
-            let content = '';
+            const appDomain = app.domain || (() => { try { return new URL(app.primary_url || '').host; } catch (e) { return ''; } })() || app.primary_url || 'N/A';
+            const linkedNodes = (app.components || []).map(c => {
+                const nm = c.linked_server_hostname || c.node_name || 'Node';
+                const ip = c.linked_server_ip || c.node_ip || '';
+                const portStr = c.target_port ? `:${c.target_port}` : '';
+                return ip ? `${nm} (${ip}${portStr})` : nm;
+            }).join(', ') || 'None linked';
+
+            let content = renderReportScopeCard([
+                ['Website Name', app.name || 'Website'],
+                ['Domain / Host', appDomain],
+                ['Target URL', app.primary_url || 'N/A'],
+                ['Project', app.project_name || 'Unassigned'],
+                ['Environment', (app.environment || 'production').toUpperCase()],
+                ['Linked Server(s) & IPs', linkedNodes],
+                ['Timeframe', data.range_label || timeframe]
+            ], 'Website Target & Report Scope');
 
             // Cap note banner if > 5000 rows
             if (capNote) {
@@ -2001,7 +2089,7 @@
             }
 
             const reportTitle = `Website Security Audit: ${app.name || 'Website'}`;
-            const reportSubtitle = `Target: ${app.primary_url || 'N/A'} | Environment: ${(app.environment || 'production').toUpperCase()} | Project: ${app.project_name || 'Global'}`;
+            const reportSubtitle = `Website: ${app.name || 'Website'} (${appDomain}) | Project: ${app.project_name || 'Unassigned'} | Env: ${(app.environment || 'production').toUpperCase()}`;
             const reportMeta = `Timeframe: ${data.range_label || timeframe}
 Generated: ${formatSocDateTime(new Date())}
 Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
@@ -2078,7 +2166,12 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
                 else infoCnt++;
             });
 
+            const incHosts = [...new Set(selected.map(inc => inc.hostname ? (inc.ip_address ? `${inc.hostname} (${inc.ip_address})` : inc.hostname) : '').filter(Boolean))].slice(0, 6).join(', ') || 'Fleet';
             const content = `
+                ${renderReportScopeCard([
+                    ['Selected Incidents', String(selected.length)],
+                    ['Affected Assets (Host / IP)', incHosts]
+                ], 'Selection Report Scope')}
                 <div class="pdf-section">
                     <h2 class="pdf-h2">Selected Incidents Report (${selected.length} items)</h2>
                     <div class="pdf-card" style="margin-bottom:20px; display:flex; justify-content:space-between; align-items:center; background:#f8fafc; border:1px solid #e2e8f0; padding:12px 18px; border-radius:8px">
@@ -2122,8 +2215,13 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
             const all = Array.isArray(res) ? res : (res.findings || []);
             const idSet = new Set(ids);
             const selected = all.filter(v => idSet.has(v.id));
+            const vHosts = [...new Set(selected.map(v => v.server_name ? (v.server_ip ? `${v.server_name} (${v.server_ip})` : v.server_name) : '').filter(Boolean))].slice(0, 6).join(', ') || 'Fleet';
 
             const content = `
+                ${renderReportScopeCard([
+                    ['Selected Vulnerabilities', String(selected.length)],
+                    ['Affected Assets (Host / IP)', vHosts]
+                ], 'Vulnerability Audit Scope')}
                 <div class="pdf-section">
                     <h2 class="pdf-h2">Selected Vulnerabilities Audit (${selected.length} items)</h2>
                     <div class="pdf-card">
@@ -2360,10 +2458,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
 
     function _formatUaDateTime(iso) {
         if (!iso) return '—';
-        const d = new Date(iso);
-        if (isNaN(d.getTime())) return String(iso);
-        const pad = n => String(n).padStart(2, '0');
-        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        return formatSocDateTime(iso, '—');
     }
 
     function _renderUserAuditReportDocument(data, isPreview) {
@@ -2409,8 +2504,20 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
             `;
         }
 
+        const uaProjLbl = data.project_name || (String(data.project_id || 'all') === 'all' ? 'All Assigned Projects' : `Project #${data.project_id}`);
+        const uaSrv = data.server || null;
+        const uaSrvLbl = uaSrv ? `${uaSrv.hostname} (${uaSrv.ip || 'N/A'})` : (String(data.server_id || 'all') === 'all' ? 'All Scoped Servers' : `Server #${data.server_id}`);
+
         const html = `
             <div class="pdf-container">
+                ${renderReportScopeCard([
+                    ['Project', uaProjLbl],
+                    ['Server Asset', uaSrv ? uaSrv.hostname : uaSrvLbl],
+                    ['Server IP', uaSrv ? (uaSrv.ip || 'N/A') : 'All'],
+                    ['Public IP', uaSrv ? (uaSrv.public_ip || 'N/A') : '—'],
+                    ['User Filter', data.user_filter || 'All Users'],
+                    ['Timeframe', data.range_label || '']
+                ], 'User Audit Target & Scope')}
                 ${capBanner}
                 <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; margin-bottom:18px;">
                     <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">Total Sessions</div><div style="font-size:18px; font-weight:bold; color:#0f172a;">${data.total_rows || 0}</div></div>
@@ -2422,7 +2529,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
         `;
         renderPDF(
             `User Audit Report (${escapeHtml(data.range_label || '')})`,
-            `Project: ${escapeHtml(String(data.project_id || 'All'))} | Server: ${escapeHtml(String(data.server_id || 'All'))} | User: ${escapeHtml(String(data.user_filter || 'All'))}`,
+            `Project: ${escapeHtml(uaProjLbl)} | Server: ${escapeHtml(uaSrvLbl)} | User: ${escapeHtml(String(data.user_filter || 'All'))}`,
             `Generated: ${formatSocDateTime(new Date())}\nSessions: ${data.total_rows || 0} (${data.active_sessions || 0} active)`,
             html,
             isPreview
@@ -2807,7 +2914,19 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
                     <td style="padding:6px;font-size:10.5px;">${escapeHtml(a.last_seen || a.created_at || '')}</td>
                 </tr>`).join('') || '<tr><td colspan="4" style="padding:12px;text-align:center;color:#64748b;">No DB SIEM alerts recorded in selected timeframe.</td></tr>';
 
+            const dbProjLbl = data.project_name || data.server?.project_name || 'All Assigned Projects';
+            const dbSrv = data.server || null;
+            const srvLbl = dbSrv ? `${dbSrv.hostname} (${dbSrv.ip || 'N/A'})` : 'All Scoped Servers';
+            const portLbl = data.port_filter ? `Port ${data.port_filter}` : 'All Running DBs';
             const html = `<div class="pdf-container">
+                ${renderReportScopeCard([
+                    ['Project', dbProjLbl],
+                    ['Server Asset', dbSrv ? dbSrv.hostname : 'All Scoped Servers'],
+                    ['Server IP', dbSrv ? (dbSrv.ip || 'N/A') : 'All'],
+                    ['Public IP', dbSrv ? (dbSrv.public_ip || 'N/A') : '—'],
+                    ['DB Scope / Port', portLbl],
+                    ['Timeframe', data.timeframe_label || '']
+                ], 'Database SIEM Target & Scope')}
                 <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:18px;">
                     <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">DB Clusters</div><div style="font-size:18px; font-weight:bold;">${sum.cluster_count || 0}</div></div>
                     <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">Needs Config</div><div style="font-size:18px; font-weight:bold; color:#d97706;">${sum.needs_audit_config || 0}</div></div>
@@ -2829,9 +2948,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
                     </table>
                 </div>
             </div>`;
-            const srvLbl = data.server ? `${data.server.hostname} (${data.server.ip})` : 'All Scoped Servers';
-            const portLbl = data.port_filter ? `Port ${data.port_filter}` : 'All Running DBs';
-            renderPDF(`Database SIEM Security Report (${escapeHtml(data.timeframe_label || '')})`, `Server: ${escapeHtml(srvLbl)} | DB Scope: ${escapeHtml(portLbl)}`, `Generated: ${formatSocDateTime(new Date())}`, html, isPreview);
+            renderPDF(`Database SIEM Security Report (${escapeHtml(data.timeframe_label || '')})`, `Server: ${escapeHtml(srvLbl)} | Project: ${escapeHtml(dbProjLbl)} | DB Scope: ${escapeHtml(portLbl)}`, `Generated: ${formatSocDateTime(new Date())}`, html, isPreview);
         } catch (err) {
             showToast(err.message || 'DB SIEM report failed', 'error');
         } finally {
@@ -2903,7 +3020,20 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
             const uncfgBanner = uncfg.length > 0
                 ? `<div style="padding:10px 14px;background:#fffbeb;border:1px solid #fde68a;border-radius:6px;font-size:11.5px;color:#92400e;margin-bottom:14px;">Notice: ${uncfg.length} running DB cluster(s) (e.g. ${escapeHtml(uncfg[0].hostname)}:${escapeHtml(uncfg[0].port)}) have log_connections or log_disconnections disabled.</div>`
                 : '';
+            const dsProjLbl = data.project_name || data.server?.project_name || 'All Assigned Projects';
+            const dsSrv = data.server || null;
+            const dsSrvLbl = dsSrv ? `${dsSrv.hostname} (${dsSrv.ip || 'N/A'})` : (String(data.server_id || 'all') === 'all' ? 'All Scoped DB Servers' : `Server #${data.server_id}`);
+            const dsPortLbl = (data.port_filter && String(data.port_filter).toLowerCase() !== 'all') ? `Port ${data.port_filter}` : 'All Running DBs';
             const html = `<div class="pdf-container">
+                ${renderReportScopeCard([
+                    ['Project', dsProjLbl],
+                    ['Server Asset', dsSrv ? dsSrv.hostname : dsSrvLbl],
+                    ['Server IP', dsSrv ? (dsSrv.ip || 'N/A') : 'All'],
+                    ['Public IP', dsSrv ? (dsSrv.public_ip || 'N/A') : '—'],
+                    ['DB Port Scope', dsPortLbl],
+                    ['DB User Filter', data.user_filter || 'All Users'],
+                    ['Timeframe', data.timeframe_label || '']
+                ], 'DB Session Audit Target & Scope')}
                 ${uncfgBanner}
                 <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-bottom:18px;">
                     <div class="pdf-card" style="padding:12px; text-align:center;"><div style="font-size:10px; color:#64748b; text-transform:uppercase;">Matched Sessions</div><div style="font-size:18px; font-weight:bold;">${data.total || 0}</div></div>
@@ -2918,7 +3048,7 @@ Total Telemetry Queried: ${summary.total_events || 0} events from Database`;
                     </table>
                 </div>
             </div>`;
-            renderPDF(`DB Session Audit Report (${escapeHtml(data.timeframe_label || '')})`, `Server: ${escapeHtml(String(data.server_id || 'All'))} | DB User: ${escapeHtml(String(data.user_filter || 'All'))}`, `Generated: ${formatSocDateTime(new Date())}`, html, isPreview);
+            renderPDF(`DB Session Audit Report (${escapeHtml(data.timeframe_label || '')})`, `Server: ${escapeHtml(dsSrvLbl)} | Project: ${escapeHtml(dsProjLbl)} | Port: ${escapeHtml(dsPortLbl)} | DB User: ${escapeHtml(String(data.user_filter || 'All'))}`, `Generated: ${formatSocDateTime(new Date())}`, html, isPreview);
         } catch (err) {
             showToast(err.message || 'DB Session report failed', 'error');
         } finally {

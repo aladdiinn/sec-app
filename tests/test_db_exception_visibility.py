@@ -417,6 +417,55 @@ class TestDbExceptionVisibilityAndDashboardStatus(unittest.TestCase):
         self.assertIn('strftime("%d/%m/%Y %H:%M:%S UTC")', app_src)
         self.assertIn("strftime('%d/%m/%Y %H:%M:%S UTC')", app_src)
 
+    def test_report_scope_metadata_resolution_and_starting_blocks(self):
+        import sqlite3
+        import database as db
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE servers (
+                id INTEGER PRIMARY KEY, hostname TEXT, name TEXT, ip_address TEXT, ip TEXT,
+                public_ip TEXT, os_info TEXT, agent_version TEXT, project_id INTEGER
+            );
+            INSERT INTO projects (id, name) VALUES (2, 'BESCOM-MDM');
+            INSERT INTO servers (id, hostname, name, ip_address, ip, public_ip, os_info, agent_version, project_id)
+            VALUES (78, 'BESCOM_T&D_ MDM_METER DB', 'BESCOM_T&D_ MDM_METER DB', '10.0.0.30', '10.0.0.30', '13.200.1.5', 'Ubuntu 22.04 LTS', '2.2.12', 2);
+        """)
+        cur = db.DictRowWrapper(conn)
+        meta_srv = db.resolve_report_scope_metadata(cur, project_id="all", server_id="78")
+        self.assertEqual(meta_srv["project_name"], "BESCOM-MDM")
+        self.assertIsNotNone(meta_srv["server"])
+        self.assertEqual(meta_srv["server"]["hostname"], "BESCOM_T&D_ MDM_METER DB")
+        self.assertEqual(meta_srv["server"]["ip"], "10.0.0.30")
+        self.assertEqual(meta_srv["server"]["public_ip"], "13.200.1.5")
+
+        meta_proj = db.resolve_report_scope_metadata(cur, project_id="2", server_id="all")
+        self.assertEqual(meta_proj["project_name"], "BESCOM-MDM")
+        self.assertIsNone(meta_proj["server"])
+
+        meta_un = db.resolve_report_scope_metadata(cur, project_id="unassigned", server_id="all")
+        self.assertEqual(meta_un["project_name"], "Unassigned Assets")
+        conn.close()
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "templates", "reports.html"), "r", encoding="utf-8") as f:
+            rep_src = f.read()
+        self.assertIn("function renderReportScopeCard(", rep_src)
+        self.assertIn("Website Target & Report Scope", rep_src)
+        self.assertIn("Target Server & Report Scope", rep_src)
+        self.assertIn("Malware Scan Target & Scope", rep_src)
+        self.assertIn("User Audit Target & Scope", rep_src)
+        self.assertIn("Database SIEM Target & Scope", rep_src)
+        self.assertIn("DB Session Audit Target & Scope", rep_src)
+        self.assertIn("return formatSocDateTime(iso, '—');", rep_src)
+        self.assertNotIn("| Project ID:", rep_src)
+
+        with open(os.path.join(root, "templates", "app_detail_modal.html"), "r", encoding="utf-8") as f:
+            mod_src = f.read()
+        self.assertIn("function _buildModalAppScopeCard(", mod_src)
+        self.assertIn("Website Target &amp; Scope", mod_src)
+
 
 if __name__ == "__main__":
     unittest.main()

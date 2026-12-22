@@ -2917,6 +2917,8 @@ async function saveServerNetwork(e) {
         const srv = currentModalServer || {};
         const srvName = srv.hostname || srv.name || 'node';
         const srvIp = srv.ip_address || srv.ip || '0.0.0.0';
+        const srvPubIp = srv.public_ip || 'N/A';
+        const srvProj = srv.project_name || 'Unassigned';
         const srvOs = srv.os_info || (currentModalInventory?.os_info?.pretty_name) || 'Linux';
         const agentVer = srv.agent_version || (currentModalInventory?.agent_version) || '1.6';
         const applyFilters = document.getElementById('vuln-apply-filters')?.checked ?? true;
@@ -2927,9 +2929,20 @@ async function saveServerNetwork(e) {
         const isOnlySelected = selectedOnly || hasSelection;
 
         let title = '';
-        let subtitle = `Target Asset: ${srvName} (${srvIp}) | OS: ${srvOs} | Agent: v${agentVer}`;
-        let meta = `Asset ID: #${activeModalServerId} | Generated: ${new Date().toLocaleString()} | Scope: ${isOnlySelected ? `Selected ${selectedSet.size} Item(s)` : 'Full Subtab Audit'}`;
-        let content = '';
+        let subtitle = `Target Asset: ${srvName} (${srvIp}) | Project: ${srvProj} | Public IP: ${srvPubIp} | OS: ${srvOs} | Agent: v${agentVer}`;
+        let meta = `Generated: ${new Date().toLocaleString()} | Scope: ${isOnlySelected ? `Selected ${selectedSet.size} Item(s)` : 'Full Subtab Audit'}`;
+        let content = `
+            <div style="margin-bottom:16px; padding:12px 16px; background:#f8fafc; border:1px solid #cbd5e1; border-left:4px solid #3b82f6; border-radius:8px;">
+                <div style="font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:#1e40af; margin-bottom:8px;">Target Asset &amp; Scope</div>
+                <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:8px 14px; font-size:11.5px;">
+                    <div><span style="color:#64748b; display:block; font-size:10px; text-transform:uppercase;">Server Asset</span><b>${escapeHtml(srvName)}</b></div>
+                    <div><span style="color:#64748b; display:block; font-size:10px; text-transform:uppercase;">Server IP</span><b>${escapeHtml(srvIp)}</b></div>
+                    <div><span style="color:#64748b; display:block; font-size:10px; text-transform:uppercase;">Public IP</span><b>${escapeHtml(srvPubIp)}</b></div>
+                    <div><span style="color:#64748b; display:block; font-size:10px; text-transform:uppercase;">Project</span><b>${escapeHtml(srvProj)}</b></div>
+                    <div><span style="color:#64748b; display:block; font-size:10px; text-transform:uppercase;">Operating System</span><b>${escapeHtml(srvOs)}</b></div>
+                </div>
+            </div>
+        `;
 
         if (subTab === 'cves') {
             title = `${srvName} - Vulnerability & Security Posture Report`;

@@ -21308,6 +21308,20 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
             if not app_row:
                 raise HTTPException(status_code=404, detail="Application not found or revoked")
             app_data = dict(app_row)
+            app_components = []
+            try:
+                cur.execute("""
+                    SELECT ac.role, ac.node_name, ac.node_ip, ac.target_port,
+                           COALESCE(s.hostname, s.name, '') AS linked_server_hostname,
+                           COALESCE(s.ip_address, s.ip, '') AS linked_server_ip
+                    FROM application_components ac
+                    LEFT JOIN servers s ON ac.server_id = s.id
+                    WHERE ac.application_id = %s
+                    ORDER BY ac.id ASC;
+                """, (app_id,))
+                app_components = [dict(cr) for cr in (cur.fetchall() or [])]
+            except Exception:
+                app_components = []
 
             effective_pid = get_effective_project_id(request)
             if effective_pid is not None:
@@ -21626,8 +21640,10 @@ def api_generate_app_report(request: Request, app_id: int, payload: dict = Body(
                     "id": app_data.get("id"),
                     "name": app_data.get("name"),
                     "primary_url": app_data.get("primary_url"),
+                    "domain": urllib.parse.urlsplit(app_data.get("primary_url") or "").netloc or (app_data.get("primary_url") or ""),
                     "environment": app_data.get("environment") or "Production",
-                    "project_name": app_data.get("project_name") or "Unassigned"
+                    "project_name": app_data.get("project_name") or "Unassigned",
+                    "components": app_components,
                 },
                 "range_label": range_label,
                 "start_time": start_dt.strftime("%d/%m/%Y %H:%M:%S UTC"),
@@ -22446,11 +22462,25 @@ def api_get_db_sessions_report_data(
         f"Generated DB Session Report (user={db_user or 'all'}, range={data.get('timeframe_label')}, rows={len(data.get('sessions', []))})",
         ip_address=client_ip_addr,
     )
+    scope_meta = {"project_name": "All Assigned Projects", "server": None}
+    conn_m = db.get_db_connection()
+    if conn_m:
+        try:
+            with conn_m.cursor() as cur_m:
+                scope_meta = db.resolve_report_scope_metadata(cur_m, project_id=project_id, server_id=server_id)
+        except Exception:
+            pass
+        finally:
+            conn_m.close()
+
     return {
         "ok": True,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "project_id": project_id or "all",
+        "project_name": scope_meta["project_name"],
         "server_id": server_id or "all",
+        "server": scope_meta["server"],
+        "port_filter": port or "all",
         "user_filter": db_user or "all",
         **data,
     }

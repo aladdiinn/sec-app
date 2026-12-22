@@ -837,6 +837,34 @@ class TestPlaywrightUISmoke(unittest.TestCase):
         self.assertRegex(tbody_text, r"\b\d{2}/\d{2}/20\d{2},\s")
         self._assert_clean_page(ctx, page, errs, s500, "Standard DD/MM/YYYY date formatting")
 
+    def test_13_report_previews_show_host_ip_project_and_website_scope(self):
+        ctx, page, errs, s500 = self._new_tracked_page(authenticated=True)
+        page.goto(f"{self.base_url}/reports", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_function("() => typeof generateDbSessionReport === 'function' && typeof renderReportScopeCard === 'function'", timeout=10000)
+
+        api_meta = page.evaluate("""async () => {
+            const r = await apiFetch('/api/reports/db-sessions/data?server_id=1');
+            return r;
+        }""")
+        self.assertEqual((api_meta.get("server") or {}).get("hostname"), "smoke-srv-01")
+        self.assertEqual((api_meta.get("server") or {}).get("ip"), "192.168.150.11")
+
+        page.evaluate("""async () => {
+            const el = document.getElementById('db-sess-report-server-id');
+            if (el) el.value = '1';
+            await generateDbSessionReport({ preventDefault() {} }, true);
+        }""")
+        page.wait_for_function("() => document.getElementById('preview-modal')?.style.display === 'block'", timeout=10000)
+        prev_txt = page.inner_text("#preview-content")
+        self.assertIn("smoke-srv-01", prev_txt)
+        self.assertIn("192.168.150.11", prev_txt)
+        self.assertIn("DB SESSION AUDIT TARGET & SCOPE", prev_txt.upper())
+        self.assertNotIn("Server: 1 |", prev_txt)
+        self.assertRegex(prev_txt, r"Generated:\s*\d{2}/\d{2}/20\d{2},\s")
+
+        page.evaluate("""() => { document.getElementById('preview-modal').style.display = 'none'; }""")
+        self._assert_clean_page(ctx, page, errs, s500, "Report previews host/IP/project scope")
+
 
 if __name__ == "__main__":
     unittest.main()
